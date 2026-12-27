@@ -1,42 +1,18 @@
 //! Selective index browsing, explicit scopes and unobserved request receipts.
-use crate::{Error, PathStyle, ResponseDiagnostic, Result, TargetPath};
+use crate::{Error, FolderScope, PathStyle, Result};
 use serde::Deserialize;
 use std::{collections::BTreeMap, fmt};
 
-/// A whole configured folder or one strictly relative path on its target.
-#[derive(Clone)]
-pub enum SelectiveScope {
-    /// The root of the configured folder, represented by an empty API prefix.
-    FolderRoot,
-    /// An exact relative file/directory path in the target's syntax.
-    Path(TargetPath),
-}
-impl SelectiveScope {
-    pub(crate) fn protocol(&self, style: PathStyle) -> Result<&str> {
-        match self {
-            Self::FolderRoot => Ok(""),
-            Self::Path(path) => crate::scans::validate_subpath(path, style),
-        }
-    }
-}
-impl fmt::Debug for SelectiveScope {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::FolderRoot => "SelectiveScope::FolderRoot",
-            Self::Path(_) => "SelectiveScope::Path([REDACTED])",
-        })
-    }
-}
 /// Explicitly bounded tree browse request. The SDK never follows children.
 #[derive(Clone, Debug)]
 pub struct SelectiveBrowseOptions {
-    pub(crate) scope: SelectiveScope,
+    pub(crate) scope: FolderScope,
     pub(crate) levels: u8,
     pub(crate) directories_only: bool,
 }
 impl SelectiveBrowseOptions {
     /// Select a scope and one level. SDK depth is bounded to 1..=32.
-    pub fn new(scope: SelectiveScope) -> Self {
+    pub fn new(scope: FolderScope) -> Self {
         Self {
             scope,
             levels: 1,
@@ -55,8 +31,14 @@ impl SelectiveBrowseOptions {
     }
     pub(crate) fn validate(&self) -> Result<()> {
         if !(1..=32).contains(&self.levels) {
-            return Err(Error::InvalidConfiguration {
+            return Err(Error::InvalidInput {
                 reason: "selective browse depth must be between one and 32",
+                issue: crate::InputIssue::OutOfRange,
+                context: crate::error::context!(
+                    "SelectiveBrowseOptions::levels",
+                    Validate,
+                    Some("value")
+                ),
             });
         }
         Ok(())
@@ -65,7 +47,7 @@ impl SelectiveBrowseOptions {
 /// One explicit search page. Cursor and returned paths remain opaque strings.
 #[derive(Clone)]
 pub struct SelectiveSearchOptions {
-    pub(crate) scope: SelectiveScope,
+    pub(crate) scope: FolderScope,
     pub(crate) search: String,
     pub(crate) limit: u16,
     pub(crate) cursor: Option<String>,
@@ -73,9 +55,14 @@ pub struct SelectiveSearchOptions {
 }
 impl SelectiveSearchOptions {
     /// Search the whole folder with a default SDK page limit of 100.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for blank or NUL-containing text or `LimitExceeded` above 4,096
+    /// bytes.
     pub fn new(search: impl Into<String>) -> Result<Self> {
         let result = Self {
-            scope: SelectiveScope::FolderRoot,
+            scope: FolderScope::Root,
             search: search.into(),
             limit: 100,
             cursor: None,
@@ -85,13 +72,13 @@ impl SelectiveSearchOptions {
         Ok(result)
     }
     /// Limit searching to an explicit target scope.
-    pub fn scope(mut self, scope: SelectiveScope) -> Self {
+    pub fn scope(mut self, scope: FolderScope) -> Self {
         self.scope = scope;
         self
     }
     /// Choose 1..=1000 requested items; the response byte bound still applies.
-    pub fn limit(mut self, value: u16) -> Self {
-        self.limit = value;
+    pub fn limit(mut self, value: crate::PageSize) -> Self {
+        self.limit = value.get();
         self
     }
     /// Use the exact opaque cursor returned by a prior page.
@@ -105,18 +92,42 @@ impl SelectiveSearchOptions {
         self
     }
     pub(crate) fn validate(&self) -> Result<()> {
-        if self.search.trim().is_empty()
-            || self.search.len() > 4096
-            || self.search.contains('\0')
-            || !(1..=1000).contains(&self.limit)
-            || self
-                .cursor
-                .as_ref()
-                .is_some_and(|s| s.is_empty() || s.len() > 16384 || s.contains('\0'))
-        {
-            return Err(Error::InvalidConfiguration {
-                reason: "selective search or page parameters are outside SDK bounds",
+        let search =
+            crate::error::context!("SelectiveSearchOptions::new", Validate, Some("search"));
+        if self.search.len() > 4096 {
+            return Err(Error::LimitExceeded {
+                resource: crate::LimitResource::InputBytes,
+                limit: 4096,
+                context: search,
             });
+        }
+        if self.search.trim().is_empty() || self.search.contains('\0') {
+            return Err(Error::InvalidInput {
+                reason: "search text must be nonempty and free of NUL",
+                issue: crate::InputIssue::Format,
+                context: search,
+            });
+        }
+        if let Some(cursor) = &self.cursor {
+            let context = crate::error::context!(
+                "SelectiveSearchOptions::after_cursor",
+                Validate,
+                Some("value")
+            );
+            if cursor.len() > 16384 {
+                return Err(Error::LimitExceeded {
+                    resource: crate::LimitResource::InputBytes,
+                    limit: 16384,
+                    context,
+                });
+            }
+            if cursor.is_empty() || cursor.contains('\0') {
+                return Err(Error::InvalidInput {
+                    reason: "search cursor must be nonempty and free of NUL",
+                    issue: crate::InputIssue::Format,
+                    context,
+                });
+            }
         }
         Ok(())
     }
@@ -232,7 +243,7 @@ pub enum SelectiveAction {
 #[derive(Debug)]
 pub struct SelectiveAcknowledgement {
     /// Actual bounded successful response, explicitly inspectable by the caller.
-    pub response: ResponseDiagnostic,
+    pub response: crate::ResponseReceipt,
 }
 /// Actual selective mode settings, distinct from selected files or readiness.
 #[derive(Clone, Deserialize)]
@@ -349,4 +360,28 @@ impl fmt::Display for SelectivePathReport {
         }
         Ok(())
     }
+}
+
+impl FolderScope {
+    pub(crate) fn protocol(&self, style: PathStyle) -> Result<&str> {
+        match self {
+            Self::Root => Ok(""),
+            Self::Subpath(path) => logical_target_path(path, style),
+        }
+    }
+}
+
+pub(crate) fn logical_target_path(path: &crate::RelativeSubpath, style: PathStyle) -> Result<&str> {
+    let value = path.as_str();
+    if style == PathStyle::Windows && value.contains(['\\', ':']) {
+        return Err(Error::InvalidInput {
+            reason: "a logical filename contains a Windows separator or stream delimiter",
+            issue: crate::InputIssue::Format,
+            context: crate::ErrorContext::request(
+                "validate logical target path",
+                crate::ErrorStage::Validate,
+            ),
+        });
+    }
+    Ok(value)
 }

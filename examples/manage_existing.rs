@@ -18,7 +18,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("http") => {
             ManagementEndpoint::http(address.to_str().ok_or("HTTP URL must be UTF-8")?)?
         }
-        Some("socket") => ManagementEndpoint::unix_socket(PathBuf::from(address))?,
+        Some("socket") => ManagementEndpoint::unix_socket(
+            verysync_sidecar::LocalAbsolutePath::parse(PathBuf::from(address))?,
+        )?,
         _ => return Err("transport must be http or socket".into()),
     };
     let expected = args
@@ -44,7 +46,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .await?;
     client.system_status().await?;
     let raw = client
-        .raw_request(&RawRequest::new(
+        .raw_request(RawRequest::new(
             RawMethod::Get,
             ["rest", "system", "version"],
             RequestEffect::ReadOnly,
@@ -60,9 +62,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let created = client
         .folders()
         .create(
-            &CreateFolderOptions::new(id.clone(), TargetPath::local(path))
-                .label("Example initial label")
-                .paused(true),
+            &CreateFolderOptions::new(
+                id.clone(),
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(path)?),
+            )
+            .label("Example initial label")
+            .paused(true),
         )
         .await?;
     if !created.paused {

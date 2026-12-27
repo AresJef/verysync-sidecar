@@ -8,14 +8,13 @@ use super::{
     ManagedExit, ManagedInstance, ProgramTransition, UpgradeProgramMatch, UpgradeProgramObservation,
 };
 use crate::{
-    client::{classify_control_read_trust, retry_delay},
+    client::retry_delay,
     operation_options::{remaining_until, OperationContext},
     operation_summary::access_refused,
     upgrade_receipt::UpgradeAttempt,
-    Client, Error, LocalProgram, OfficialProgram, OperationCompletion, OperationNextStep,
-    OperationObservation, OperationOptions, OperationPhase, OperationSummary, ReadRetryDecision,
-    Result, UpgradeAction, UpgradeCheckpoint, UpgradeDispatch, UpgradeOperationResult,
-    UpgradeOutcome,
+    Client, Error, OfficialProgram, OperationCompletion, OperationNextStep, OperationObservation,
+    OperationOptions, OperationPhase, OperationSummary, ReadRetryDecision, Result, UpgradeAction,
+    UpgradeCheckpoint, UpgradeDispatch, UpgradeOperationResult, UpgradeOutcome,
 };
 
 const CHECK: &str = "check the running VerySync program before installation";
@@ -306,21 +305,34 @@ impl ManagedInstance {
     /// shutdown or launches a program in this flow. Native restart behavior
     /// can occur as part of the accepted upload. Inspect the report before
     /// making another installation decision.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the upgrade cannot be initialized. Inspect `Ok(report)` for
+    /// failed verification, uncertain installation and checkpoint errors such as `CallbackFailed`
+    /// or `CallbackPanicked`.
     pub async fn install_kernel_upgrade(
         &self,
-        archive: impl Into<PathBuf>,
+        archive: crate::LocalAbsolutePath,
         target: &OfficialProgram,
         options: OperationOptions,
     ) -> Result<KernelInstallationReport> {
-        let context = options.start()?;
-        let result =
-            Box::pin(self.install_fixed_kernel(archive.into(), target, &context, context.deadline))
-                .await;
-        if let Ok(report) = &result {
-            context.finish_diagnostics(report.completion());
-        }
-        context.phase(OperationPhase::Finished);
-        result
+        crate::error::at_entry!("ManagedInstance::install_kernel_upgrade", async move {
+            let context = options.start()?;
+            let result = Box::pin(self.install_fixed_kernel(
+                archive.into_path_buf(),
+                target,
+                &context,
+                context.deadline,
+            ))
+            .await;
+            if let Ok(report) = &result {
+                context.finish_diagnostics(report.completion());
+            }
+            context.phase(OperationPhase::Finished);
+            result
+        })
+        .await
     }
 
     /// Install and verify the fixed program, then start it on the same private
@@ -332,20 +344,36 @@ impl ManagedInstance {
     /// Save an offline state backup before changing versions. Readiness
     /// establishes management access and executable identity; application data
     /// and database compatibility require their own checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the upgrade cannot be initialized. Inspect `Ok(report)` for
+    /// failed verification, uncertain installation and checkpoint errors such as `CallbackFailed`
+    /// or `CallbackPanicked`.
     pub async fn upgrade_kernel_and_wait_ready(
         &mut self,
-        archive: impl Into<PathBuf>,
+        archive: crate::LocalAbsolutePath,
         target: &OfficialProgram,
         options: OperationOptions,
     ) -> Result<KernelReadinessReport> {
-        let context = options.start()?;
-        let result =
-            Box::pin(self.upgrade_fixed_kernel_ready(archive.into(), target, &context)).await;
-        if let Ok(report) = &result {
-            context.finish_diagnostics(report.completion());
-        }
-        context.phase(OperationPhase::Finished);
-        result
+        crate::error::at_entry!(
+            "ManagedInstance::upgrade_kernel_and_wait_ready",
+            async move {
+                let context = options.start()?;
+                let result = Box::pin(self.upgrade_fixed_kernel_ready(
+                    archive.into_path_buf(),
+                    target,
+                    &context,
+                ))
+                .await;
+                if let Ok(report) = &result {
+                    context.finish_diagnostics(report.completion());
+                }
+                context.phase(OperationPhase::Finished);
+                result
+            }
+        )
+        .await
     }
 
     async fn upgrade_fixed_kernel_ready(
@@ -379,6 +407,10 @@ impl ManagedInstance {
                         if identity.engine_version().version != target.version().as_str() {
                             return Err(Error::ManagedFailure {
                                 reason: "running versions do not match the verified target program",
+                                context: crate::error::context!(
+                                    "ManagedInstance::upgrade_kernel_and_wait_ready",
+                                    Dispatch
+                                ),
                             });
                         }
                         Ok(())
@@ -393,20 +425,16 @@ impl ManagedInstance {
                 report.outcome = KernelReadinessOutcome::InstalledReadinessUnconfirmed;
                 let result = context.wait(context.deadline, START, async {
                     let expected = report.installation.installation.receipt.target_program_sha256()
-                        .ok_or(Error::ManagedFailure {
-                            reason: "the verified installation has no target executable digest",
-                        })?;
-                    let program = LocalProgram::new(self.selected_program().path())?
+                        .ok_or(Error::ManagedFailure { reason: "the verified installation has no target executable digest", context:crate::error::context!("ManagedInstance::upgrade_kernel_and_wait_ready",Dispatch) })?;
+                    let program = self.selected_program().clone()
                         .expected_sha256(expected);
                     if Instant::now() >= context.deadline {
-                        return Err(Error::Timeout { operation: START });
+                        return Err(Error::Timeout { operation: START, source:None, context:crate::error::context!("ManagedInstance::upgrade_kernel_and_wait_ready",Receive) });
                     }
                     context.phase(OperationPhase::Starting);
                     report.sdk_start_attempted = true;
                     let old_exit = report.installation.original_exit.clone()
-                        .ok_or(Error::ManagedFailure {
-                            reason: "the original upgrade owner has no confirmed exit",
-                        })?;
+                        .ok_or(Error::ManagedFailure { reason: "the original upgrade owner has no confirmed exit", context:crate::error::context!("ManagedInstance::upgrade_kernel_and_wait_ready",Dispatch) })?;
                     let origin = self.restart_origin(false);
                     let transition = self
                         .start_on_stopped_state(program, old_exit, context.deadline, origin)
@@ -416,9 +444,7 @@ impl ManagedInstance {
                         || current.version.version != target.version().as_str()
                         || transition.current_program.sha256 != expected
                     {
-                        return Err(Error::ManagedFailure {
-                            reason: "the newly started owner did not authenticate as the requested device and program",
-                        });
+                        return Err(Error::ManagedFailure { reason: "the newly started owner did not authenticate as the requested device and program", context:crate::error::context!("ManagedInstance::upgrade_kernel_and_wait_ready",Dispatch) });
                     }
                     Ok(transition)
                 }).await;
@@ -446,9 +472,7 @@ impl ManagedInstance {
     ) {
         crate::internal::retry::FirstRead::observe(context.wait(read_deadline, CHECK, async {
             *admission_attempts = 1;
-            self.observe_owned_control_identity()
-                .await
-                .map_err(classify_control_read_trust)
+            self.observe_owned_control_identity().await
         }))
         .await
     }
@@ -528,10 +552,7 @@ impl ManagedInstance {
                             self.require_control_generation(&generation)?;
                             admission_attempts = 2;
                             context.phase(OperationPhase::Checking);
-                            executor
-                                .owned_identity(self)
-                                .await
-                                .map_err(classify_control_read_trust)
+                            executor.owned_identity(self).await
                         })
                         .await?;
                 }
@@ -552,7 +573,14 @@ impl ManagedInstance {
                             .await?;
                         self.require_control_generation(&generation)?;
                         if Instant::now() >= dispatch_deadline {
-                            return Err(Error::Timeout { operation: UPLOAD });
+                            return Err(Error::Timeout {
+                                operation: UPLOAD,
+                                source: None,
+                                context: crate::error::context!(
+                                    "ManagedInstance::upgrade_kernel_and_wait_ready",
+                                    Receive
+                                ),
+                            });
                         }
                         client
                             .upload_prepared_kernel_archive(
@@ -678,7 +706,8 @@ async fn installation_verification_only_extends_cleanup_when_waiting_for_exit() 
     let now = std::time::Instant::now();
     let long = now + Duration::from_secs(45);
     let short = now + Duration::from_secs(30);
-    let context = OperationOptions::new(Duration::from_secs(45)).start()?;
+    let context =
+        OperationOptions::new(crate::NonZeroTimeout::new(Duration::from_secs(45))?).start()?;
     for (already_installed, outcome, expected) in [
         (
             true,
@@ -730,10 +759,13 @@ fn expired_installation_budget_is_distinct_from_zero_observation_input() {
     let expired = Instant::now();
     assert!(matches!(
         remaining_until(expired, VERIFY),
-        Err(Error::Timeout { operation: VERIFY })
+        Err(Error::Timeout {
+            operation: VERIFY,
+            ..
+        })
     ));
     assert!(matches!(
         super::upgrade_observation::read_deadline(Duration::ZERO),
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
 }

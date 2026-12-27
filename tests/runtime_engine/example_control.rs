@@ -64,7 +64,7 @@ async fn execute(
         .wait_with_output()?;
     if !output.status.success() {
         let mut text =
-            String::from_utf8_lossy(&output.stderr).replace(instance.api_key(), "[redacted]");
+            String::from_utf8_lossy(&output.stderr).replace(instance.api_key(), "[REDACTED]");
         if text.len() > 8192 {
             text = "example stderr exceeded the bounded diagnostic limit".to_owned();
         }
@@ -122,12 +122,12 @@ async fn compiled_examples_query_control_and_keep_synthetic_files() -> TestResul
         let mut manage_args=args;manage_args.push(OsString::from(managed_id.as_str()));manage_args.push(managed_path.into_os_string());
         let managed=execute(&directory,"manage_existing",&manage_args,&instance).await?;
         #[cfg(unix)]
-        let endpoint=ManagementEndpoint::unix_socket(instance.state_dir().join("gui.sock"))?;
+        let endpoint=ManagementEndpoint::unix_socket(verysync_sidecar::LocalAbsolutePath::parse(instance.state_dir().join("gui.sock")).unwrap())?;
         #[cfg(windows)]
         let endpoint=ManagementEndpoint::http(&format!("http://{}",instance.management_address()))?;
         let client=Client::connect(ConnectOptions::new(endpoint,ApiKey::new(instance.api_key())?).expected_device_id(DeviceId::parse(instance.device_id())?)).await?;
         let retained=client.folders().get(&create_id).await?;
-        let removed=matches!(client.folders().get(&managed_id).await,Err(verysync_sidecar::Error::FolderNotFound{..}));
+        let removed=matches!(client.folders().get(&managed_id).await,Err(verysync_sidecar::Error::FolderNotFound { .. }));
         let alive=client.system_status().await?.device_id.as_str()==instance.device_id();
         Ok(serde_json::json!({"connect_executable_ran":String::from_utf8_lossy(&connected.stdout).contains("Connected:"),"create_executable_ran":String::from_utf8_lossy(&created.stdout).contains("Registered paused folder:"),"create_actual_configuration_paused":retained.paused,"create_sample_sha_unchanged":Sha256::digest(std::fs::read(first_file)?)==first_hash,"manage_executable_ran":String::from_utf8_lossy(&managed.stdout).contains("Managed configuration workflow:"),"manage_actual_configuration_absent":removed,"manage_sample_sha_unchanged":Sha256::digest(std::fs::read(managed_file)?)==managed_hash,"borrowed_engine_still_running":alive,"three_example_children_exited":true}))
     }.await;

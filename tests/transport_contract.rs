@@ -41,7 +41,9 @@ async fn https_without_tls_is_rejected_before_network_io() -> TestResult {
 async fn unverified_version_requires_explicit_policy_and_retains_unknown_metadata() -> TestResult {
     let server = ScriptedServer::start(vec![version("v99.0.0")]).await?;
     let error = Client::connect(server.options()?).await.unwrap_err();
-    assert!(matches!(error, Error::IncompatibleVersion { actual } if actual == "v99.0.0"));
+    assert!(
+        matches!(error, Error::IncompatibleVersion { actual, .. } if actual.as_str()==Some("v99.0.0"))
+    );
     assert_eq!(server.finish().await?.len(), 1);
 
     let server = ScriptedServer::start(vec![version("v99.0.0"), identity()]).await?;
@@ -106,7 +108,7 @@ async fn redirects_are_not_followed_and_response_diagnostics_are_not_logged() ->
     let error = Client::connect(server.options()?).await.unwrap_err();
     assert!(!format!("{error:?} {error}").contains(KEY));
     match error {
-        Error::Http { response } => {
+        Error::Http { response, .. } => {
             assert_eq!(response.status(), 302);
             assert_eq!(response.body_bytes(), KEY.as_bytes());
         }
@@ -158,8 +160,13 @@ async fn management_reads_enforce_response_size_and_deadlines() -> TestResult {
     large.body = vec![b'x'; 1024];
     let server = ScriptedServer::start(vec![large]).await?;
     assert!(matches!(
-        Client::connect(server.options()?.response_limit(64)?).await,
-        Err(Error::ResponseTooLarge { limit: 64 })
+        Client::connect(
+            server
+                .options()?
+                .response_limit(verysync_sidecar::ResponseLimit::new(64).unwrap())
+        )
+        .await,
+        Err(Error::LimitExceeded { limit: 64, .. })
     ));
     server.finish().await?;
 
@@ -167,9 +174,13 @@ async fn management_reads_enforce_response_size_and_deadlines() -> TestResult {
     delayed.delay = Duration::from_secs(2);
     let server = ScriptedServer::start(vec![delayed]).await?;
     assert!(matches!(
-        Client::connect(server.options()?.request_timeout(Duration::from_secs(1))?).await,
+        Client::connect(server.options()?.request_timeout(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(1)).unwrap()
+        ))
+        .await,
         Err(Error::Timeout {
-            operation: "read version"
+            operation: "read version",
+            ..
         })
     ));
     server.finish().await?;
@@ -189,8 +200,8 @@ async fn error_contract_distinguishes_authentication_forbidden_and_body_failure(
         let error = Client::connect(server.options()?).await.unwrap_err();
         assert!(!format!("{error:?} {error}").contains(KEY));
         match (status, error) {
-            (401, Error::Authentication { status: 401 }) => (),
-            (403, Error::AccessDenied { response }) => {
+            (401, Error::Authentication { status: 401, .. }) => (),
+            (403, Error::AccessDenied { response, .. }) => {
                 assert_eq!(response.status(), 403);
                 assert_eq!(response.body_bytes(), KEY.as_bytes());
             }
@@ -240,7 +251,7 @@ async fn body_deadline_and_post_write_readback_failure_are_not_success_or_retry(
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(closed)
     });
     let options = ConnectOptions::new(ManagementEndpoint::http(&base)?, ApiKey::new(KEY)?)
-        .request_timeout(Duration::from_secs(1))?;
+        .request_timeout(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(1)).unwrap());
     assert!(matches!(
         Client::connect(options).await,
         Err(Error::Timeout { .. })
@@ -252,7 +263,7 @@ async fn body_deadline_and_post_write_readback_failure_are_not_success_or_retry(
         identity(),
         identity(),
         Reply::json(serde_json::json!({"folders":[]})),
-        Reply::json(serde_json::json!({"vendorDefault":true})),
+        Reply::json(serde_json::json!({"vendorDefault":true,"paused":false,"label":""})),
         Reply::json(serde_json::json!({})),
         Reply::json(serde_json::json!({"unexpected":"instead of folders"})),
     ])
@@ -266,7 +277,7 @@ async fn body_deadline_and_post_write_readback_failure_are_not_success_or_retry(
         )?,
     );
     assert!(
-        matches!(client.folders().create(&options).await,Err(Error::MutationOutcomeUnknown { source,.. }) if matches!(*source,Error::InvalidResponse{..}))
+        matches!(client.folders().create(&options).await,Err(Error::MutationOutcomeUnknown { source,.. }) if matches!(*source,Error::InvalidResponse { .. }))
     );
     assert_eq!(
         server
@@ -312,10 +323,10 @@ async fn raw_request_preserves_error_binary_headers_and_selected_origin() -> Tes
         ["rest", "https://synthetic.invalid", "../slash"],
         RequestEffect::ReadOnly,
     )?
-    .query("name", "/ ?#%中文")
+    .query("name", "/ ?#%中文")?
     .header("X-Business", "synthetic-business-value")?
-    .body(b"explicit synthetic body".to_vec());
-    let raw = client.raw_request(&request).await?;
+    .body(b"explicit synthetic body".to_vec())?;
+    let raw = client.raw_request(request).await?;
     assert_eq!(raw.status(), 418);
     assert_eq!(raw.body_bytes(), binary);
     assert_eq!(
@@ -326,7 +337,7 @@ async fn raw_request_preserves_error_binary_headers_and_selected_origin() -> Tes
     );
     assert!(!format!("{raw:?}").contains(KEY));
     let redirect = client
-        .raw_request(&RawRequest::new(
+        .raw_request(RawRequest::new(
             RawMethod::Get,
             ["rest", "redirect"],
             RequestEffect::ReadOnly,
@@ -341,7 +352,7 @@ async fn raw_request_preserves_error_binary_headers_and_selected_origin() -> Tes
         std::io::ErrorKind::WouldBlock
     );
     let body_error = client
-        .raw_request(&RawRequest::new(
+        .raw_request(RawRequest::new(
             RawMethod::Get,
             ["rest", "unmodeled"],
             RequestEffect::ReadOnly,
@@ -382,7 +393,7 @@ async fn raw_state_changing_get_requires_fresh_identity_before_sending() -> Test
         RequestEffect::MayModify,
     )?;
     assert!(matches!(
-        client.raw_request(&request).await,
+        client.raw_request(request).await,
         Err(Error::IdentityMismatch { .. })
     ));
     let requests = server.finish().await?;
@@ -475,7 +486,12 @@ async fn private_receipt_observer_child() -> TestResult {
         .local_sync()
         .observe_execution(
             &receipt,
-            LocalSyncWorkflowOptions::new(2, OperationOptions::new(Duration::from_secs(4))),
+            LocalSyncWorkflowOptions::new(
+                2,
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(4)).unwrap(),
+                ),
+            ),
         )
         .await?;
     if wire["schema"] == 1 {
@@ -494,3 +510,6 @@ async fn private_receipt_observer_child() -> TestResult {
     );
     Ok(())
 }
+
+#[path = "transport_contract/error_contracts.rs"]
+mod error_contracts;

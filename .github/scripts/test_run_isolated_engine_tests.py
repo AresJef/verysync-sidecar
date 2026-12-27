@@ -65,18 +65,55 @@ def arguments(code):
     raise ValueError("unterminated call")
 
 
-def state_path(expression, before, literals):
-    """Resolve a fixture state argument back through preceding local bindings."""
+def unwrap_state(expression):
     expression = expression.lstrip("&").strip()
+    wrapper = re.fullmatch(
+        r"(?:verysync_sidecar::)?LocalAbsolutePath::(?:parse|new)\((.*?)\)(?:\?|\.unwrap\(\)|\.expect\(@\d+\))?",
+        expression, re.S)
+    if wrapper:
+        argument, = arguments(wrapper[1] + ")")
+        if wrapper[1].strip().removesuffix(",").strip() != argument:
+            raise ValueError(expression)
+        return argument.lstrip("&").strip()
+    return expression
+
+
+def latest_binding(name, before):
+    """Reject unproven assignments and bindings whose block has ended."""
+    local = rf"let\s+(?:(?:mut\s+)?{name}\b|\([^;=]*\b{name}\b[^;=]*\))"
+    pattern = rf"\b(?:{local}|{name}\b)\s*(?::[^;=]+)?=(?!=|>)"
+    bindings = list(re.finditer(pattern, before))
+    if not bindings:
+        raise ValueError(name)
+    binding = bindings[-1]
+    depth = 0
+    for brace in re.findall(r"[{}]", before[binding.end():]):
+        depth += 1 if brace == "{" else -1
+        if depth < 0:
+            raise ValueError(name)
+    return binding
+
+
+def state_path(expression, before, literals, settings=None):
+    """Resolve a fixture state argument back through preceding local bindings."""
+    expression = unwrap_state(expression)
+    if reused := re.fullmatch(r"(\w+)\.state_directory\(\)", expression):
+        binding = latest_binding(reused[1], before)
+        key = (reused[1], binding.start())
+        if not settings or key not in settings:
+            raise ValueError(expression)
+        return settings[key]
     base = re.match(r"(\w+)(?:\s*\.path\(\))?", expression)
     if not base:
         raise ValueError(expression)
     name = base[1]
-    bindings = list(re.finditer(rf"\blet\s+(?:mut\s+)?{name}\s*=\s*([^;]+);", before))
-    if not bindings:
+    binding = latest_binding(name, before)
+    if not re.match(r"let\s+(?:mut\s+)?\w+", binding[0]):
         raise ValueError(expression)
-    binding = bindings[-1]
-    value = binding[1].strip()
+    value, separator, _ = before[binding.end():].partition(";")
+    if not separator:
+        raise ValueError(expression)
+    value = value.strip()
     if re.search(r"\b(?:tempdir(?:_in|_with_prefix)?|TempDir::\w+)\s*\(", value):
         if re.search(r"\.\s*join\s*\(", value):
             raise ValueError(value)
@@ -84,7 +121,7 @@ def state_path(expression, before, literals):
     else:
         if ".restore_to(" in value:
             value = next(arguments(value.split(".restore_to(", 1)[1]))
-        path = state_path(value, before[:binding.start()], literals)
+        path = state_path(value, before[:binding.start()], literals, settings)
 
     rest = expression[base.end():].strip()
     while rest:
@@ -139,7 +176,7 @@ def socket_suffixes(source, filename="<fixture>"):
             continue
         prefixes = []
         children = set()
-        settings = set()
+        settings = {}
         for call in re.finditer(
                 r"(\.prefix|\bTempDir::(?:new_with_prefix|with_prefix)|\btempdir_with_prefix|"
                 r"\boptions|\bManagedOptions::new|\bowned_old(?:_with_app_settings)?)\s*\(", body):
@@ -148,25 +185,22 @@ def socket_suffixes(source, filename="<fixture>"):
                 continue
             try:
                 args = list(arguments(body[call.end():]))
-                if call[1] == "options" and args:
-                    children.add(state_path(args[-1], before, literals))
-                    binding = re.search(r"\blet\s+(\w+)\s*=\s*(?:\w+::)*$", before)
+                if call[1] == "ManagedOptions::new" or (call[1] == "options" and args):
+                    binding = re.search(r"\blet\s+(?:mut\s+)?(\w+)\s*=\s*(?:\w+::)*$", before)
+                    # The new binding is not in scope inside its own initializer.
+                    scope = before[:binding.start()] if binding else before
+                    state = args[-1] if call[1] == "options" else args[1]
+                    child = state_path(state, scope, literals, settings)
+                    children.add(child)
                     if binding:
-                        settings.add(binding[1])
-                elif call[1] == "ManagedOptions::new":
-                    state = args[1]
-                    if re.fullmatch(r"\w+\.state_directory\(\)", state):
-                        # Reuses a previously scanned options constructor.
-                        if state.split(".")[0] not in settings:
-                            raise ValueError(state)
-                    else:
-                        children.add(state_path(state, before, literals))
+                        settings[binding[1], binding.start()] = child
                 elif call[1].startswith("owned_old"):
                     # owned_old_with_app_settings passes root.join("c") to options.
-                    children.add(state_path(args[0], before, literals) + "/c")
+                    child = state_path(args[0], before, literals, settings) + "/c"
+                    children.add(child)
                     binding = re.search(r"let \([^,]+,\s*(\w+),[^)]+\)\s*=\s*$", before)
                     if binding:
-                        settings.add(binding[1])
+                        settings[binding[1], binding.start()] = child
                 elif call[1] != "options":
                     prefix = re.sub(r"if cfg!\(windows\)\s*\{[^}]*\}\s*else\s*\{\s*(@\d+)\s*\}",
                                     r"\1", args[0])
@@ -255,6 +289,43 @@ class SocketContracts(unittest.TestCase):
             ManagedOptions::new(program, &parent.join("x\\y"), endpoint)?;
         '''
         self.assertEqual(self.checked_suffixes(fixture), {r'/ab"cXXXXXX/a"b/sub/x\y/gui.sock'})
+
+    def test_typed_state_paths_preserve_known_suffixes_and_reject_unknowns(self):
+        root = 'let root = tempfile::tempdir()?; let state = root.path().join("typed");'
+        for argument in ("LocalAbsolutePath::new(state)?", "verysync_sidecar::LocalAbsolutePath::parse(&state).unwrap()"):
+            call = root + f"let typed = {argument}; ManagedOptions::new(p, typed, endpoint)?;"
+            self.assertEqual(self.checked_suffixes(call), {"/.tmpXXXXXX/typed/gui.sock"})
+            with self.assertRaisesRegex(AssertionError, "unresolved socket path"):
+                self.checked_suffixes(call.replace("state =", "other ="))
+
+    def test_state_reuse_through_typed_bindings_and_restore(self):
+        fixture = r'''
+            let root = tempfile::tempdir()?;
+            let restored = backup.restore_to(LocalAbsolutePath::parse(root.path().join("x"))?).await?;
+            let base = options(&restored)?;
+            let state = LocalAbsolutePath::parse(base.state_directory()).unwrap();
+            ManagedOptions::new(p, state, endpoint)?;
+        '''
+        self.assertEqual(self.checked_suffixes(fixture), {"/.tmpXXXXXX/x/gui.sock"})
+        for invalid in ("unknown.state_directory()", "root.path()).or_else(dynamic"):
+            with self.assertRaisesRegex(AssertionError, "unresolved socket path"):
+                self.checked_suffixes(fixture.replace("base.state_directory()", invalid))
+
+    def test_rebound_settings_and_paths_cannot_reuse_a_short_suffix(self):
+        fixture = """
+            let root = tempfile::tempdir()?;
+            let mut state = root.path().join("x");
+            let mut base = options(&state)?;
+            REBIND
+            ManagedOptions::new(p, LocalAbsolutePath::parse(base.state_directory())?, endpoint)?;
+        """
+        self.assertEqual(self.checked_suffixes(fixture.replace("REBIND", "")), {"/.tmpXXXXXX/x/gui.sock"})
+        for change in ("let base = choose_settings(base, fallback)?;", "base = fallback;",
+                       "let base: Settings = fallback;", "{ let base = options(&state)?; }"):
+            with self.subTest(change=change), self.assertRaisesRegex(AssertionError, "unresolved socket path"):
+                self.checked_suffixes(fixture.replace("REBIND", change))
+        with self.assertRaisesRegex(AssertionError, "unresolved socket path"):
+            self.checked_suffixes(fixture.replace("let mut base", "state = fallback; let mut base"))
 
     def test_unknown_state_path_reports_source_location(self):
         root = 'let root = tempfile::Builder::new().prefix("a").tempdir()?;\n'

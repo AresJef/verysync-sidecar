@@ -13,9 +13,9 @@ async fn one_queued(stream: &EventSubscription) -> TestResult {
 async fn consumed_event(stream: &mut EventSubscription, id: u64) -> TestResult {
     assert!(matches!(
         next(stream).await?,
-        EventStreamItem::Event(event) if event.cursor.last_id == id && event.cursor.source == stream.cursor().source
+        EventStreamItem::Event(event) if event.cursor.last_id() == id && event.cursor.source() == stream.cursor().source()
     ));
-    assert_eq!(stream.cursor().last_id, id);
+    assert_eq!(stream.cursor().last_id(), id);
     Ok(())
 }
 
@@ -26,11 +26,11 @@ async fn consumed_gap(stream: &mut EventSubscription, previous: u64, resume: u64
     };
     assert_eq!(gap.reason, EventGapReason::MissingEvents);
     assert_eq!(gap.previous, old);
-    assert_eq!(gap.previous.last_id, previous);
-    assert_eq!(gap.resume_from.last_id, resume);
-    assert_eq!(gap.resume_from.source, old.source);
-    assert_eq!(gap.resume_from.device_id, old.device_id);
-    assert_eq!(gap.resume_from.engine_started_at, old.engine_started_at);
+    assert_eq!(gap.previous.last_id(), previous);
+    assert_eq!(gap.resume_from.last_id(), resume);
+    assert_eq!(gap.resume_from.source(), old.source());
+    assert_eq!(gap.resume_from.device_id(), old.device_id());
+    assert_eq!(gap.resume_from.engine_started_at(), old.engine_started_at());
     assert_eq!(stream.cursor(), &gap.resume_from);
     Ok(())
 }
@@ -40,9 +40,15 @@ async fn delivers_event_gap_event_with_the_consumed_cursor_and_resumes_from_the_
 {
     let server = Server::start().await?;
     let client = server.client().await?;
-    let mut stream = client.subscribe_events(fast()?.queue_capacity(1)?).await?;
+    let mut stream = client
+        .sync()
+        .subscribe_events(
+            verysync_sidecar::sync::ManagementEventSource::default(),
+            fast()?.queue_capacity(1)?,
+        )
+        .await?;
     let initial = stream.cursor().clone();
-    assert_eq!(initial.last_id, 1);
+    assert_eq!(initial.last_id(), 1);
     assert!(
         tokio::time::timeout(Duration::from_millis(35), stream.next())
             .await
@@ -56,19 +62,26 @@ async fn delivers_event_gap_event_with_the_consumed_cursor_and_resumes_from_the_
     ]);
 
     one_queued(&stream).await?;
-    assert_eq!(stream.cursor().last_id, 1);
+    assert_eq!(stream.cursor().last_id(), 1);
     consumed_event(&mut stream, 2).await?;
     one_queued(&stream).await?;
-    assert_eq!(stream.cursor().last_id, 2);
+    assert_eq!(stream.cursor().last_id(), 2);
     consumed_gap(&mut stream, 2, 3).await?;
     let saved = stream.cursor().clone();
     one_queued(&stream).await?;
-    assert_eq!(stream.cursor().last_id, 3);
+    assert_eq!(stream.cursor().last_id(), 3);
     consumed_event(&mut stream, 4).await?;
     stream.close().await?;
 
     let mut resumed = client
-        .subscribe_events(fast()?.queue_capacity(1)?.resume_from(saved)?)
+        .sync()
+        .subscribe_events(
+            verysync_sidecar::sync::ManagementEventSource::new(
+                verysync_sidecar::sync::EventSource::Standard,
+                Some(saved),
+            )?,
+            fast()?.queue_capacity(1)?,
+        )
         .await?;
     assert!(matches!(next(&mut resumed).await?,
         EventStreamItem::Gap(gap) if gap.reason == EventGapReason::ResumedContinuityUnverified));
@@ -80,7 +93,7 @@ async fn delivers_event_gap_event_with_the_consumed_cursor_and_resumes_from_the_
         next(&mut resumed).await?,
         EventStreamItem::Reconnected { .. }
     ));
-    assert_eq!(resumed.cursor().last_id, 4);
+    assert_eq!(resumed.cursor().last_id(), 4);
     server.replace(vec![event(4, "ConfigSaved"), event(5, "ConfigSaved")]);
     consumed_event(&mut resumed, 5).await?;
     resumed.close().await?;
@@ -94,7 +107,7 @@ async fn reports_each_gap_of_a_bounded_tail_on_each_management_source() -> TestR
     for source in [
         EventSource::Standard,
         EventSource::Disk,
-        EventSource::Filtered(EventFilter::new([EventKind::ConfigurationSaved])?),
+        EventSource::Filtered(EventFilter::from_set([EventKind::ConfigurationSaved])?),
     ] {
         let server = Server::start().await?;
         let client = server.client().await?;
@@ -124,23 +137,43 @@ async fn reports_each_gap_of_a_bounded_tail_on_each_management_source() -> TestR
         supply(&[1]);
         let options = fast()?.queue_capacity(1)?.batch_limit(3)?;
         let mut stream = match &source {
-            EventSource::Standard => client.subscribe_events(options).await?,
+            EventSource::Standard => {
+                client
+                    .sync()
+                    .subscribe_events(
+                        verysync_sidecar::sync::ManagementEventSource::default(),
+                        options,
+                    )
+                    .await?
+            }
             EventSource::Disk => {
                 client
-                    .subscribe_events(options.source(verysync_sidecar::sync::EventSource::Disk)?)
+                    .sync()
+                    .subscribe_events(
+                        verysync_sidecar::sync::ManagementEventSource::new(
+                            verysync_sidecar::sync::EventSource::Disk,
+                            None,
+                        )?,
+                        options,
+                    )
                     .await?
             }
             EventSource::Filtered(filter) => {
                 client
-                    .subscribe_events(options.source(
-                        verysync_sidecar::sync::EventSource::Filtered(filter.clone()),
-                    )?)
+                    .sync()
+                    .subscribe_events(
+                        verysync_sidecar::sync::ManagementEventSource::new(
+                            verysync_sidecar::sync::EventSource::Filtered(filter.clone()),
+                            None,
+                        )?,
+                        options,
+                    )
                     .await?
             }
             _ => unreachable!(),
         };
-        assert_eq!(stream.cursor().source, source);
-        assert_eq!(stream.cursor().last_id, 1);
+        assert_eq!(stream.cursor().source(), &source);
+        assert_eq!(stream.cursor().last_id(), 1);
         supply(&[1, 2, 3, 5, 8]);
         consumed_gap(&mut stream, 1, 2).await?;
         consumed_event(&mut stream, 3).await?;
@@ -153,7 +186,7 @@ async fn reports_each_gap_of_a_bounded_tail_on_each_management_source() -> TestR
         consumed_event(&mut stream, 10).await?;
         supply(&[10, 12]);
         one_queued(&stream).await?;
-        assert_eq!(stream.cursor().last_id, 10);
+        assert_eq!(stream.cursor().last_id(), 10);
         tokio::time::timeout(Duration::from_secs(3), stream.close()).await??;
         server.finish().await?;
         println!("event evidence: source={source:?} bounded_tail=true interior_gaps=2 global_id_independent=true closed_with_unconsumed_work=true");
@@ -165,7 +198,13 @@ async fn reports_each_gap_of_a_bounded_tail_on_each_management_source() -> TestR
 async fn a_duplicate_source_id_rejects_the_batch_without_advancing() -> TestResult {
     let server = Server::start().await?;
     let client = server.client().await?;
-    let mut stream = client.subscribe_events(fast()?.queue_capacity(1)?).await?;
+    let mut stream = client
+        .sync()
+        .subscribe_events(
+            verysync_sidecar::sync::ManagementEventSource::default(),
+            fast()?.queue_capacity(1)?,
+        )
+        .await?;
     let original = stream.cursor().clone();
     server.replace(vec![
         event(1, "StartupCompleted"),

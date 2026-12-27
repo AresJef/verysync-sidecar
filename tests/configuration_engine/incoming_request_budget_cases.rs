@@ -7,10 +7,12 @@ use verysync_sidecar::{
 };
 
 fn report_transport(stage: &str, error: &Error) {
-    if let Error::Transport { operation, source } = error {
+    if let Error::Transport {
+        operation, source, ..
+    } = error
+    {
         eprintln!(
-            "native signed incoming budget transport: stage={stage} operation={operation} timeout={} connect={} body={}",
-            source.is_timeout(), source.is_connect(), source.is_body()
+            "native signed incoming budget transport: stage={stage} operation={operation} kind={:?}",source.transport_kind()
         );
     }
 }
@@ -44,7 +46,10 @@ async fn native_signed_incoming_request_budgets_survive_restart_and_real_transfe
                         &GeneralOptionsPatch::default()
                             .overwrite_remote_device_names_on_connect(false),
                     ),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap(),
+                    ),
                 )
                 .await?,
         );
@@ -95,12 +100,24 @@ async fn native_signed_incoming_request_budgets_survive_restart_and_real_transfe
     let af = a
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                rw,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     let bf = b
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(ro, TargetPath::local(&received)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                ro,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&received).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     a.client()
         .folders()
@@ -141,7 +158,12 @@ async fn native_signed_incoming_request_budgets_survive_restart_and_real_transfe
                     .admin()
                     .change_preferences(
                         verysync_sidecar::admin::PreferenceChange::General(&patch),
-                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                        verysync_sidecar::OperationOptions::new(
+                            verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(
+                                30,
+                            ))
+                            .unwrap(),
+                        ),
                     )
                     .await?,
             );
@@ -157,7 +179,9 @@ async fn native_signed_incoming_request_budgets_survive_restart_and_real_transfe
         println!("native signed incoming budget stage: normally restart with {selected}");
         a.restart(
             None,
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await
         .inspect_err(|error| report_transport("restart sender", error))?

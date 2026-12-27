@@ -1,7 +1,6 @@
 //! Explicit native completion instructions, never evaluated as shell code.
 use super::{command::CliPlan, ManagedInstance};
 use crate::{ProcessDiagnostic, Result};
-use std::time::Duration;
 
 /// Exact native completion command selection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -76,17 +75,24 @@ impl ManagedInstance {
     /// invalidated. Cancellation requests cleanup rather than undoing an action.
     /// Failed or timed-out invocation may have changed native owned profile
     /// state and remains an uncertain mutation; no retry is automatic.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Timeout` if the deadline expires or a managed operation error if the program
+    /// cannot run under the required state and ownership constraints.
     pub async fn native_completion_instructions(
         &mut self,
         action: NativeCompletionAction,
-        timeout: Duration,
+        timeout: crate::NonZeroTimeout,
     ) -> Result<NativeCompletionExit> {
+        let timeout = timeout.as_duration();
         let mut arguments = vec!["install-completions".to_owned()];
         if action == NativeCompletionAction::Uninstall {
             arguments.push("--uninstall".to_owned());
         }
-        let exit = self
-            .run_stopped_cli(
+        let exit = crate::error::at_entry!(
+            "ManagedInstance::native_completion_instructions",
+            self.run_stopped_cli(
                 CliPlan {
                     arguments,
                     positional: Vec::new(),
@@ -96,7 +102,8 @@ impl ManagedInstance {
                 },
                 timeout,
             )
-            .await?;
+        )
+        .await?;
         Ok(NativeCompletionExit {
             action,
             code: exit.code,

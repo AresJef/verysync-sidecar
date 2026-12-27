@@ -1,12 +1,11 @@
 //! Observations of actual folder scanning phases, not fabricated server jobs.
 use std::collections::BTreeMap;
 use std::fmt;
-use std::time::Duration;
 
 use crate::{
-    Client, EngineEvent, Error, EventCursor, EventGap, EventKind, EventOptions, EventStreamItem,
-    EventSubscription, FolderId, FolderState, FolderStatus, ManagementWriteEvidence,
-    OperationCompletion, ResponseDiagnostic, Result, TargetPath,
+    Client, EngineEvent, Error, EventCursor, EventGap, EventKind, EventStreamItem,
+    EventStreamPolicy, EventSubscription, FolderId, FolderState, FolderStatus,
+    ManagementWriteEvidence, OperationCompletion, Result, TargetPath,
 };
 
 /// Which scope the engine should scan.
@@ -52,7 +51,6 @@ pub enum ScanFolderObservation {
 /// activity on the same engine and folder during the watch, even after a lost
 /// response. Coordinate other scan initiators before attributing it to this
 /// request. Checking whether specific files were indexed is a separate read.
-#[derive(Debug)]
 #[non_exhaustive]
 #[must_use]
 pub struct ScanWorkflowReport {
@@ -71,6 +69,7 @@ pub struct ScanWorkflowReport {
     /// A shared observation error or deadline after submission.
     pub observation_error: Option<Error>,
 }
+crate::internal::redact::private_debug!(ScanWorkflowReport);
 
 impl ScanWorkflowReport {
     /// Read the scan reply separately from observed folder activity. A scan cycle
@@ -252,7 +251,10 @@ impl ScanCycle {
             let from = state(&event, "from")?;
             let to = state(&event, "to")?;
             if matches!(from, FolderState::Unknown(_)) || matches!(to, FolderState::Unknown(_)) {
-                return Err(Error::ScanObservationLost);
+                return Err(Error::ObservationLost {
+                    issue: crate::ObservationIssue::ScanContinuity,
+                    context: crate::error::context!("ScanProgress::raw", Observe),
+                });
             }
             if to == FolderState::Scanning {
                 self.started.get_or_insert(event.cursor);
@@ -265,7 +267,10 @@ impl ScanCycle {
             }
             if from == FolderState::Scanning {
                 if self.started.is_none() {
-                    return Err(Error::ScanObservationLost);
+                    return Err(Error::ObservationLost {
+                        issue: crate::ObservationIssue::ScanContinuity,
+                        context: crate::error::context!("ScanProgress::raw", Observe),
+                    });
                 }
                 self.pending_end = Some((event.cursor, to));
             }
@@ -286,8 +291,14 @@ impl ScanCycle {
         folder_id: FolderId,
         snapshot: FolderStatus,
     ) -> Result<ScanCompletion> {
-        let started = self.started.clone().ok_or(Error::ScanObservationLost)?;
-        let (ended, exited_to) = self.pending_end.clone().ok_or(Error::ScanObservationLost)?;
+        let started = self.started.clone().ok_or(Error::ObservationLost {
+            issue: crate::ObservationIssue::ScanContinuity,
+            context: crate::error::context!("ScanProgress::raw", Observe),
+        })?;
+        let (ended, exited_to) = self.pending_end.clone().ok_or(Error::ObservationLost {
+            issue: crate::ObservationIssue::ScanContinuity,
+            context: crate::error::context!("ScanProgress::raw", Observe),
+        })?;
         self.phase = ScanPhase::Ended;
         Ok(ScanCompletion {
             folder_id,
@@ -314,22 +325,34 @@ impl crate::sync::SyncClient<'_> {
     /// This sends no scan command and returns no invented server job ID. The
     /// folder must be idle at admission. Subscribe before request_scan and
     /// coordinate other initiators; a cycle cannot be tied to one POST by ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ScanNotIdle` if the folder is busy or paused, or a request error if its initial
+    /// state cannot be read.
     pub async fn observe_next_scan(self, folder: &FolderId) -> Result<ScanObservation> {
-        let events = self
-            .0
-            .subscribe_events(EventOptions::default().reconnect_attempts(0)?)
-            .await?;
-        if self.0.folders().status(folder).await?.state != Some(FolderState::Idle) {
-            events.close().await?;
-            return Err(Error::ScanNotIdle);
-        }
-        Ok(ScanObservation {
-            client: self.0.clone(),
-            folder: folder.clone(),
-            events: Some(events),
-            cycle: ScanCycle::new(),
-            completion: None,
+        crate::error::at_entry!("SyncClient::observe_next_scan", async move {
+            let events = self
+                .subscribe_events(
+                    crate::ManagementEventSource::default(),
+                    EventStreamPolicy::default().reconnect_attempts(0)?,
+                )
+                .await?;
+            if self.0.folders().status(folder).await?.state != Some(FolderState::Idle) {
+                events.close().await?;
+                return Err(Error::ScanNotIdle {
+                    context: crate::error::context!("SyncClient::observe_next_scan", Observe),
+                });
+            }
+            Ok(ScanObservation {
+                client: self.0.clone(),
+                folder: folder.clone(),
+                events: Some(events),
+                cycle: ScanCycle::new(),
+                completion: None,
+            })
         })
+        .await
     }
 }
 
@@ -356,84 +379,120 @@ impl ScanObservation {
 
     /// Await an actual state/progress update. Cancelling this wait preserves the session.
     /// Unrelated events are ignored; any gap makes this observation indeterminate.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ObservationLost` when the scan can no longer be tracked, or propagates a stream
+    /// failure.
     pub async fn next_update(&mut self) -> Result<ScanUpdate> {
-        loop {
-            if self.cycle.phase == ScanPhase::ObservationLost {
-                return Err(Error::ScanObservationLost);
-            }
-            if self.completion.is_some() {
-                return Ok(self.update());
-            }
-            if self.cycle.has_ended() {
-                // Retain pending_end before this await: cancellation cannot lose
-                // the terminal event while a fresh snapshot request is pending.
-                let snapshot = self.client.folders().status(&self.folder).await?;
-                self.completion = Some(self.cycle.finish(self.folder.clone(), snapshot)?);
-                self.close_events().await?;
-                return Ok(self.update());
-            }
-            let incoming = self
-                .events
-                .as_mut()
-                .ok_or(Error::ScanObservationLost)?
-                .next()
-                .await;
-            let event = match incoming {
-                Some(Ok(EventStreamItem::Event(event))) => event,
-                Some(Ok(EventStreamItem::Gap(_))) | None => {
-                    self.cycle.lose_observation();
-                    self.close_events().await?;
-                    return Err(Error::ScanObservationLost);
-                }
-                Some(Ok(_)) => continue,
-                Some(Err(error)) => {
-                    self.cycle.lose_observation();
-                    self.close_events().await?;
-                    return Err(error);
-                }
-            };
-            if event.data()["folder"] != self.folder.as_str() {
-                continue;
-            }
-            match self.cycle.accept(event) {
-                Ok(true) => return Ok(self.update()),
-                Ok(false) => {}
-                Err(error) => {
-                    self.cycle.lose_observation();
-                    self.close_events().await?;
-                    return Err(error);
-                }
-            }
-        }
-    }
-
-    /// Wait for a real scan phase to end within a nonzero caller deadline.
-    /// Timeout/cancellation does not send a stop command or reset observation state.
-    pub async fn wait(&mut self, timeout: Duration) -> Result<ScanCompletion> {
-        if timeout.is_zero() {
-            return Err(Error::InvalidConfiguration {
-                reason: "scan observation deadline must be nonzero",
-            });
-        }
-        let deadline = tokio::time::Instant::now().checked_add(timeout).ok_or(
-            Error::InvalidConfiguration {
-                reason: "scan observation deadline is not representable",
-            },
-        )?;
-        tokio::time::timeout_at(deadline, async {
+        crate::error::at_entry!("ScanObservation::next_update", async move {
             loop {
-                if let Some(completion) = self.next_update().await?.completion {
-                    return Ok(completion);
+                if self.cycle.phase == ScanPhase::ObservationLost {
+                    return Err(Error::ObservationLost {
+                        issue: crate::ObservationIssue::ScanContinuity,
+                        context: crate::error::context!("ScanObservation::next_update", Observe),
+                    });
+                }
+                if self.completion.is_some() {
+                    return Ok(self.update());
+                }
+                if self.cycle.has_ended() {
+                    // Retain pending_end before this await: cancellation cannot lose
+                    // the terminal event while a fresh snapshot request is pending.
+                    let snapshot = self.client.folders().status(&self.folder).await?;
+                    self.completion = Some(self.cycle.finish(self.folder.clone(), snapshot)?);
+                    self.close_events().await?;
+                    return Ok(self.update());
+                }
+                let incoming = self
+                    .events
+                    .as_mut()
+                    .ok_or(Error::ObservationLost {
+                        issue: crate::ObservationIssue::ScanContinuity,
+                        context: crate::error::context!("ScanObservation::next_update", Observe),
+                    })?
+                    .next()
+                    .await;
+                let event = match incoming {
+                    Some(Ok(EventStreamItem::Event(event))) => event,
+                    Some(Ok(EventStreamItem::Gap(_))) | None => {
+                        self.cycle.lose_observation();
+                        self.close_events().await?;
+                        return Err(Error::ObservationLost {
+                            issue: crate::ObservationIssue::ScanContinuity,
+                            context: crate::error::context!(
+                                "ScanObservation::next_update",
+                                Observe
+                            ),
+                        });
+                    }
+                    Some(Ok(_)) => continue,
+                    Some(Err(error)) => {
+                        self.cycle.lose_observation();
+                        self.close_events().await?;
+                        return Err(error);
+                    }
+                };
+                if event.data()["folder"] != self.folder.as_str() {
+                    continue;
+                }
+                match self.cycle.accept(event) {
+                    Ok(true) => return Ok(self.update()),
+                    Ok(false) => {}
+                    Err(error) => {
+                        self.cycle.lose_observation();
+                        self.close_events().await?;
+                        return Err(error);
+                    }
                 }
             }
         })
         .await
-        .map_err(|_| Error::Timeout {
-            operation: "observe scan phase exit",
-        })?
+    }
+
+    /// Wait for a real scan phase to end within a nonzero caller deadline.
+    /// Timeout/cancellation does not send a stop command or reset observation state.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Timeout` when the observation deadline expires or propagates a scan observation
+    /// failure.
+    pub async fn wait(&mut self, timeout: crate::NonZeroTimeout) -> Result<ScanCompletion> {
+        crate::error::at_entry!("ScanObservation::wait", async move {
+            let deadline = tokio::time::Instant::now()
+                .checked_add(timeout.as_duration())
+                .ok_or(Error::InvalidInput {
+                    reason: "scan observation deadline is not representable",
+                    issue: crate::InputIssue::Format,
+                    context: crate::error::context!(
+                        "ScanObservation::wait",
+                        Validate,
+                        Some("timeout")
+                    ),
+                })?;
+            tokio::time::timeout_at(deadline, async {
+                loop {
+                    if let Some(completion) = self.next_update().await?.completion {
+                        return Ok(completion);
+                    }
+                }
+            })
+            .await
+            .map_err(|_| Error::Timeout {
+                operation: "observe scan phase exit",
+                source: None,
+                context: crate::error::context!("ScanObservation::wait", Receive),
+            })?
+        })
+        .await
     }
     /// Cancel this read-only observation and join its subscription task.
     /// An independently submitted scan request is not cancelled or stopped.
+    ///
+    /// # Errors
+    ///
+    /// Returns `TaskFailed` if the background task cannot be joined normally. Closing the reader
+    /// does not stop the engine.
     pub async fn close(mut self) -> Result<()> {
         self.close_events().await
     }
@@ -445,11 +504,14 @@ impl ScanObservation {
     }
 }
 fn state(event: &EngineEvent, key: &str) -> Result<FolderState> {
-    serde_json::from_value(event.data()[key].clone()).map_err(|_| Error::InvalidResponse {
+    serde_json::from_value(event.data()[key].clone()).map_err(|source| Error::InvalidResponse {
         operation: "observe scan state transition",
-        response: ResponseDiagnostic::new(
-            200,
-            serde_json::to_vec(event.data()).unwrap_or_default(),
-        ),
+        response: None,
+        issue: crate::ResponseIssue::Decode,
+        source: Some(crate::OpaqueError::new(
+            source,
+            crate::ErrorCategory::Transport,
+        )),
+        context: crate::error::context!("ScanObservation::next_update", Receive),
     })
 }

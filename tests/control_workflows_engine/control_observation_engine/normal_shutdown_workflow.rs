@@ -39,8 +39,11 @@ async fn fixture_options(root: &Path) -> TestResult<ManagedOptions> {
     let endpoint = ManagementEndpoint::http(&format!("http://127.0.0.1:{port}/"))?;
     Ok(ManagedOptions::new(
         base.program().clone(),
-        base.state_directory(),
-        endpoint,
+        verysync_sidecar::LocalAbsolutePath::parse(base.state_directory()).unwrap(),
+        verysync_sidecar::managed::ManagedBindTarget::LoopbackHttp {
+            endpoint: verysync_sidecar::managed::LoopbackEndpoint::new(endpoint).unwrap(),
+            local_api: verysync_sidecar::managed::HttpLocalApiPolicy::Preserve,
+        },
     )?)
 }
 
@@ -117,7 +120,9 @@ async fn exercise_shutdown(late: bool) -> TestResult {
     } else {
         Duration::from_secs(4)
     };
-    let result = core.shutdown(OperationOptions::new(overall));
+    let result = core.shutdown(OperationOptions::new(
+        verysync_sidecar::NonZeroTimeout::new(overall).unwrap(),
+    ));
     let report = tokio::select! {
         result = result => result?,
         ended = server.stopped() => {
@@ -188,12 +193,15 @@ async fn exercise_shutdown(late: bool) -> TestResult {
     assert_eq!(replacement.client().instance().device_id, device);
     assert_ne!(replacement.control_generation(), original);
     let replaced = replacement
-        .observe_control_exit(&original, Duration::from_secs(1))
+        .observe_control_exit(
+            &original,
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(1))?,
+        )
         .await;
     assert!(matches!(replaced, Err(Error::ManagedFailure { .. })));
     let exit = replacement
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(15),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;

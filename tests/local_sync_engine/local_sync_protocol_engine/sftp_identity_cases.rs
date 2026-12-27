@@ -2,8 +2,8 @@
 use super::{execute, options, storage_service, TestResult};
 use std::{path::Path, process::Command, time::Duration};
 use verysync_sidecar::{
-    sync::CreateLocalSyncJob, sync::LocalSyncMode, sync::StorageEndpoint, sync::StorageProtocol,
-    Error, ManagedInstance, TargetPath,
+    sync::CreateLocalSyncJob, sync::LocalSyncMode, sync::StorageProtocol, Error, ManagedInstance,
+    TargetPath,
 };
 
 const WORKER: &str = "VERYSYNC_SYNTHETIC_SFTP_IDENTITY_WORKER";
@@ -32,8 +32,11 @@ fn native_outcome<T>(result: &verysync_sidecar::Result<T>) -> TestResult<serde_j
     }
     let response = match error {
         Error::Api { response, .. }
-        | Error::Http { response }
-        | Error::InvalidResponse { response, .. } => response,
+        | Error::Http { response, .. }
+        | Error::InvalidResponse {
+            response: Some(response),
+            ..
+        } => response,
         _ => return Err("server-key observation did not receive an actual native response".into()),
     };
     // The private peer uses synthetic credentials. Retain the native response,
@@ -63,10 +66,12 @@ async fn worker(root: &Path) -> TestResult {
     if !uri.starts_with("sftp://127.0.0.1:") {
         return Err("loopback SFTP endpoint required".into());
     }
-    let endpoint = StorageEndpoint::remote(StorageProtocol::Sftp, uri)?
-        .connection_timeout_seconds(6)
-        .credentials(field("user")?, field("password")?)?
-        .insecure_tls(false)?;
+    let target = crate::storage_service::remote_target(StorageProtocol::Sftp, uri)?
+        .credentials(field("user")?, field("password")?)?;
+    let endpoint = crate::storage_service::configured_target(
+        target.endpoint(),
+        serde_json::json!({"insecureTls":false}),
+    )?;
     let wrong = field("wrong")?;
     let matching = field("matching")?;
     assert_ne!(wrong, matching);
@@ -77,9 +82,9 @@ async fn worker(root: &Path) -> TestResult {
             let policy = format!("* {key}\n");
             std::fs::write(&known, &policy)?;
             let state = root.join(format!("state-{kind}"));
-            let mut core = ManagedInstance::start(
-                options(&state)?.management_request_timeout(Duration::from_secs(30))?,
-            )
+            let mut core = ManagedInstance::start(options(&state)?.management_request_timeout(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
+            ))
             .await?;
             let identity = core.client().instance().device_id.clone();
             assert!(
@@ -101,7 +106,10 @@ async fn worker(root: &Path) -> TestResult {
                 let browse = core
                     .client()
                     .local_sync()
-                    .browse_storage_endpoint(&endpoint, "")
+                    .browse_storage_endpoint(
+                        &endpoint,
+                        &verysync_sidecar::folders::FolderScope::Root,
+                    )
                     .await;
                 let probe_outcome = native_outcome(&probe)?;
                 let browse_outcome = native_outcome(&browse)?;
@@ -122,9 +130,20 @@ async fn worker(root: &Path) -> TestResult {
                         .create_job(
                             &CreateLocalSyncJob::new(
                                 format!("synthetic {kind} host policy"),
-                                StorageEndpoint::local(TargetPath::local(&source))?,
+                                verysync_sidecar::sync::StorageTarget::new(
+                                    verysync_sidecar::sync::StorageBackend::Basic(
+                                        TargetPath::local(
+                                            verysync_sidecar::LocalAbsolutePath::parse(&source)
+                                                .unwrap(),
+                                        ),
+                                    ),
+                                    1,
+                                    verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+                                )?,
                                 endpoint.clone(),
-                                LocalSyncMode::MirrorAToB,
+                                LocalSyncMode::MirrorAToB {
+                                    delete_extraneous: false,
+                                },
                             )?
                             .ignore_permissions(true),
                         )
@@ -157,7 +176,7 @@ async fn worker(root: &Path) -> TestResult {
             .await;
             let exit = core
                 .shutdown(verysync_sidecar::OperationOptions::new(
-                    Duration::from_secs(15),
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
                 ))
                 .await
                 .and_then(crate::lifecycle::confirmed_exit)?;
@@ -201,8 +220,8 @@ fn run_worker(root: &Path, peer: &storage_service::Service) -> TestResult<serde_
     super::isolated_case_child::handoff(
         root,
         &serde_json::json!({
-            "uri":peer.endpoint.uri(),"user":peer.endpoint.extra()["user"],
-            "password":peer.endpoint.extra()["password"],"wrong":wrong,"matching":matching
+            "uri":peer.endpoint.endpoint().uri(),"user":peer.endpoint.endpoint().extra()["user"],
+            "password":peer.endpoint.endpoint().extra()["password"],"wrong":wrong,"matching":matching
         }),
     )?;
     let receipt = super::isolated_case_child::exact(

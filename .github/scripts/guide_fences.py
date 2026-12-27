@@ -50,8 +50,44 @@ def discover_all(path, text):
             yield group, language, start, "\n".join(body)
             fence = None
         else:
-            if tag not in RUST | OTHER and not (tag in HISTORY and group == "migration"):
+            if (tag not in RUST | OTHER and not (tag in HISTORY and group == "migration")
+                    and not (tag in BEFORE and path.stem == CURRENT_MIGRATION)):
                 raise ValueError(f"{path}:{number} unrecognized fence {tag!r}")
             fence, language, start, body = marker, tag, number, []
     if fence:
         raise ValueError(f"{path}:{start} unclosed fence")
+
+
+CURRENT_MIGRATION = "migration-0.2-to-0.3"
+BEFORE = {"text,0.2.0", "text,0.2"}
+
+
+def current_text(path, text):
+    """Mask only historical migration examples, retaining source line numbers."""
+    if path.stem == MIGRATION:
+        return ""
+    if path.stem != CURRENT_MIGRATION:
+        return text
+    lines = text.splitlines()
+    blocks = {start: (tag, len(body.splitlines()) + 2)
+              for _, tag, start, body in discover_all(path, text)}
+    before = False
+    end = 0
+    for number, line in enumerate(lines, 1):
+        if number <= end:
+            continue
+        if number in blocks:
+            tag, length = blocks[number]
+            end = number + length - 1
+            if before or tag in BEFORE:
+                lines[number - 1:end] = [""] * length
+            continue
+        if re.match(r"^#{1,6} ", line):
+            before = bool(re.fullmatch(r"#{1,6} Before(?: \(0\.2(?:\.0)?\))?\s*", line, re.I))
+        if before:
+            lines[number - 1] = ""
+        # W0 checks previous and replacement paths separately against both crates.
+        row = re.fullmatch(r"\| [a-z,]+ \| [\w:]+ \| `[^`|]+` \| (`[^`|]+`) \|", line)
+        if row:
+            lines[number - 1] = row[1]
+    return "\n".join(lines)

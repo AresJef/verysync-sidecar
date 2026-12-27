@@ -34,11 +34,15 @@ impl StartupCase {
         let endpoint = ManagementEndpoint::http(&format!("http://{}", blocker.local_addr()?))?;
         let state = root.join("state");
         let settings = ManagedOptions::new(
-            LocalProgram::new(&binary)?.expected_sha256(sha),
-            &state,
-            endpoint,
+            LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(&binary)?)
+                .expected_sha256(sha),
+            verysync_sidecar::LocalAbsolutePath::parse(&state).unwrap(),
+            verysync_sidecar::managed::ManagedBindTarget::LoopbackHttp {
+                endpoint: verysync_sidecar::managed::LoopbackEndpoint::new(endpoint).unwrap(),
+                local_api: verysync_sidecar::managed::HttpLocalApiPolicy::Preserve,
+            },
         )?
-        .startup_timeout(Duration::from_secs(25))?;
+        .startup_timeout(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(25)).unwrap());
         Ok(Self {
             root,
             binary,
@@ -169,9 +173,9 @@ pub(super) async fn inventory(binary: &Path) -> TestResult<Vec<u32>> {
 async fn core_created(binary: &Path, state: &Path) -> TestResult<Vec<u32>> {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        // A fresh case's core capture is created only after all metadata helpers
-        // completed. A real exact-image PID then proves a core was created.
-        if state.join(".verysync-sidecar-core.log").try_exists()? {
+        // Fresh state is marked configured after the last metadata helper exits.
+        // The exact-image PID then identifies the core even before its first log flush.
+        if state.join(".verysync-sidecar-configured").try_exists()? {
             let pids = inventory(binary).await?;
             if !pids.is_empty() {
                 return Ok(pids);
@@ -237,9 +241,9 @@ async fn managed_start_separates_created_from_ready_and_keeps_legacy_cause() -> 
     use verysync_sidecar::{operation::OperationDispatch, Error};
     let mut case = StartupCase::blocked()?;
     let mut pending = Box::pin(ManagedInstance::start(
-        case.settings
-            .clone()
-            .startup_timeout(Duration::from_secs(18))?,
+        case.settings.clone().startup_timeout(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(18)).unwrap(),
+        ),
     ));
     tokio::select! {
         result = &mut pending => return Err(format!("startup ended before independent creation was observed: {result:?}").into()),
@@ -274,7 +278,7 @@ async fn managed_start_separates_created_from_ready_and_keeps_legacy_cause() -> 
     );
     println!("workflow ready: The owned core authenticated on its selected endpoint.");
     core.shutdown(verysync_sidecar::OperationOptions::new(
-        Duration::from_secs(10),
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
     ))
     .await
     .and_then(crate::lifecycle::confirmed_exit)?;
@@ -380,7 +384,7 @@ async fn cancelled_start_inner(mut case: StartupCase, persistent: bool) -> TestR
     assert_eq!(Sha256::digest(std::fs::read(&sample)?), sample_sha);
     retried
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(|report| crate::lifecycle::confirmed_exit_stage("retried_shutdown", report))
@@ -393,7 +397,7 @@ async fn cancelled_start_inner(mut case: StartupCase, persistent: bool) -> TestR
     drop(retried);
     canary
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(|report| crate::lifecycle::confirmed_exit_stage("canary_shutdown", report))
@@ -440,7 +444,7 @@ async fn cancelled_start_by_caller_deadline_releases_actual_created_processes() 
     );
     retried
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
@@ -456,7 +460,7 @@ async fn cancelled_start_by_sdk_deadline_cleans_an_observed_process() -> TestRes
     let settings = case
         .settings
         .clone()
-        .startup_timeout(Duration::from_secs(12))?;
+        .startup_timeout(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(12)).unwrap());
     let mut pending = Box::pin(ManagedInstance::start(settings));
     let seen = tokio::select! {
         result = &mut pending => {
@@ -496,7 +500,7 @@ async fn cancelled_start_by_sdk_deadline_cleans_an_observed_process() -> TestRes
         .contains(&retried.process_id()));
     retried
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
@@ -586,14 +590,14 @@ async fn cancelled_start_by_runtime_shutdown_keeps_cleanup_independent() -> Test
         .contains(&retried.process_id()));
     retried
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
     drop(retried);
     canary
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
@@ -616,7 +620,7 @@ async fn cancelled_start_partial_identity_and_configuration_require_explicit_rep
     let sample_sha = Sha256::digest(std::fs::read(&sample)?);
     first
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
@@ -790,7 +794,7 @@ async fn cancelled_start_partial_identity_and_configuration_require_explicit_rep
         .contains(&restored.process_id()));
     restored
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
@@ -821,15 +825,22 @@ async fn cancelled_start_dangling_control_links_are_not_fresh_state() -> TestRes
         // Public checksum rejection admits a new private state but executes no
         // helper or identity generation. This models an interrupted early start.
         let seed = ManagedOptions::new(
-            LocalProgram::new(&case.binary)?.expected_sha256([0; 32]),
-            &case.state,
-            case.settings.management_endpoint().clone(),
+            LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(&case.binary)?)
+                .expected_sha256([0; 32]),
+            verysync_sidecar::LocalAbsolutePath::parse(&case.state).unwrap(),
+            verysync_sidecar::managed::ManagedBindTarget::LoopbackHttp {
+                endpoint: verysync_sidecar::managed::LoopbackEndpoint::new(
+                    case.settings.management_endpoint().clone(),
+                )
+                .unwrap(),
+                local_api: verysync_sidecar::managed::HttpLocalApiPolicy::Preserve,
+            },
         )?;
         assert!(matches!(
             ManagedInstance::start(seed)
                 .await
                 .map_err(verysync_sidecar::Error::from),
-            Err(verysync_sidecar::Error::ProgramRejected { .. })
+            Err(verysync_sidecar::Error::InvalidArtifact { .. })
         ));
         wait_state_available(&case.state).await?;
         let sample = case.state.join("retained.bin");
@@ -844,7 +855,11 @@ async fn cancelled_start_dangling_control_links_are_not_fresh_state() -> TestRes
             Err(verysync_sidecar::Error::LocalIo { .. }) => "local_io",
             Err(_) => "other_error",
             Ok(mut instance) => {
-                instance.force_stop(Duration::from_secs(10)).await?;
+                instance
+                    .force_stop(
+                        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+                    )
+                    .await?;
                 "accepted"
             }
         };
@@ -870,7 +885,7 @@ async fn cancelled_start_dangling_control_links_are_not_fresh_state() -> TestRes
             assert_eq!(std::fs::read(&sample)?, b"synthetic cold-state sample");
             repaired
                 .shutdown(verysync_sidecar::OperationOptions::new(
-                    Duration::from_secs(10),
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
                 ))
                 .await
                 .and_then(crate::lifecycle::confirmed_exit)?;

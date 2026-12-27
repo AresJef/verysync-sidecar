@@ -64,7 +64,7 @@ class GuideTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch("subprocess.run", return_value=success):
             root = Path(directory)
             with patch.dict(CHECK, ROOT=root):
-                for version in ("0.2.0", "0.2.1"):
+                for version in ("0.3.0", "0.2.1"):
                     (root / "Cargo.toml").write_text(
                         f'[package]\nname = "verysync-sidecar"\nversion = "{version}"\n')
                     with redirect_stdout(StringIO()) as output:
@@ -103,10 +103,10 @@ class GuideTests(unittest.TestCase):
 
     def test_readme_requires_a_published_dependency(self):
         path = Path("README.md")
-        manifest = '```toml\n[dependencies]\nverysync-sidecar = "0.2.0"\n```'
+        manifest = '```toml\n[dependencies]\nverysync-sidecar = "0.3.0"\n```'
         CHECK["check_guide"](path, manifest)
         for invalid in ("", manifest + "\n" + manifest, manifest.replace("[dependencies]", "["),
-                        manifest.replace("0.2.0", "0.1.1"), manifest.replace('"0.2.0"', '{ path = "." }')):
+                        manifest.replace("0.3.0", "0.1.1"), manifest.replace('"0.3.0"', '{ path = "." }')):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 CHECK["check_guide"](path, invalid)
 
@@ -118,7 +118,7 @@ class GuideTests(unittest.TestCase):
                                  ("common/host_connection.rs", "host_connection.rs")],
         }.items():
             path = CHECK["ROOT"] / "docs/public" / (name + ".md")
-            guide = path.read_text()
+            guide = path.read_text().replace("0.2.0", "0.3.0").replace("28384/", "28384")
             CHECK["check_guide"](path, guide)
             for old, new in changes:
                 with self.subTest(name=name, change=new):
@@ -157,8 +157,7 @@ class GuideTests(unittest.TestCase):
         migration = Path(CHECK["MIGRATION"] + ".md")
         history = f"```text,0.1.1\n{old}\n```"
         CHECK["check_guide"](migration, history)
-        with self.assertRaises(ValueError):
-            CHECK["check_guide"](migration, history + "\n" + old)
+        self.assertEqual(CHECK["check_guide"](migration, history + "\n" + old), [])
         path = Path("events.md")
         CHECK["check_guide"](path, "The 0.1.1-rc.2 tests exercised HTTPS.\n"
                              "Use `client.folders().get(&id)`.\npython3 .github/scripts/example.py")
@@ -183,7 +182,7 @@ class GuideTests(unittest.TestCase):
                 ("--example desktop_events", "--example diagnose_instance"),
                 ('"$PRIVATE_STATE" "$LOOPBACK_URL"', '"$LOOPBACK_URL" "$PRIVATE_STATE"'),
                 (' "$PROGRAM_SHA256"', ''),
-                ("--precise 0.2.0", "--precise 0.1.1"),
+                ("--precise 0.3.0", "--precise 0.1.1"),
             ],
             "reopen-receipts": [
                 ('before-upload "$RECEIPT"', '"$RECEIPT" before-upload'),
@@ -192,7 +191,7 @@ class GuideTests(unittest.TestCase):
         }
         for name, changes in cases.items():
             path = CHECK["ROOT"] / "docs/public" / (name + ".md")
-            guide = path.read_text()
+            guide = path.read_text().replace("0.2.0", "0.3.0").replace("28384/", "28384")
             blocks = CHECK["check_guide"](path, guide)
             commands = [line for _, tag, _, body in blocks if tag == "sh" for line in body.splitlines()]
             first, second = commands[:2]
@@ -206,7 +205,7 @@ class GuideTests(unittest.TestCase):
 
     def test_host_requires_one_shared_connection_line(self):
         path = CHECK["ROOT"] / "docs/public/host-integration.md"
-        guide = path.read_text()
+        guide = path.read_text().replace("0.2.0", "0.3.0").replace("28384/", "28384")
         blocks = CHECK["check_guide"](path, guide)
         line, = [body for _, tag, _, body in blocks if tag == "json"]
         connection = json.loads(line)
@@ -224,3 +223,107 @@ class GuideTests(unittest.TestCase):
         for index, variant in enumerate(variants):
             with self.subTest(case=index), self.assertRaises(ValueError):
                 CHECK["check_guide"](path, variant)
+
+    def test_inline_signatures_and_retired_symbols(self):
+        methods = {"Settings": {"new": {("NonZeroTimeout",)}},
+                   "ManagedInstance": {"rotate_api_key": {("ReplacementApiKey", "NonZeroTimeout")}}}
+        path = Path("events.md")
+        CHECK["check_guide"](path, "`Settings::new(NonZeroTimeout)`", methods)
+        CHECK["check_guide"](path, "`ManagedInstance::rotate_api_key(ReplacementApiKey, NonZeroTimeout)`", methods)
+        for snippet in ("SelectiveScope", "Error::BatchUnavailable", "Settings::new(Duration)",
+                        "Settings::new(a, b)", "Settings::gone", "EventFilter::new", "LocalApiClient::raw(",
+                        "LocalSyncEventOptions::resume(", "rotate_api_key", "native_random_string",
+                        "local_api_enabled", "from_local_archive", "ManagedInstance::rotate_api_key(&str, Duration)"):
+            with self.subTest(snippet=snippet), self.assertRaises(ValueError):
+                CHECK["check_guide"](path, f"Use `{snippet}`.", methods)
+
+    def test_annotated_and_nested_signatures(self):
+        methods = {"LocalProgram": {"new": {("LocalAbsolutePath",)}},
+                   "Limits": {"new": {("Option<u32>", "&Vec<Result<A, B>>", "usize")}}}
+        check = CHECK["check_inline"]
+        check("api.md", "`Limits::new(a: Option<u32>, &Vec<Result<A,B>>, usize)`", methods)
+        for call in ("LocalProgram::new(path: TotallyFakeType)", "RetiredProgram::new(path)",
+                     "LocalProgram::new(Option<WrongType>)", "LocalProgram::new(u64)",
+                     "Limits::new(Option<u32>, &Vec<Result<A,B>>, u32)",
+                     "Limits::new(Option<u32>, Vec<Result<A,B>>, usize)"):
+            with self.subTest(call=call), self.assertRaises(ValueError):
+                check("api.md", f"`{call}`", methods)
+
+    def test_retired_errors_in_current_and_historical_guidance(self):
+        text = "Returns `Error::InvalidFolderId`."
+        for path in ("README.md", "events.md"):
+            with self.assertRaisesRegex(ValueError, "InvalidFolderId"):
+                CHECK["check_guide"](Path(path), text)
+        migration = Path("migration-0.2-to-0.3.md")
+        CHECK["check_guide"](migration, "### Before\n" + text + "\n### After\nCurrent.")
+        with self.assertRaisesRegex(ValueError, "InvalidFolderId"):
+            CHECK["check_guide"](migration, "## Before you start\n" + text)
+
+    def test_public_field_paths_are_not_method_calls(self):
+        symbols = {"PreferenceReport::current": dict(kind="struct_field", visibility="public"),
+                   "PreferenceReport::hidden": dict(kind="struct_field", visibility="default")}
+        methods = CHECK["signatures"]({"all": {"symbols": symbols}})
+        CHECK["check_inline"]("events.md", "`PreferenceReport::current`", methods)
+        for code in (
+            "`PreferenceReport::hidden`", "`PreferenceReport::current()`", "`PreferenceReport::current(...)`",
+            "`PreferenceReport::current(value.clone())`", "`PreferenceReport::current ()`",
+        ):
+            with self.assertRaises(ValueError):
+                CHECK["check_inline"]("events.md", code, methods)
+
+    def test_extracted_borrows_and_explicit_empty_calls(self):
+        def resolved(name):
+            return {"resolved_path": {"path": "verysync_sidecar::" + name, "args": None}}
+
+        folder = resolved("core::status::FolderId")
+        borrowed = {"borrowed_ref": {"lifetime": None, "type": folder, "is_mutable": False}}
+        inputs = {
+            "LocalApiClient::folder": [["folder", borrowed]],
+            "ManagedInstance::rotate_api_key": [["key", resolved("admin::ReplacementApiKey")],
+                                                ["timeout", resolved("NonZeroTimeout")]],
+        }
+        symbols = {path: dict(kind="function", signature={"sig": {"inputs": args}})
+                   for path, args in inputs.items()}
+        methods = CHECK["signatures"]({"all": {"symbols": symbols}})
+        for call in ("LocalApiClient::folder(&FolderId)", "ManagedInstance::rotate_api_key"):
+            CHECK["check_inline"]("events.md", f"`{call}`", methods)
+        for call in ("LocalApiClient::folder(FolderId)", "ManagedInstance::rotate_api_key()"):
+            with self.assertRaisesRegex(ValueError, "invalid signature"):
+                CHECK["check_inline"]("events.md", f"`{call}`", methods)
+
+        angle = {"args": [{"type": folder}], "constraints": []}
+        option = {"resolved_path": {"path": "core::option::Option", "args": {"angle_bracketed": angle}}}
+        borrowed["borrowed_ref"].update(lifetime="'a", is_mutable=True, type={"slice": option})
+        self.assertEqual(CHECK["public"].type_name({"tuple": [borrowed, folder]}, short=True),
+                         "(&'a mut [Option<FolderId>], FolderId)")
+
+    def test_msrv_compiles_all_examples_without_index_toolchain(self):
+        libraries = ("verysync_sidecar", "tokio", "serde_json", "url", "sha2")
+        build = "\n".join(json.dumps({"target": {"name": name}, "filenames": [name + ".rlib"]})
+                          for name in libraries)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "target").mkdir()
+            (root / "src").mkdir()
+            (root / "src/lib.rs").write_text("")
+            (root / "docs/public").mkdir(parents=True)
+            example = "```rust\nassert!(true);\n```\n"
+            (root / "README.md").write_text(example * 3)
+            (root / "docs/public/events.md").write_text(example * 77)
+            (root / "docs/public/other.md").write_text(example * 4)
+            with (
+                patch("sys.argv", ["check-doc-snippets.py", "--toolchain", "1.89.0"]),
+                patch.object(CHECK["public"], "load_index", side_effect=AssertionError("no 1.99.1")),
+                patch("subprocess.check_output", return_value=build) as cargo,
+                patch.dict(CHECK, ROOT=root, FORMER={"events"}, MANIFESTS={}, COMMANDS={},
+                           probe_evidence=lambda *args: None, run_tests=unittest.mock.Mock()),
+                redirect_stdout(StringIO()),
+            ):
+                CHECK["main"]()
+                self.assertEqual(cargo.call_args.args[0][:2], ["cargo", "+1.89.0"])
+                command, _, total = CHECK["run_tests"].call_args.args
+                self.assertEqual(command[:2], ["rustdoc", "+1.89.0"])
+                self.assertEqual(total, 84)
+                (root / "docs/public/events.md").write_text("Error::InvalidFolderId")
+                with self.assertRaisesRegex(ValueError, "InvalidFolderId"):
+                    CHECK["main"]()

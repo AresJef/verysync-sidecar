@@ -13,8 +13,9 @@ async fn dot_ids_in_create_options_and_native_share_preparation_send_no_registra
     let rejected = |error| {
         matches!(
             error,
-            Error::InvalidConfiguration {
-                reason: "dot-segment folder IDs cannot be addressed by an item URL"
+            Error::InvalidInput {
+                reason: "expected a nonempty, non-dot folder identifier without controls",
+                ..
             }
         )
     };

@@ -30,7 +30,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("http") => {
             ManagementEndpoint::http(address.to_str().ok_or("HTTP URL must be UTF-8")?)?
         }
-        Some("socket") => ManagementEndpoint::unix_socket(PathBuf::from(address))?,
+        Some("socket") => ManagementEndpoint::unix_socket(
+            verysync_sidecar::LocalAbsolutePath::parse(PathBuf::from(address))?,
+        )?,
         _ => return Err("Choose http for a URL or socket for a Unix socket path.".into()),
     };
     let expected = if let Some(id) = args.next() {
@@ -61,8 +63,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = Client::connect(options).await?;
     let info = client.instance();
     println!(
-        "Connected: {} {} {} {}",
-        info.device_id, info.version.version, info.version.os, info.version.arch
+        "Connected: VerySync {} on {} {}.",
+        info.version.version, info.version.os, info.version.arch
     );
     let system = client.system_status().await?;
     match system.uptime_seconds {

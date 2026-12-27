@@ -14,17 +14,14 @@ async fn public_full_download_rejects_directories_and_preserves_explicit_archive
             use verysync_sidecar::{Client, ConnectOptions};
 
             const MANAGEMENT_LIMIT: usize = 16 * 1024;
-            let limits = ResourceTransferOptions {
-                max_bytes: 3 * 1024 * 1024,
-                deadline: Duration::from_secs(20),
-            };
+            let limits = ResourceTransferOptions::new(verysync_sidecar::ByteLimit::new(3 * 1024 * 1024).unwrap(),verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(20)).unwrap());
             let client = Client::connect(
                 ConnectOptions::new(
                     client.endpoint().clone(),
                     client.admin().gui_authentication().await?.api_key()?,
                 )
                 .expected_device_id(client.instance().device_id.clone())
-                .response_limit(MANAGEMENT_LIMIT)?,
+                .response_limit(verysync_sidecar::ResponseLimit::new(MANAGEMENT_LIMIT).unwrap()),
             )
             .await?;
             std::fs::create_dir(profile.join("batch"))?;
@@ -35,13 +32,13 @@ async fn public_full_download_rejects_directories_and_preserves_explicit_archive
             ] {
                 std::fs::write(profile.join("batch").join(name), data)?;
             }
-            let batch = volume.clone().child("batch")?;
+            let batch = volume.clone().child(&verysync_sidecar::files::PathSegment::parse("batch").unwrap())?;
             let directory_archive = output_root.join("directory.zip");
             let directory_receipt = client
                 .files().download_resource_archive(
                     &batch,
                     ResourceArchiveFormat::Zip,
-                    &directory_archive,
+                    &verysync_sidecar::LocalAbsolutePath::parse(&directory_archive).unwrap(),
                     &limits,
                 )
                 .await?;
@@ -54,9 +51,9 @@ async fn public_full_download_rejects_directories_and_preserves_explicit_archive
             let selected_receipt = client
                 .files().download_selected_resources(
                     &volume,
-                    &[TargetPath::local(Path::new("batch").join("first.txt"))],
+                    &[verysync_sidecar::RelativeSubpath::parse("batch/first.txt").unwrap()],
                     ResourceArchiveFormat::Zip,
-                    &selected,
+                    &verysync_sidecar::LocalAbsolutePath::parse(&selected).unwrap(),
                     &limits,
                 )
                 .await?;
@@ -82,10 +79,10 @@ async fn public_full_download_rejects_directories_and_preserves_explicit_archive
                 ("larger.txt", larger.as_slice()),
             ] {
                 std::fs::write(profile.join(name), fixture)?;
-                let item = volume.clone().child(name)?;
+                let item = volume.clone().child(&verysync_sidecar::files::PathSegment::parse(name).unwrap())?;
                 let output = output_root.join(format!("received-{name}"));
                 let receipt = client
-                    .files().download_resource(&item, &output, None, &limits)
+                    .files().download_resource(&item, &verysync_sidecar::LocalAbsolutePath::parse(&output).unwrap(), None, &limits)
                     .await?;
                 assert_eq!(receipt.content_range(), None, "{name}");
                 assert_eq!(receipt.bytes, fixture.len() as u64, "{name}");
@@ -93,12 +90,12 @@ async fn public_full_download_rejects_directories_and_preserves_explicit_archive
                 assert!(std::fs::read(output)? == fixture, "{name} bytes differ");
             }
 
-            let file = volume.clone().child("plain.txt")?;
+            let file = volume.clone().child(&verysync_sidecar::files::PathSegment::parse("plain.txt").unwrap())?;
             let output = output_root.join("range.bin");
             let range = client
                 .files().download_resource(
                     &file,
-                    &output,
+                    &verysync_sidecar::LocalAbsolutePath::parse(&output).unwrap(),
                     Some(ResourceByteRange::new(2, 8)?),
                     &limits,
                 )
@@ -113,7 +110,7 @@ async fn public_full_download_rejects_directories_and_preserves_explicit_archive
             let sentinel = b"existing output must remain";
             std::fs::write(&sentinel_path, sentinel)?;
             assert!(client
-                .files().download_resource(&file, &sentinel_path, None, &limits)
+                .files().download_resource(&file, &verysync_sidecar::LocalAbsolutePath::parse(&sentinel_path).unwrap(), None, &limits)
                 .await
                 .is_err());
             #[cfg(unix)]
@@ -121,7 +118,7 @@ async fn public_full_download_rejects_directories_and_preserves_explicit_archive
                 let link = output_root.join("existing-link");
                 std::os::unix::fs::symlink(&sentinel_path, &link)?;
                 assert!(client
-                    .files().download_resource(&file, &link, None, &limits)
+                    .files().download_resource(&file, &verysync_sidecar::LocalAbsolutePath::parse(&link).unwrap(), None, &limits)
                     .await
                     .is_err());
                 assert!(std::fs::symlink_metadata(link)?.file_type().is_symlink());
@@ -130,7 +127,7 @@ async fn public_full_download_rejects_directories_and_preserves_explicit_archive
 
             let original = b"the preflight file stays intact";
             std::fs::write(profile.join("switch"), original)?;
-            let switched = volume.clone().child("switch")?;
+            let switched = volume.clone().child(&verysync_sidecar::files::PathSegment::parse("switch").unwrap())?;
             assert!(!client.files().resource_info(&switched).await?.is_dir);
             let retained = profile.join("original-kept");
             std::fs::rename(profile.join("switch"), &retained)?;
@@ -140,12 +137,12 @@ async fn public_full_download_rejects_directories_and_preserves_explicit_archive
             let mut violations = Vec::new();
             for (case, path) in [
                 ("nonempty", batch),
-                ("empty", volume.child("empty-dir")?),
+                ("empty", volume.child(&verysync_sidecar::files::PathSegment::parse("empty-dir").unwrap())?),
                 ("replaced-file", switched),
             ] {
                 let destination = output_root.join(format!("unexpected-{case}"));
                 let result = client
-                    .files().download_resource(&path, &destination, None, &limits)
+                    .files().download_resource(&path, &verysync_sidecar::LocalAbsolutePath::parse(&destination).unwrap(), None, &limits)
                     .await;
                 let output_created = match std::fs::symlink_metadata(&destination) {
                     Ok(_) => true,
@@ -183,7 +180,7 @@ async fn public_full_download_rejects_directories_and_preserves_explicit_archive
     .await;
     let exit = core
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(15),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;

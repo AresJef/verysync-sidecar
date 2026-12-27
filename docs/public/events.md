@@ -11,13 +11,17 @@ relying on later updates. Store the position only after your application has
 processed the item and any required refresh.
 
 ```rust
-use verysync_sidecar::{Client, sync::EventOptions, sync::EventStreamItem, Result};
+use verysync_sidecar::{Client, sync::EventStreamPolicy, sync::EventStreamItem, Result};
 
 async fn observe(client: &Client) -> Result<()> {
-    let options = EventOptions::default()
+    let options = EventStreamPolicy::default()
         .queue_capacity(32)?
         .reconnect_attempts(3)?;
-    let mut subscription = client.subscribe_events(options).await?;
+    let mut subscription = client.sync().subscribe_events(
+        verysync_sidecar::sync::ManagementEventSource::new(
+            verysync_sidecar::sync::EventSource::Standard, None,
+        )?, options,
+    ).await?;
     while let Some(item) = subscription.next().await {
         match item? {
             EventStreamItem::Event(event) => {
@@ -41,8 +45,14 @@ async fn observe(client: &Client) -> Result<()> {
 }
 ```
 
+Choose an `EventByteBudget` for `EventBuffer::Management` and pass it to
+`EventStreamPolicy::budget` to change the 4 MiB default. Shared readers use
+`EventBuffer::SharedRing` with an 8 MiB default. If a reader falls behind,
+`Gap(SubscriberLagged)` pauses that reader until resync. A terminal stream
+error ends observation. Recheck the current snapshot before resuming.
+
 Without a resume cursor, `subscribe_events` establishes the current position
-before returning and excludes earlier history. `EventOptions::resume_from`
+before returning and excludes earlier history. `ManagementEventSource::new(source, Some(cursor))`
 accepts a previously consumed `EventCursor`. A cursor includes the authenticated
 device ID, native `EventSource`, last sequence ID and the engine's reported start
 time when available. Ordinary and disk buffers have independent sequence IDs;
@@ -79,14 +89,14 @@ a paused reader returns `None`, it keeps returning `None` until an in-place
 `resync().await` succeeds. Upstream gaps can affect every reader.
 
 ```rust,no_run
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 use verysync_sidecar::{Error, folders::SharedFolderObservation, sync::EventStreamItem};
 
 async fn wait_once(
     reader: &mut SharedFolderObservation,
     handle: impl FnOnce(&EventStreamItem),
 ) -> Result<(), Arc<Error>> {
-    match reader.next_within(Duration::from_secs(2)).await {
+    match reader.next_within(verysync_sidecar::NonZeroTimeout::from_secs(2).map_err(Arc::new)?).await {
         Ok(Some(Ok(item))) => handle(&item),
         Ok(Some(Err(cause))) => return Err(cause),
         Ok(None) if reader.needs_resync() => eprintln!("Reader paused until resync"),
@@ -109,8 +119,8 @@ Confirm delivery and synchronization separately on isolated engines.
 
 ## Disk changes
 
-Pass `EventOptions::default().source(EventSource::Disk)?` to
-`Client::subscribe_events` to read the separate fixed
+Call `ManagementEventSource::new` with `EventSource::Disk` and `None` for the cursor.
+Pass the result after `?` to `SyncClient::subscribe_events` to read the separate fixed
 `GET /rest/events/disk` buffer. It shares the bounded queue, cancellation,
 generation checks, finite read recovery and explicit gap notifications described
 here. Its cursors use `EventSource::Disk`; ordinary subscriptions use
@@ -145,18 +155,22 @@ endpoint. No event-name filter is invented for its fixed disk mask.
 
 ## Native name selections
 
-Use `EventFilter::new` and `Client::subscribe_events` to select event
+Use `EventFilter::from_set` and `SyncClient::subscribe_events` to select event
 names on the native `GET /rest/events?events=...` endpoint:
 
 ```rust
-use verysync_sidecar::{Client, sync::EventFilter, sync::EventKind, sync::EventOptions, Result};
+use verysync_sidecar::{Client, sync::EventFilter, sync::EventKind, sync::EventStreamPolicy, Result};
 
 async fn selected(client: &Client) -> Result<()> {
-    let filter = EventFilter::new([
+    let filter = EventFilter::from_set([
         EventKind::ConfigurationSaved,
         EventKind::StateChanged,
     ])?;
-    let stream = client.subscribe_events( EventOptions::default().source(verysync_sidecar::sync::EventSource::Filtered(filter))?).await?;
+    let stream = client.sync().subscribe_events(
+        verysync_sidecar::sync::ManagementEventSource::new(
+            verysync_sidecar::sync::EventSource::Filtered(filter), None,
+        )?, EventStreamPolicy::default(),
+    ).await?;
     // Consume events and gaps before committing application state.
     stream.close().await
 }

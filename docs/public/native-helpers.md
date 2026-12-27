@@ -57,9 +57,9 @@ claim. Use `ApiKey::generate()` for secure management credentials. The native GE
 uses mutation semantics and is never automatically retried, since random state
 can advance even if a response is lost or malformed.
 
-`admin().native_random_string(length)` explicitly generates one native ASCII
-alphanumeric string. `None` omits the query and `Some(0)` selects the native
-32-character default. Positive `u16` lengths request the exact byte count,
+`admin().random_string(length)` explicitly generates one native ASCII
+alphanumeric string. `RandomStringLength::Omit` omits the query and `RandomStringLength::NativeZero` selects the native
+32-character default. `RandomStringLength::Exact` values request the exact byte count,
 including 65535. The result retains unknown fields and excludes the value and
 unknown data from ordinary Debug. Inspect `value` explicitly and redact it
 before logging. Wrong lengths, malformed values and native body errors remain
@@ -144,7 +144,9 @@ and an empty explicit follow-up read with configuration and caller data retained
 # async fn example(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
 let health = client.admin().native_health().await?;
 let migration = client.admin().native_migration_progress().await?;
-let generated = client.admin().native_random_string(Some(16)).await?;
+let generated = client.admin().random_string(verysync_sidecar::admin::RandomStringLength::Exact(
+    std::num::NonZeroU16::new(16).unwrap(),
+)).await?;
 assert_eq!(generated.value.len(), 16);
 let canonical = client.devices().normalize_device_id("caller-provided device text").await?;
 let report = client.admin().collect_native_usage_report().await?;
@@ -181,7 +183,7 @@ silently treated as a filesystem-selector parameter.
 ## Native path-writeability snapshots
 
 Call `admin().probe_target_path_writeability(&path, check_ancestors)` for the distinct
-native `/rest/fs/path/writeable` endpoint. Use `TargetPath::local(PathBuf)` for
+native `/rest/fs/path/writeable` endpoint. Use `TargetPath::local(LocalAbsolutePath)` for
 a local target and explicit target syntax for a remote one. The SDK does no
 controller filesystem I/O, traversal or permission substitution. The native
 `path`, `lastPath`, `attempt`, `writeable` and required `error` value are retained
@@ -216,7 +218,7 @@ can still have native effects.
 
 ```no_run
 # async fn example(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
-let path = verysync_sidecar::TargetPath::local(std::path::PathBuf::from("/owned/target"));
+let path = verysync_sidecar::TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(std::path::PathBuf::from("/owned/target"))?);
 let snapshot = client.admin().probe_target_path_writeability(&path, false).await?;
 // Inspect writeable AND native_error; the fixed-baseline limitation still applies.
 # let _ = snapshot;
@@ -354,10 +356,9 @@ helper cleanup; the worker holds its state locks until cleanup ends.
 
 ```no_run
 # async fn example(core: &mut verysync_sidecar::ManagedInstance) -> verysync_sidecar::Result<()> {
-use std::time::Duration;
 use verysync_sidecar::managed::NativeStoragePathsOutcome;
-core.shutdown(verysync_sidecar::OperationOptions::new(Duration::from_secs(10))).await?.original?;
-let exit = core.inspect_native_storage_paths(Duration::from_secs(10)).await?;
+core.shutdown(verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(10)?)).await?.original?;
+let exit = core.inspect_native_storage_paths(verysync_sidecar::NonZeroTimeout::from_secs(10)?).await?;
 if exit.outcome == NativeStoragePathsOutcome::Success {
     if let Some(paths) = &exit.paths {
         let database_directory = &paths.database_directory;
@@ -410,11 +411,10 @@ the previous clean-generation backup eligibility.
 
 ```no_run
 # async fn example(core: &mut verysync_sidecar::ManagedInstance) -> verysync_sidecar::Result<()> {
-use std::time::Duration;
 use verysync_sidecar::{managed::NativeCompletionAction, managed::NativeCompletionOutcome};
-core.shutdown(verysync_sidecar::OperationOptions::new(Duration::from_secs(10))).await?.original?;
+core.shutdown(verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(10)?)).await?.original?;
 let exit = core.native_completion_instructions(
-    NativeCompletionAction::Install, Duration::from_secs(10),
+    NativeCompletionAction::Install, verysync_sidecar::NonZeroTimeout::from_secs(10)?,
 ).await?;
 if exit.outcome == NativeCompletionOutcome::InstructionText {
     let exact_native_text = exit.instruction_text();
@@ -454,10 +454,9 @@ clean-backup eligibility is invalidated like other stopped CLI commands.
 
 ```no_run
 # async fn example(core: &mut verysync_sidecar::ManagedInstance) -> verysync_sidecar::Result<()> {
-use std::time::Duration;
 use verysync_sidecar::managed::NativeWatchLimitOutcome;
-core.shutdown(verysync_sidecar::OperationOptions::new(Duration::from_secs(10))).await?.original?;
-let receipt = core.request_native_file_watch_limit(524_288, Duration::from_secs(10)).await?;
+core.shutdown(verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(10)?)).await?.original?;
+let receipt = core.request_native_file_watch_limit(verysync_sidecar::managed::WatchLimitMinimum::new(524_288)?, verysync_sidecar::NonZeroTimeout::from_secs(10)?).await?;
 if receipt.outcome == NativeWatchLimitOutcome::MinimumObserved {
     let observed = receipt.after;
     let _ = observed;
@@ -546,9 +545,8 @@ The complete final-source platform matrix remains a separate gate.
 
 ```no_run
 # async fn example(core: &verysync_sidecar::ManagedInstance, helper: std::path::PathBuf) -> verysync_sidecar::Result<()> {
-use std::time::Duration;
 use verysync_sidecar::managed::NativeBrowserOutcome;
-let receipt = core.request_native_browser(helper, true, Duration::from_secs(30)).await?;
+let receipt = core.request_native_browser(verysync_sidecar::LocalAbsolutePath::new(helper)?, true, verysync_sidecar::NonZeroTimeout::from_secs(30)?).await?;
 if receipt.outcome == NativeBrowserOutcome::CommandSucceeded {
     assert!(receipt.helper_state_released);
     // Command success does not establish a visible browser window.

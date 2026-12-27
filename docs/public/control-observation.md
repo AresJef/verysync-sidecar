@@ -5,13 +5,12 @@ Use `client.folders().observe` to watch one folder on a management connection. S
 The first snapshot is available from `watch.snapshot()`. It records when the reads began and when the identity checks finished. Folder status and peer completion come from separate native reads. They can describe different moments. The event subscription starts before these reads, so updates that arrive while the snapshot is being read can still reach the caller. An event's position identifies where reading can continue. It does not identify the exact moment represented by the snapshot or a server task. VerySync does not supply a task ID for this watch.
 
 ```rust,no_run
-use std::time::Duration;
-use verysync_sidecar::{Client, Error, sync::EventOptions, FolderId, Result};
+use verysync_sidecar::{Client, Error, sync::EventStreamPolicy, FolderId, Result};
 
 async fn watch_once(client: &Client, folder: &FolderId) -> Result<()> {
-    let policy = EventOptions::default().queue_capacity(8)?;
+    let policy = EventStreamPolicy::default().queue_capacity(8)?;
     let mut watch = client.folders().observe(folder, None, policy).await?;
-    match watch.next_within(Duration::from_secs(2)).await {
+    match watch.next_within(verysync_sidecar::NonZeroTimeout::from_secs(2)?).await {
         Ok(Some(update)) => {
             // Handle the update and check its refresh result before using the snapshot.
             let _ = (&update.item, &update.refresh, watch.snapshot());
@@ -149,7 +148,7 @@ Cancellation or a failed read also leaves the reader paused. Check
 its terminal error before waking pending resync calls. If the group
 stops or fails before the reader accepts a successful reply, even a ready
 snapshot cannot advance the position. The reader returns
-`Error::EventSubscriptionFailure`. Open a new group from your saved positions.
+`Error::TaskFailed`. Open a new group from your saved positions.
 
 ## Observe an owned process exit
 

@@ -57,7 +57,7 @@ mod tests {
         let bytes = [0xab; 145];
         assert_eq!(encode_lower(&bytes), "ab".repeat(145));
         assert_eq!(decode_fixed::<145>(&"aB".repeat(145)), Some(bytes));
-        for invalid in ["+1", "é", "1", "zz", "012"] {
+        for invalid in ["+1", "\u{e9}", "1", "zz", "012"] {
             assert_eq!(decode_fixed::<1>(invalid), None);
         }
     }

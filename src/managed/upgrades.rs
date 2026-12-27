@@ -41,7 +41,8 @@ impl fmt::Display for UpgradeQueryReport {
 
 pub(crate) const NO_MATCHING_RELEASE: &[u8] = b"couldn't find a release to download";
 pub(crate) fn is_missing_release(response: &crate::ResponseDiagnostic) -> bool {
-    response.status() == 500
+    response.is_body_complete()
+        && response.status() == 500
         && response.body_bytes().strip_suffix(b"\n") == Some(NO_MATCHING_RELEASE)
 }
 
@@ -69,4 +70,19 @@ impl fmt::Debug for KernelUpgradeCheck {
             .field("major_newer", &self.major_newer)
             .finish_non_exhaustive()
     }
+}
+
+#[test]
+fn release_refusal_requires_the_whole_body() {
+    let mut body = NO_MATCHING_RELEASE.to_vec();
+    body.push(b'\n');
+    assert!(is_missing_release(&crate::ResponseDiagnostic::new(
+        500, &body
+    )));
+    let prefix = body.len();
+    body.extend_from_slice(b"unrelated suffix");
+    let mut truncated = crate::ResponseDiagnostic::new(500, &body);
+    truncated.retain(prefix);
+    assert_eq!(truncated.body_bytes(), &body[..prefix]);
+    assert!(!is_missing_release(&truncated));
 }

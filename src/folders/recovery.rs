@@ -63,6 +63,8 @@ impl MarkerRepairReport {
     }
 }
 
+crate::internal::redact::private_debug!(FolderRecovery<'_>);
+
 /// A whole-folder native recovery request, with explicit files to verify.
 #[non_exhaustive]
 pub enum FolderRecovery<'a> {
@@ -139,7 +141,7 @@ pub struct FolderRecoveryReport {
     /// Original dispatch and response facts.
     pub write: crate::ManagementWriteEvidence,
     /// Original native response. No response in a success means zero writes.
-    pub original: crate::Result<Option<crate::ResponseDiagnostic>>,
+    pub original: crate::Result<Option<crate::ResponseReceipt>>,
     /// Readable file state at the selected locations before dispatch.
     pub before: Option<RecoveryReadback>,
     /// Latest trusted file observations after dispatch.

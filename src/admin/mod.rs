@@ -127,6 +127,15 @@ pub use crate::system_preferences::NativePathSelection;
 pub use crate::system_preferences::SystemPreferences;
 pub use crate::system_preferences::SystemPreferencesPatch;
 
+pub use diagnostics_preferences::HttpUrl;
+pub use gui_listener::{BindPort, ReplacementApiKey};
+pub use ldap::HostPort;
+pub use preferences::RandomStringLength;
+pub use system_preferences::Socks5ProxyAuthority;
+/// Device template edits use the same wire fields as registered devices.
+pub type DeviceDefaultsPatch = crate::DevicePatch;
+crate::internal::redact::private_debug!(AdminClient<'_>);
+
 /// Borrowed admin operations sharing the connection and mutation lock.
 #[derive(Clone, Copy)]
 pub struct AdminClient<'a>(pub(crate) &'a crate::Client);

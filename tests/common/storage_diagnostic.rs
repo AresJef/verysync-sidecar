@@ -11,8 +11,11 @@ pub fn native_rejection(
     }
     let response = match cause {
         verysync_sidecar::Error::Api { response, .. }
-        | verysync_sidecar::Error::Http { response }
-        | verysync_sidecar::Error::InvalidResponse { response, .. } => response,
+        | verysync_sidecar::Error::Http { response, .. }
+        | verysync_sidecar::Error::InvalidResponse {
+            response: Some(response),
+            ..
+        } => response,
         _ => {
             eprintln!("synthetic protocol failure category: {cause:?}");
             return;

@@ -36,7 +36,7 @@ fn upgrade_source() -> TestResult<LocalProgram> {
     );
     let hex = std::env::var("VERYSYNC_TEST_UPGRADE_SOURCE_SHA256")?;
     let sha = managed_fixture::fixture_env::decode_sha256(&hex)?;
-    Ok(LocalProgram::new(path)?.expected_sha256(sha))
+    Ok(LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(path)?).expected_sha256(sha))
 }
 
 fn baseline_asset() -> TestResult<verysync_sidecar::OfficialProgram> {
@@ -259,20 +259,29 @@ async fn kernel_upgrade(route: UpgradeRoute, detailed: bool) -> TestResult {
         base.management_endpoint().clone()
     };
     let settings = ManagedOptions::new(
-        LocalProgram::new(&program)?.expected_sha256(old_sha),
-        base.state_directory(),
-        endpoint.clone(),
+        LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(&program)?)
+            .expected_sha256(old_sha),
+        verysync_sidecar::LocalAbsolutePath::parse(base.state_directory()).unwrap(),
+        if endpoint.socket_path().is_some() {
+            verysync_sidecar::managed::ManagedBindTarget::UnixSocket {
+                local_api: verysync_sidecar::managed::UnixLocalApiPolicy::Preserve,
+            }
+        } else {
+            verysync_sidecar::managed::ManagedBindTarget::LoopbackHttp {
+                endpoint: verysync_sidecar::managed::LoopbackEndpoint::new(endpoint.clone())?,
+                local_api: if use_local_api {
+                    verysync_sidecar::managed::HttpLocalApiPolicy::Enable
+                } else {
+                    verysync_sidecar::managed::HttpLocalApiPolicy::Preserve
+                },
+            }
+        },
     )?
     .version_policy(VersionPolicy::AllowUnverified);
-    let settings = if use_local_api {
-        settings.local_api_enabled(true)?
-    } else {
-        settings
-    };
     let mut core = ManagedInstance::start(settings.clone()).await?;
     assert!(
-        matches!(core.client().upgrades().query_provider_once(std::time::Duration::from_secs(30)).await.and_then(|report| report.result),
-        Err(Error::Http { response }) if response.status() == 501)
+        matches!(core.client().upgrades().query_provider_once(verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap()).await.and_then(|report| report.result),
+        Err(Error::Http { response, .. }) if response.status() == 501)
     );
     let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
@@ -291,7 +300,9 @@ async fn kernel_upgrade(route: UpgradeRoute, detailed: bool) -> TestResult {
         .folders()
         .create(&CreateFolderOptions::new(
             id.clone(),
-            verysync_sidecar::TargetPath::local(&data),
+            verysync_sidecar::TargetPath::local(
+                verysync_sidecar::LocalAbsolutePath::parse(&data).unwrap(),
+            ),
         ))
         .await?;
     core.client()
@@ -352,7 +363,9 @@ async fn kernel_upgrade(route: UpgradeRoute, detailed: bool) -> TestResult {
             let attempt = core
                 .client()
                 .upgrades()
-                .query_provider_once(Duration::from_secs(10))
+                .query_provider_once(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+                )
                 .await?;
             println!(
                 "native provider check receipt {}",
@@ -384,12 +397,16 @@ async fn kernel_upgrade(route: UpgradeRoute, detailed: bool) -> TestResult {
         } else {
             core.client()
                 .upgrades()
-                .query_provider_once(std::time::Duration::from_secs(30))
+                .query_provider_once(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                )
                 .await
                 .and_then(|report| report.result)
         }
         .inspect_err(|error| {
-            if let Error::Http { response } | Error::UpgradeReleaseUnavailable { response } = error
+            if let Error::Http { response, .. }
+            | Error::UpgradeReleaseUnavailable { response, .. } = error
             {
                 report_upgrade_diagnostic("provider-check", response.body_bytes());
             }
@@ -424,7 +441,9 @@ async fn kernel_upgrade(route: UpgradeRoute, detailed: bool) -> TestResult {
                     let attempt = core
                         .client()
                         .upgrades()
-                        .request_provider_upgrade(Duration::from_secs(10))
+                        .request_provider_upgrade(
+                            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+                        )
                         .await?;
                     assert_eq!(
                         attempt.receipt.outcome(),
@@ -445,7 +464,12 @@ async fn kernel_upgrade(route: UpgradeRoute, detailed: bool) -> TestResult {
                 } else {
                     core.client()
                         .upgrades()
-                        .request_provider_upgrade(std::time::Duration::from_secs(30))
+                        .request_provider_upgrade(
+                            verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(
+                                30,
+                            ))
+                            .unwrap(),
+                        )
                         .await
                         .and_then(|report| report.result)
                 };
@@ -510,13 +534,14 @@ async fn kernel_upgrade(route: UpgradeRoute, detailed: bool) -> TestResult {
             core.client()
                 .upgrades()
                 .upload_archive(
-                    &invalid,
+                    verysync_sidecar::LocalAbsolutePath::parse(&invalid).unwrap(),
                     &baseline_asset()?,
-                    std::time::Duration::from_secs(30)
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap()
                 )
                 .await
                 .and_then(|report| report.result),
-            Err(Error::ProgramRejected { .. })
+            Err(Error::InvalidArtifact { .. })
         ));
         assert_eq!(
             Sha256::digest(
@@ -537,14 +562,23 @@ async fn kernel_upgrade(route: UpgradeRoute, detailed: bool) -> TestResult {
             let attempt = core
                 .client()
                 .upgrades()
-                .upload_archive(archive, &program, Duration::from_secs(30))
+                .upload_archive(
+                    verysync_sidecar::LocalAbsolutePath::parse(archive).unwrap(),
+                    &program,
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
+                )
                 .await?;
             assert_native_upgrade_acknowledgement(&attempt)?;
             attempt.result
         } else {
             core.client()
                 .upgrades()
-                .upload_archive(archive, &program, std::time::Duration::from_secs(30))
+                .upload_archive(
+                    verysync_sidecar::LocalAbsolutePath::parse(archive).unwrap(),
+                    &program,
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                )
                 .await
                 .and_then(|report| report.result)
         }
@@ -552,22 +586,29 @@ async fn kernel_upgrade(route: UpgradeRoute, detailed: bool) -> TestResult {
         let attempt = core
             .client()
             .upgrades()
-            .request_provider_upgrade(Duration::from_secs(10))
+            .request_provider_upgrade(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+            )
             .await?;
         assert_native_upgrade_acknowledgement(&attempt)?;
         attempt.result
     } else {
         core.client()
             .upgrades()
-            .request_provider_upgrade(std::time::Duration::from_secs(30))
+            .request_provider_upgrade(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            )
             .await
             .and_then(|report| report.result)
     };
     if let Err(e) = &result {
         let mut detail = format!("{e:?}");
         if let Error::MutationOutcomeUnknown { source, .. } = e {
-            if let Error::InvalidResponse { response, .. } | Error::Http { response } =
-                source.as_ref()
+            if let Error::InvalidResponse {
+                response: Some(response),
+                ..
+            }
+            | Error::Http { response, .. } = source.as_ref()
             {
                 detail.push_str(&format!(
                     " status={} body={:?}",
@@ -596,8 +637,13 @@ async fn kernel_upgrade(route: UpgradeRoute, detailed: bool) -> TestResult {
         .as_slice()
     );
     core.restart(
-        Some(LocalProgram::new(&program)?.expected_sha256(new_sha)),
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(35)),
+        Some(
+            LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(&program)?)
+                .expected_sha256(new_sha),
+        ),
+        verysync_sidecar::OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(35)).unwrap(),
+        ),
     )
     .await?
     .transition
@@ -667,8 +713,13 @@ async fn offline_backup_restore_preserves_old_index_and_rejects_corruption() -> 
     core.client()
         .folders()
         .create(
-            &CreateFolderOptions::new(id.clone(), verysync_sidecar::TargetPath::local(&data))
-                .label("before snapshot"),
+            &CreateFolderOptions::new(
+                id.clone(),
+                verysync_sidecar::TargetPath::local(
+                    verysync_sidecar::LocalAbsolutePath::parse(&data).unwrap(),
+                ),
+            )
+            .label("before snapshot"),
         )
         .await?;
     core.client()
@@ -693,33 +744,42 @@ async fn offline_backup_restore_preserves_old_index_and_rejects_corruption() -> 
     .await??;
     let active = root.join("active-rejected");
     assert!(core
-        .backup_state(StateBackupOptions::new(&active)?)
+        .backup_state(StateBackupOptions::new(
+            verysync_sidecar::LocalAbsolutePath::parse(&active).unwrap()
+        )?)
         .await
         .is_err());
     assert!(!active.exists());
     let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     assert!(core
-        .backup_state(StateBackupOptions::new(root.join("too-small"))?.max_total_bytes(1)?)
+        .backup_state(
+            StateBackupOptions::new(
+                verysync_sidecar::LocalAbsolutePath::parse(root.join("too-small")).unwrap()
+            )?
+            .max_total_bytes(verysync_sidecar::ByteLimit::new(1).unwrap())
+        )
         .await
         .is_err());
     let backup = core
-        .backup_state(StateBackupOptions::new(root.join("backup"))?)
+        .backup_state(StateBackupOptions::new(
+            verysync_sidecar::LocalAbsolutePath::parse(root.join("backup")).unwrap(),
+        )?)
         .await?;
     assert!(backup.info().file_count >= 5 && backup.info().total_bytes > 0);
     assert_eq!(backup.info().device_id, identity);
     assert!(!format!("{backup:?}").contains(root.to_str().unwrap()));
     assert!(verysync_sidecar::managed::StateBackup::open(
-        backup.directory(),
+        verysync_sidecar::LocalAbsolutePath::parse(backup.directory()).unwrap(),
         [0; 32],
-        Duration::from_secs(10)
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap()
     )
     .await
     .is_err());
     let backup = verysync_sidecar::managed::StateBackup::open(
-        backup.directory(),
+        verysync_sidecar::LocalAbsolutePath::parse(backup.directory()).unwrap(),
         backup.info().manifest_sha256,
-        Duration::from_secs(10),
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
     )
     .await?;
     crate::lifecycle::restart(&mut core).await?;
@@ -744,25 +804,22 @@ async fn offline_backup_restore_preserves_old_index_and_rejects_corruption() -> 
     let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     let restored = backup
-        .restore_to(root.join("restored"), Duration::from_secs(30))
+        .restore_to(
+            verysync_sidecar::LocalAbsolutePath::parse(root.join("restored")).unwrap(),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
+        )
         .await?;
     assert!(backup
-        .restore_to(&restored, Duration::from_secs(30))
+        .restore_to(
+            verysync_sidecar::LocalAbsolutePath::parse(&restored).unwrap(),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap()
+        )
         .await
         .is_err());
     let new_settings = ManagedOptions::new(
         settings.program().clone(),
-        &restored,
-        #[cfg(unix)]
-        verysync_sidecar::ManagementEndpoint::unix_socket(restored.join("gui.sock"))?,
-        #[cfg(windows)]
-        {
-            let listener = crate::test_net::bind_loopback_excluding_default()?;
-            verysync_sidecar::ManagementEndpoint::http(&format!(
-                "http://{}/",
-                listener.local_addr()?
-            ))?
-        },
+        verysync_sidecar::LocalAbsolutePath::parse(&restored).unwrap(),
+        crate::test_net::managed_bind_target(&restored, options(&restored)?.management_endpoint())?,
     )?;
     let mut restored_core = ManagedInstance::start(new_settings).await?;
     assert_eq!(
@@ -798,7 +855,10 @@ async fn offline_backup_restore_preserves_old_index_and_rejects_corruption() -> 
     )?;
     let rejected = root.join("corrupt-rejected");
     assert!(backup
-        .restore_to(&rejected, Duration::from_secs(30))
+        .restore_to(
+            verysync_sidecar::LocalAbsolutePath::parse(&rejected).unwrap(),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap()
+        )
         .await
         .is_err());
     assert!(!rejected.join(".verysync-sidecar-state").exists());
@@ -810,7 +870,7 @@ async fn offline_backup_restore_preserves_old_index_and_rejects_corruption() -> 
         ManagedInstance::start(options(&rejected)?)
             .await
             .map_err(verysync_sidecar::Error::from),
-        Err(Error::UnmanagedState)
+        Err(Error::UnmanagedState { .. })
     ));
     std::fs::remove_dir_all(root)?;
     println!(
@@ -846,16 +906,19 @@ async fn failed_program_selection_stays_selected_until_explicit_reselection() ->
             .ok_or("program name missing")?,
     );
     std::fs::copy(settings.program().path(), &rejected_path)?;
-    let rejected = LocalProgram::new(&rejected_path)?.expected_sha256([0; 32]);
+    let rejected = LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(&rejected_path)?)
+        .expected_sha256([0; 32]);
     let error = core
         .restart(
             Some(rejected),
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?
         .startup_error
         .expect("rejected program");
-    assert!(matches!(error, Error::ProgramRejected { .. }));
+    assert!(matches!(error, Error::InvalidArtifact { .. }));
     let exit = core.wait_for_exit().await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     assert_eq!(core.selected_program().path(), rejected_path);
@@ -863,11 +926,13 @@ async fn failed_program_selection_stays_selected_until_explicit_reselection() ->
     assert!(matches!(
         core.restart(
             None,
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(30))
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap()
+            )
         )
         .await?
         .startup_error,
-        Some(Error::ProgramRejected { .. })
+        Some(Error::InvalidArtifact { .. })
     ));
     assert_eq!(core.selected_program().path(), rejected_path);
     assert!(
@@ -877,7 +942,9 @@ async fn failed_program_selection_stays_selected_until_explicit_reselection() ->
     let transition = core
         .restart(
             Some(settings.program().clone()),
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?
         .transition
@@ -906,15 +973,15 @@ async fn actual_2331_to_baseline_switch_preserves_index_identity_and_credentials
     let base = options(&root.join("c"))?;
     let old = ManagedOptions::new(
         upgrade_source()?,
-        base.state_directory(),
-        base.management_endpoint().clone(),
+        verysync_sidecar::LocalAbsolutePath::parse(base.state_directory()).unwrap(),
+        crate::test_net::managed_bind_target(base.state_directory(), base.management_endpoint())?,
     )?
-    .startup_timeout(Duration::from_secs(25))?;
+    .startup_timeout(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(25)).unwrap());
     let rejection = ManagedInstance::start(old.clone())
         .await
         .map_err(verysync_sidecar::Error::from)
         .unwrap_err();
-    assert!(matches!(rejection, Error::ProgramRejected { .. }));
+    assert!(matches!(rejection, Error::InvalidArtifact { .. }));
     for name in ["setting.dat", "key.pem", "cert.pem"] {
         assert!(!base.state_directory().join(name).exists());
     }
@@ -949,7 +1016,15 @@ async fn actual_2331_to_baseline_switch_preserves_index_identity_and_credentials
     let folder = core
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(rw, verysync_sidecar::TargetPath::local(&data)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                rw,
+                verysync_sidecar::TargetPath::local(
+                    verysync_sidecar::LocalAbsolutePath::parse(&data).unwrap(),
+                ),
+            )
+            .paused(true),
+        )
         .await?;
     core.client()
         .sync()
@@ -1000,21 +1075,23 @@ async fn actual_2331_to_baseline_switch_preserves_index_identity_and_credentials
     assert!(db.starts_with(b"SQLite format 3\0"));
     let stopped = core
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(stopped.tree_stopped && !stopped.forced && stopped.code == Some(0));
     let saved_old = core
         .backup_state(verysync_sidecar::managed::StateBackupOptions::new(
-            root.join("before-upgrade"),
+            verysync_sidecar::LocalAbsolutePath::parse(root.join("before-upgrade")).unwrap(),
         )?)
         .await?;
     assert_eq!(saved_old.info().source_program.version, "v2.33.1");
     let transition = core
         .restart(
             Some(base.program().clone()),
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(45)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(45)).unwrap(),
+            ),
         )
         .await?
         .transition
@@ -1100,11 +1177,18 @@ async fn actual_2331_to_baseline_switch_preserves_index_identity_and_credentials
     let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     let restored = saved_old
-        .restore_to(root.join("rollback"), Duration::from_secs(30))
+        .restore_to(
+            verysync_sidecar::LocalAbsolutePath::parse(root.join("rollback")).unwrap(),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
+        )
         .await?;
     let endpoint = options(&restored)?.management_endpoint().clone();
-    let restored_options = ManagedOptions::new(upgrade_source()?, &restored, endpoint)?
-        .version_policy(VersionPolicy::AllowUnverified);
+    let restored_options = ManagedOptions::new(
+        upgrade_source()?,
+        verysync_sidecar::LocalAbsolutePath::parse(&restored).unwrap(),
+        crate::test_net::managed_bind_target(&restored, &endpoint)?,
+    )?
+    .version_policy(VersionPolicy::AllowUnverified);
     let mut old_again = ManagedInstance::start(restored_options).await?;
     assert_eq!(old_again.program_info().version, "v2.33.1");
     assert_eq!(
@@ -1187,15 +1271,23 @@ async fn stopped_cli_upgrade(detailed: bool) -> TestResult {
         let old_sha: [u8; 32] = Sha256::digest(std::fs::read(&program)?).into();
         let base = options(&root.join("c"))?;
         let settings = ManagedOptions::new(
-            LocalProgram::new(&program)?.expected_sha256(old_sha),
-            base.state_directory(),
-            base.management_endpoint().clone(),
+            LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(&program)?)
+                .expected_sha256(old_sha),
+            verysync_sidecar::LocalAbsolutePath::parse(base.state_directory()).unwrap(),
+            crate::test_net::managed_bind_target(
+                base.state_directory(),
+                base.management_endpoint(),
+            )?,
         )?
         .version_policy(VersionPolicy::AllowUnverified);
         let mut core = ManagedInstance::start(settings).await?;
         let identity = core.client().system_status().await?.device_id;
         assert!(core
-            .run_cli_upgrade(KernelUpgradeCommand::Check, None, Duration::from_secs(20))
+            .run_cli_upgrade(
+                KernelUpgradeCommand::Check,
+                None,
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(20)).unwrap()
+            )
             .await
             .and_then(|report| report.result)
             .is_err());
@@ -1203,7 +1295,11 @@ async fn stopped_cli_upgrade(detailed: bool) -> TestResult {
         assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
         let check = if detailed {
             let attempt = core
-                .run_cli_upgrade(KernelUpgradeCommand::Check, None, Duration::from_secs(20))
+                .run_cli_upgrade(
+                    KernelUpgradeCommand::Check,
+                    None,
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(20)).unwrap(),
+                )
                 .await?;
             let exit = attempt.result?;
             assert_eq!(
@@ -1227,9 +1323,13 @@ async fn stopped_cli_upgrade(detailed: bool) -> TestResult {
             );
             exit
         } else {
-            core.run_cli_upgrade(KernelUpgradeCommand::Check, None, Duration::from_secs(20))
-                .await
-                .and_then(|report| report.result)?
+            core.run_cli_upgrade(
+                KernelUpgradeCommand::Check,
+                None,
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(20)).unwrap(),
+            )
+            .await
+            .and_then(|report| report.result)?
         };
         report_upgrade_diagnostic("cli-check", check.diagnostic.body_bytes());
         eprintln!(
@@ -1259,12 +1359,16 @@ async fn stopped_cli_upgrade(detailed: bool) -> TestResult {
             let mut url = baseline_asset()?.download_url().clone();
             url.set_scheme("http")
                 .map_err(|_| "cannot select explicit local test archive source")?;
-            KernelUpgradeCommand::FromUrl(url)
+            KernelUpgradeCommand::FromUrl(verysync_sidecar::admin::HttpUrl::parse(url.as_str())?)
         };
         let upgrade_started = std::time::Instant::now();
         let upgraded = if detailed {
             let attempt = core
-                .run_cli_upgrade(command, None, Duration::from_secs(30))
+                .run_cli_upgrade(
+                    command,
+                    None,
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
+                )
                 .await?;
             let exit = attempt.result?;
             assert_eq!(
@@ -1290,9 +1394,13 @@ async fn stopped_cli_upgrade(detailed: bool) -> TestResult {
             );
             exit
         } else {
-            core.run_cli_upgrade(command, None, Duration::from_secs(30))
-                .await
-                .and_then(|report| report.result)?
+            core.run_cli_upgrade(
+                command,
+                None,
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
+            )
+            .await
+            .and_then(|report| report.result)?
         };
         report_upgrade_diagnostic("cli-upgrade", upgraded.diagnostic.body_bytes());
         std::fs::write(
@@ -1368,8 +1476,13 @@ async fn stopped_cli_upgrade(detailed: bool) -> TestResult {
             .as_slice()
         );
         core.restart(
-            Some(LocalProgram::new(&program)?.expected_sha256(actual)),
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(35)),
+            Some(
+                LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(&program)?)
+                    .expected_sha256(actual),
+            ),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(35)).unwrap(),
+            ),
         )
         .await?
         .transition
@@ -1445,7 +1558,9 @@ async fn cancelled_copies_release_real_leases_and_never_admit_partial_state() ->
     drop(file);
     let partial = root.join("partial-backup");
     let partial_file = partial.join("data").join(name);
-    let mut pending = Box::pin(core.backup_state(StateBackupOptions::new(&partial)?));
+    let mut pending = Box::pin(core.backup_state(StateBackupOptions::new(
+        verysync_sidecar::LocalAbsolutePath::parse(&partial).unwrap(),
+    )?));
     tokio::select! {
         result=&mut pending => { result?; return Err("backup completed before cancellation".into()); },
         observed=copying_partial(&partial_file,bytes) => { observed?; }
@@ -1454,21 +1569,28 @@ async fn cancelled_copies_release_real_leases_and_never_admit_partial_state() ->
     released_copy_lease(&settings.state_directory().join(".verysync-sidecar-lease")).await?;
     assert!(partial.join(".snapshot-incomplete").is_file());
     assert!(!partial.join("manifest.json").exists());
-    assert!(
-        StateBackup::open(&partial, [0; 32], Duration::from_secs(10))
-            .await
-            .is_err()
-    );
+    assert!(StateBackup::open(
+        verysync_sidecar::LocalAbsolutePath::parse(&partial).unwrap(),
+        [0; 32],
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap()
+    )
+    .await
+    .is_err());
     crate::lifecycle::restart(&mut core).await?;
     assert_eq!(core.client().system_status().await?.device_id, identity);
     let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     let backup = core
-        .backup_state(StateBackupOptions::new(root.join("complete"))?)
+        .backup_state(StateBackupOptions::new(
+            verysync_sidecar::LocalAbsolutePath::parse(root.join("complete")).unwrap(),
+        )?)
         .await?;
     let destination = root.join("partial-restore");
     let restored_file = destination.join(name);
-    let mut pending = Box::pin(backup.restore_to(&destination, Duration::from_secs(30)));
+    let mut pending = Box::pin(backup.restore_to(
+        verysync_sidecar::LocalAbsolutePath::parse(&destination).unwrap(),
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
+    ));
     tokio::select! {
         result=&mut pending => { result?; return Err("restore completed before cancellation".into()); },
         observed=copying_partial(&restored_file,bytes) => { observed?; }
@@ -1487,7 +1609,7 @@ async fn cancelled_copies_release_real_leases_and_never_admit_partial_state() ->
         ManagedInstance::start(options(&destination)?)
             .await
             .map_err(verysync_sidecar::Error::from),
-        Err(Error::UnmanagedState)
+        Err(Error::UnmanagedState { .. })
     ));
     assert_eq!(
         std::fs::metadata(settings.state_directory().join(name))?.len(),
@@ -1556,8 +1678,12 @@ async fn cancelled_new_version_start_retains_selection_and_releases_exact_tree()
         .into_iter()
         .next()
         .ok_or("missing loopback address")?;
-    let settings = ManagedOptions::new(upgrade_source()?, base.state_directory(), endpoint)?
-        .version_policy(VersionPolicy::AllowUnverified);
+    let settings = ManagedOptions::new(
+        upgrade_source()?,
+        verysync_sidecar::LocalAbsolutePath::parse(base.state_directory()).unwrap(),
+        crate::test_net::managed_bind_target(base.state_directory(), &endpoint)?,
+    )?
+    .version_policy(VersionPolicy::AllowUnverified);
     let mut core = ManagedInstance::start(settings).await?;
     let identity = core.client().system_status().await?.device_id;
     let old_info = core.program_info().clone();
@@ -1573,10 +1699,13 @@ async fn cancelled_new_version_start_retains_selection_and_releases_exact_tree()
         std::fs::create_dir(&blocker)?;
         std::fs::write(blocker.join("busy"), [])?;
     }
-    let selected = LocalProgram::new(&next)?.expected_sha256(next_sha);
+    let selected = LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(&next)?)
+        .expected_sha256(next_sha);
     let mut pending = Box::pin(core.restart(
         Some(selected),
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+        verysync_sidecar::OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
+        ),
     ));
     tokio::select! {
         outcome=&mut pending=>{ outcome?.transition.expect("authenticated restart"); return Err("new version became ready before cancellation".into()); },
@@ -1593,7 +1722,9 @@ async fn cancelled_new_version_start_retains_selection_and_releases_exact_tree()
     assert_eq!(core.selected_program().path(), next);
     assert_eq!(core.program_info(), &old_info);
     assert!(core
-        .backup_state(StateBackupOptions::new(root.join("unsafe-backup"))?)
+        .backup_state(StateBackupOptions::new(
+            verysync_sidecar::LocalAbsolutePath::parse(root.join("unsafe-backup")).unwrap()
+        )?)
         .await
         .is_err());
     assert!(!root.join("unsafe-backup").exists());
@@ -1615,7 +1746,9 @@ async fn cancelled_new_version_start_retains_selection_and_releases_exact_tree()
     drop(blocker);
     core.restart(
         None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(35)),
+        verysync_sidecar::OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(35)).unwrap(),
+        ),
     )
     .await?
     .transition
@@ -1668,9 +1801,10 @@ async fn cancelled_cli_download_stops_exact_helper_without_program_or_state_repl
     .into();
     let base = options(&root.join("c"))?;
     let settings = ManagedOptions::new(
-        LocalProgram::new(&program)?.expected_sha256(sha),
-        base.state_directory(),
-        base.management_endpoint().clone(),
+        LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(&program)?)
+            .expected_sha256(sha),
+        verysync_sidecar::LocalAbsolutePath::parse(base.state_directory()).unwrap(),
+        crate::test_net::managed_bind_target(base.state_directory(), base.management_endpoint())?,
     )?
     .version_policy(VersionPolicy::AllowUnverified);
     let mut core = ManagedInstance::start(settings).await?;
@@ -1725,9 +1859,9 @@ async fn cancelled_cli_download_stops_exact_helper_without_program_or_state_repl
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     });
     let mut pending = Box::pin(core.run_cli_upgrade(
-        KernelUpgradeCommand::FromUrl(url),
+        KernelUpgradeCommand::FromUrl(verysync_sidecar::admin::HttpUrl::parse(url.as_str())?),
         None,
-        Duration::from_secs(30),
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
     ));
     tokio::select! {result=&mut pending=>{result?.result?;return Err("CLI ended before partial-download cancellation".into());},observed=ready=>{observed?;}}
     assert!(!exact_program_pids(&program).await?.is_empty());
@@ -1800,9 +1934,16 @@ async fn cancelled_streamed_upload_ends_actual_partial_request_without_program_r
     drop(reservation);
     let base = options(&root.join("c"))?;
     let settings = ManagedOptions::new(
-        LocalProgram::new(&program)?.expected_sha256(sha),
-        base.state_directory(),
-        ManagementEndpoint::http(&format!("http://{address}/"))?,
+        LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(&program)?)
+            .expected_sha256(sha),
+        verysync_sidecar::LocalAbsolutePath::parse(base.state_directory()).unwrap(),
+        verysync_sidecar::managed::ManagedBindTarget::LoopbackHttp {
+            endpoint: verysync_sidecar::managed::LoopbackEndpoint::new(ManagementEndpoint::http(
+                &format!("http://{address}/"),
+            )?)
+            .unwrap(),
+            local_api: verysync_sidecar::managed::HttpLocalApiPolicy::Preserve,
+        },
     )?
     .version_policy(VersionPolicy::AllowUnverified);
     let mut core = ManagedInstance::start(settings).await?;
@@ -1881,9 +2022,9 @@ async fn cancelled_streamed_upload_ends_actual_partial_request_without_program_r
     let archive =
         PathBuf::from(std::env::var_os("VERYSYNC_TEST_ARCHIVE").ok_or("fixed archive required")?);
     let mut pending = Box::pin(client.upgrades().upload_archive(
-        archive,
+        verysync_sidecar::LocalAbsolutePath::parse(archive).unwrap(),
         &asset,
-        std::time::Duration::from_secs(30),
+        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
     ));
     tokio::select! {result=&mut pending=>{result?.result?;return Err("upload ended before partial-request cancellation".into());},observed=ready=>{observed?;}}
     drop(pending);

@@ -16,7 +16,7 @@ async fn every_fixed_official_archive_has_the_exact_regular_core_and_matching_fo
         let destination = root.join(asset.target().id());
         jobs.spawn(async move {
             let target = asset.target().id();
-            let program = match DownloadOptions::new(asset, destination)?.prepare().await {
+            let program = match DownloadOptions::new(asset, verysync_sidecar::LocalAbsolutePath::parse(destination).unwrap())?.prepare().await {
                 Ok(program) => program,
                 Err(error) => {
                     eprintln!("public Rust static artifact failure: {}", serde_json::json!({"target":target,"error":error.to_string()}));

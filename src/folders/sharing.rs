@@ -13,14 +13,29 @@ pub struct ShareKey(String);
 impl ShareKey {
     /// Bound a credential without guessing its cryptographic format or permission.
     /// Actual validity is established by the selected engine's validation API.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the supplied share key is empty or malformed. Returns
+    /// `LimitExceeded` when input exceeds its size budget.
     pub fn new(value: impl Into<String>) -> Result<Self> {
         let value = value.into();
-        if value.is_empty()
-            || value.len() > 4096
-            || value.chars().any(|c| c.is_control() || c.is_whitespace())
-        {
-            return Err(Error::InvalidCredential {
+        if value.len() > 4096 {
+            return Err(Error::LimitExceeded {
+                resource: crate::LimitResource::CredentialBytes,
+                limit: 4096,
+                context: crate::error::context!("ShareKey::new", Validate, Some("value")),
+            });
+        }
+        if value.is_empty() || value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(Error::InvalidInput {
                 reason: "sharing key must be nonempty, bounded and free of whitespace/controls",
+                issue: if value.is_empty() {
+                    crate::InputIssue::Missing
+                } else {
+                    crate::InputIssue::Format
+                },
+                context: crate::error::context!("ShareKey::new", Validate, Some("value")),
             });
         }
         Ok(Self(value))
@@ -134,7 +149,7 @@ impl fmt::Debug for ValidatedShare {
 }
 
 /// Register a validated key at a target path, retaining the prepared local ID.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct JoinFolderOptions {
     pub(crate) share: ValidatedShare,
     pub(crate) path: TargetPath,
@@ -142,6 +157,7 @@ pub struct JoinFolderOptions {
     pub(crate) paused: Option<bool>,
     pub(crate) allow_shared_path: bool,
 }
+crate::internal::redact::private_debug!(JoinFolderOptions);
 impl JoinFolderOptions {
     /// Use preparation from this same engine; no caller-supplied shared ID.
     pub fn new(share: ValidatedShare, path: TargetPath) -> Self {
@@ -241,6 +257,10 @@ pub(crate) fn validated(
     if !wire.validate {
         return Err(Error::ShareKeyRejected {
             response: ResponseDiagnostic::new(status, bytes),
+            context: crate::ErrorContext::request(
+                "validate sharing key",
+                crate::ErrorStage::Receive,
+            ),
         });
     }
     let registration_id = wire
@@ -283,8 +303,69 @@ pub(crate) fn validated(
 fn invalid(operation: &'static str, status: u16, bytes: Vec<u8>) -> Error {
     Error::InvalidResponse {
         operation,
-        response: ResponseDiagnostic::new(status, bytes),
+        response: Some(ResponseDiagnostic::new(status, bytes)),
+        issue: crate::ResponseIssue::Decode,
+        source: None,
+        context: crate::ErrorContext::request("validate sharing key", crate::ErrorStage::Receive),
     }
+}
+
+impl JoinFolderOptions {
+    /// Count the explicitly selected fields.
+    pub fn selected_field_count(&self) -> usize {
+        usize::from(self.label.is_some())
+            + usize::from(self.paused.is_some())
+            + usize::from(self.allow_shared_path)
+    }
+    /// Whether no fields are selected.
+    pub fn is_empty(&self) -> bool {
+        self.selected_field_count() == 0
+    }
+    /// Explicitly clear the display label.
+    pub fn clear_label(self) -> Self {
+        self.label("")
+    }
+}
+
+impl JoinFolderOptions {
+    pub(crate) fn validate_for_target(&self, style: crate::PathStyle) -> crate::Result<()> {
+        if matches!(self.share.permission(), SharePermission::Unknown(_)) {
+            return Err(Error::InvalidInput {
+                reason: "unknown sharing permission",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!(
+                    "FoldersClient::join_and_verify",
+                    Validate,
+                    Some("options")
+                ),
+            });
+        }
+        super::validate_registration(self.folder_id(), &self.path, self.label.as_deref(), style)
+    }
+}
+
+#[test]
+fn join_options_count_overrides_and_check_the_target() -> Result<()> {
+    let share = validated(
+        DeviceId::parse(&["AAAAAAA"; 8].join("-"))?,
+        ShareKey::new("synthetic")?,
+        200,
+        br#"{"validate":true,"id":"test","perm":"ro","readOnlySecret":"synthetic"}"#.to_vec(),
+    )?;
+    let options =
+        JoinFolderOptions::new(share, TargetPath::remote(crate::PathStyle::Unix, "/data")?);
+    assert!(options.is_empty());
+    let options = options.clear_label().paused(false);
+    assert_eq!(options.selected_field_count(), 2);
+    options.validate_for_target(crate::PathStyle::Unix)?;
+    assert!(options
+        .validate_for_target(crate::PathStyle::Windows)
+        .is_err());
+    assert!(options
+        .label("x".repeat(1025))
+        .validate_for_target(crate::PathStyle::Unix)
+        .is_err());
+    Ok(())
 }
 
 #[cfg(test)]

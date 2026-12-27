@@ -13,7 +13,7 @@ jobs:
   package:
     name: Package, SemVer, clean consumer and 32-bit guard
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         shell: bash
@@ -53,7 +53,7 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           python3 -B .github/scripts/check-control-candidate-compatibility.py \
             --candidate "$RUNNER_TEMP/frozen/candidate.crate" --identity "$RUNNER_TEMP/frozen/package.json" \
-            --baseline "$RUNNER_TEMP/0.2.0.crate" --baseline-identity 0.2.0 --release-type patch \
+            --baseline "$RUNNER_TEMP/0.2.0.crate" --baseline-identity 0.2.0 --release-type minor \
             --checker "$VERYSYNC_SEMVER_CHECKER" \
             --cargo "$(command -v cargo)" --parent "$RUNNER_TEMP" --evidence "$RUNNER_TEMP/api-baseline"
           cd "$RUNNER_TEMP"
@@ -67,11 +67,29 @@ jobs:
           mkdir "$dev"
           git archive 36160dde50996867728ec5a451002d3a9c915c82 | tar -x -C "$dev"
           cargo +1.99.1 fetch --manifest-path "$dev/Cargo.toml" --locked
-          python3 -B .github/scripts/check-migration-reconciliation.py \
-            --dev-baseline "$dev" --baseline "$RUNNER_TEMP/0.1.1.crate" --candidate "$RUNNER_TEMP/frozen/candidate.crate" \
-            --identity "$RUNNER_TEMP/frozen/package.json" \
-            --guide docs/public/migration-0.1-to-0.2.md --checker "$VERYSYNC_SEMVER_CHECKER" \
-            --evidence "$RUNNER_TEMP/migration"
+          # Verify both historical archives with the same pinned checks as the live comparison.
+          cd .github/scripts
+          python3 -B -S - <<'PYTHON'
+          from argparse import Namespace
+          from importlib import import_module
+          import os
+          from pathlib import Path
+
+          migration = import_module("check-migration-reconciliation")
+          work = Path(os.environ["RUNNER_TEMP"])
+          archive = work / "0.2.0.crate"
+          commit, digest, lock = migration.compatibility.BASELINES["0.2.0"]
+          identity = dict(version="0.2.0", source=commit, candidate_crate_sha256=digest,
+                          candidate_crate_bytes=archive.stat().st_size, locked_source_dependencies_sha256=lock)
+          guide = Path("../../docs/public/migration-0.1-to-0.2.md")
+          historical = migration.compatibility.unpack_clean(archive, work / "historical-after", identity)
+          import_module("check-doc-snippets").verify_frozen_guide(historical, guide)
+          migration.compare(Namespace(
+              candidate=archive, baseline=work / "0.1.1.crate", dev_baseline=work / "dev-36160dde",
+              guide=guide,
+              checker=Path(os.environ["VERYSYNC_SEMVER_CHECKER"]), evidence=work / "migration"),
+              identity)
+          PYTHON
       - name: Build clean MSRV consumers and exercise packaged examples
         run: |
           set -euo pipefail

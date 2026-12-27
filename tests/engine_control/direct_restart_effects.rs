@@ -26,7 +26,13 @@ async fn actual_native_restart_request_exits_inner_core_and_explicit_relaunch_re
     owner
         .client()
         .folders()
-        .create(&CreateFolderOptions::new(folder.clone(), TargetPath::local(&data)).paused(true))
+        .create(
+            &CreateFolderOptions::new(
+                folder.clone(),
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&data).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     let borrowed = owner.client().clone();
     borrowed.admin().request_restart().await?;
@@ -42,7 +48,9 @@ async fn actual_native_restart_request_exits_inner_core_and_explicit_relaunch_re
     owner
         .restart(
             None,
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?
         .transition
@@ -58,7 +66,7 @@ async fn actual_native_restart_request_exits_inner_core_and_explicit_relaunch_re
     );
     let exited = owner
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;

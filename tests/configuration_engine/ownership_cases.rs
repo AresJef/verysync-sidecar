@@ -112,14 +112,20 @@ async fn native_copy_ownership_from_parent_changes_received_group_and_preserves_
         let send_folder = sender
             .client()
             .folders()
-            .join(&JoinFolderOptions::new(rw, TargetPath::local(&from)).paused(true))
+            .join(
+                &JoinFolderOptions::new(rw, TargetPath::local(LocalAbsolutePath::parse(&from)?))
+                    .paused(true),
+            )
             .await?
             .configuration
             .id;
         let recv_folder = receiver
             .client()
             .folders()
-            .join(&JoinFolderOptions::new(ro, TargetPath::local(&to)).paused(true))
+            .join(
+                &JoinFolderOptions::new(ro, TargetPath::local(LocalAbsolutePath::parse(&to)?))
+                    .paused(true),
+            )
             .await?
             .configuration
             .id;

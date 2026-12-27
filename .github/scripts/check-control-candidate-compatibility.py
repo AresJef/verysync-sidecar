@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compare a candidate with one exact pinned prior crate in three API profiles."""
 import argparse
+from importlib import import_module
 import json
 import os
 from pathlib import Path
@@ -29,6 +30,7 @@ BASELINES = {
         "f286535b73ea308bf92ddd2f4efc54c6415f176572e7dece9fb317c7e087b67f",
     ),
 }
+MIGRATION_GUIDE = "docs/public/migration-0.2-to-0.3.md"
 RUSTUP_TOOLCHAIN = "1.99.1"
 CHECKER_VERSION = "cargo-semver-checks 0.51.0"
 CHECKER_PROFILES = {
@@ -41,8 +43,8 @@ CHECKER_PROFILES = {
 def candidate_identity(args):
     identity = json.loads(args.identity.read_text(encoding="utf8"))
     version = identity.get("version")
-    if not isinstance(version, str) or not re.fullmatch(r"0\.2\.(?:0|[1-9][0-9]*)", version):
-        raise ValueError("expected a stable 0.2.x candidate")
+    if not isinstance(version, str) or not re.fullmatch(r"0\.[23]\.(?:0|[1-9][0-9]*)", version):
+        raise ValueError("expected a stable 0.2.x or 0.3.x candidate")
     if args.candidate.stat().st_size >= 2**21 or sha256(args.candidate) != identity["candidate_crate_sha256"]:
         raise ValueError("candidate package size or checksum differs")
     root = Path.cwd()
@@ -88,32 +90,44 @@ def check_counts(output):
     return dict(total=total, passed=passed, failed=failed, warnings=warnings, skipped=skipped)
 
 
+def comparison_baseline(version):
+    if version.startswith("0.3.") and version != "0.3.0":
+        if "0.3.0" not in BASELINES:
+            raise ValueError("0.3.x patches require the published 0.3.0 pin")
+        return "0.3.0"
+    return "0.2.0"
+
+
 def check(args):
     candidate = candidate_identity(args)
     candidate_version = candidate["version"]
-    if candidate_version != "0.2.0" and (args.self_check or not args.baseline or args.release_type != "patch"):
-        raise ValueError("0.2.x patch candidates require an external patch comparison")
-    if args.release_type == "patch" and args.baseline_identity != "0.2.0":
-        raise ValueError("patch comparisons require the published 0.2.0 baseline")
+    baseline = comparison_baseline(candidate_version)
+    if candidate_version == "0.3.0":
+        if args.self_check or args.baseline_identity != baseline or args.release_type == "patch":
+            raise ValueError("0.3.0 requires an external 0.2.0 migration comparison")
+        # Run patch diagnostics even for an intentional break so every finding needs a mapping.
+        results = import_module("check-migration-reconciliation").compare(args, candidate, control=True)
+        write_report(args, candidate, pinned_baseline(baseline), results, migrated=True)
+        return
+    if candidate_version != "0.2.0" and (args.self_check or args.release_type != "patch"):
+        raise ValueError("patch candidates require an external patch comparison")
+    if args.release_type == "patch" and args.baseline_identity != baseline:
+        raise ValueError(f"patch comparisons require the published {baseline} baseline")
     candidate_hash = candidate["candidate_crate_sha256"]
     with tempfile.TemporaryDirectory(prefix="control-api-comparison-", dir=args.parent) as directory:
         scratch = Path(directory)
         current = unpack_clean(args.candidate, scratch / "candidate", candidate)
         if args.self_check:
             published = current
-            baseline_version, baseline_commit, baseline_hash = candidate_version, candidate["source"], candidate_hash
+            pin = candidate_version, candidate["source"], candidate_hash
         else:
-            baseline_version, baseline_commit, baseline_hash = pinned_baseline(args.baseline_identity)
-            published = unpack_baseline(args.baseline, scratch / "baseline", baseline_version)
+            pin = pinned_baseline(args.baseline_identity)
+            published = unpack_baseline(args.baseline, scratch / "baseline", args.baseline_identity)
 
         args.evidence.mkdir(mode=0o700, parents=True)
         version = subprocess.check_output([args.checker, "--version"], text=True, timeout=15).strip()
         if version != CHECKER_VERSION:
             raise ValueError("explicit pinned cargo-semver-checks 0.51.0 required")
-        rustc = subprocess.check_output(
-            ["rustup", "run", RUSTUP_TOOLCHAIN, "rustc", "-vV"], text=True, timeout=20,
-        ).strip()
-
         results = []
         env = dict(os.environ, RUSTUP_TOOLCHAIN=RUSTUP_TOOLCHAIN, CARGO_NET_OFFLINE="true",
                    PATH=str(args.cargo.parent) + os.pathsep + os.environ.get("PATH", ""))
@@ -128,21 +142,33 @@ def check(args):
             counts = check_counts(log.read_text(encoding="utf8"))
             results.append({"checks": counts, "profile": profile, "flags": [flag], "exit": exit_code,
                             "log": log.name, "log_sha256": sha256(log)})
+    if scratch.exists():
+        raise ValueError("comparison cleanup failed")
+    write_report(args, candidate, pin, results)
+    if any(result["exit"] != 0 or result["checks"]["failed"] for result in results):
+        raise SystemExit(1)
+
+
+def write_report(args, candidate, pin, results, migrated=False):
+    baseline_version, baseline_commit, baseline_hash = pin
+    rustc = subprocess.check_output(
+        ["rustup", "run", RUSTUP_TOOLCHAIN, "rustc", "-vV"], text=True, timeout=20,
+    ).strip()
     report = {
         "mode": "self-check" if args.self_check else "baseline", "release_type": args.release_type,
-        "candidate_version": candidate_version, "baseline_version": baseline_version,
+        "candidate_version": candidate["version"], "baseline_version": baseline_version,
         "candidate_commit": candidate["source"], "candidate_tree": candidate["tree"],
-        "candidate_crate_sha256": candidate_hash, "baseline_commit": baseline_commit,
-        "baseline_crate_sha256": baseline_hash, "checker": version,
+        "candidate_crate_sha256": candidate["candidate_crate_sha256"], "baseline_commit": baseline_commit,
+        "baseline_crate_sha256": baseline_hash, "checker": CHECKER_VERSION,
         "checker_sha256": sha256(args.checker), "rustc": rustc, "profiles": results,
-        "isolated_materials_removed": not scratch.exists(),
+        "isolated_materials_removed": True,
     }
+    if migrated:
+        report.update(migration_guide=MIGRATION_GUIDE, diagnostic_release_type="patch")
     (args.evidence / "api-compatibility.json").write_text(
         json.dumps(report, indent=2) + "\n", encoding="utf8",
     )
     print(json.dumps(report))
-    if any(result["exit"] != 0 or result["checks"]["failed"] for result in results):
-        raise SystemExit(1)
 
 
 def main():

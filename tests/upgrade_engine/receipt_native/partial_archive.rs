@@ -13,7 +13,7 @@ async fn native_same_attempt_observes_previous_after_partial_cli_archive() -> Te
         b"s29 synthetic old sample",
     )?;
     let premature = core
-        .run_cli_upgrade(KernelUpgradeCommand::Provider, None, Duration::from_secs(1))
+        .run_cli_upgrade(KernelUpgradeCommand::Provider, None, verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(1)).unwrap())
         .await?;
     assert_eq!(premature.receipt.outcome(), UpgradeOutcome::NotSubmitted);
     assert_eq!(premature.receipt.dispatch(), UpgradeDispatch::Preparing);
@@ -23,7 +23,7 @@ async fn native_same_attempt_observes_previous_after_partial_cli_archive() -> Te
     ));
     let exit = core
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
@@ -93,9 +93,9 @@ async fn native_same_attempt_observes_previous_after_partial_cli_archive() -> Te
     )?;
     let attempt = core
         .run_cli_upgrade(
-            KernelUpgradeCommand::FromUrl(url),
+            KernelUpgradeCommand::FromUrl(verysync_sidecar::admin::HttpUrl::parse(url.as_str())?),
             Some(&asset),
-            Duration::from_secs(25),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(25)).unwrap(),
         )
         .await?;
     let error = attempt
@@ -129,7 +129,7 @@ async fn native_same_attempt_observes_previous_after_partial_cli_archive() -> Te
         .open(core.state_directory().join(".verysync-sidecar-lease"))?;
     std::fs::File::try_lock(&locked)?;
     let busy = core
-        .observe_upgrade_program(&attempt.receipt, Duration::from_secs(2))
+        .observe_upgrade_program(&attempt.receipt, verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(2)).unwrap())
         .await?;
     assert_eq!(
         busy.comparison,
@@ -158,7 +158,7 @@ async fn native_same_attempt_observes_previous_after_partial_cli_archive() -> Te
             std::fs::write(&program, b"synthetic third program content")?;
         }
         let observed = core
-            .observe_upgrade_program(&attempt.receipt, Duration::from_secs(5))
+            .observe_upgrade_program(&attempt.receipt, verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(5)).unwrap())
             .await?;
         assert_eq!(observed.comparison, expected);
         receipt_event(
@@ -173,14 +173,14 @@ async fn native_same_attempt_observes_previous_after_partial_cli_archive() -> Te
     std::fs::rename(saved, &program)?;
     core.restart(
         None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(25)),
+        verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(25)).unwrap()),
     )
     .await?
     .transition
     .expect("restart must reach authenticated readiness");
     assert_eq!(core.client().instance().device_id, identity);
     let changed = core
-        .observe_upgrade_program(&attempt.receipt, Duration::from_secs(1))
+        .observe_upgrade_program(&attempt.receipt, verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(1)).unwrap())
         .await?;
     assert_eq!(
         changed.comparison,
@@ -193,7 +193,7 @@ async fn native_same_attempt_observes_previous_after_partial_cli_archive() -> Te
     )?;
     let exit = core
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;

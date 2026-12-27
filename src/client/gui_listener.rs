@@ -6,8 +6,7 @@ use super::{checked_response, send_bounded_with_status, Client};
 use crate::control_operation::version_fingerprint;
 use crate::{
     ControlOperationReceipt, ControlOperationResult, ControlSubmission, Error, GuiListenerConfig,
-    GuiListenerPatch, GuiListenerUpdate, ManagementEndpoint, PreparedControlOperation,
-    ResponseDiagnostic, Result,
+    GuiListenerPatch, GuiListenerUpdate, ManagementEndpoint, PreparedControlOperation, Result,
 };
 
 const CHANGE_LISTENER: &str = "change native GUI listener";
@@ -65,22 +64,42 @@ impl Client {
         response_status: &mut Option<u16>,
     ) -> Result<GuiListenerUpdate> {
         if endpoint != self.endpoint() {
-            return Err(Error::InvalidConfiguration {
+            return Err(Error::InvalidInput {
                 reason: "the prepared listener change belongs to a different management address",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!(
+                    "AdminClient::execute_gui_listener_change",
+                    Validate
+                ),
             });
         }
         if receipt.target_device_id() != &self.instance.device_id {
             return Err(Error::IdentityMismatch {
                 expected: receipt.target_device_id().clone(),
                 actual: self.instance.device_id.clone(),
+                context: crate::error::context!("AdminClient::execute_gui_listener_change", Verify),
             });
         }
         if receipt.version_fingerprint() != &version_fingerprint(&self.instance.version.version) {
-            return Err(Error::InvalidConfiguration {
+            return Err(Error::InvalidInput {
                 reason: "the prepared listener change belongs to a different engine version",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!(
+                    "AdminClient::execute_gui_listener_change",
+                    Validate
+                ),
             });
         }
-        let patch = receipt.gui_listener_patch()?;
+        let patch = receipt.gui_listener_patch().map_err(|error| {
+            crate::core::validation_at(
+                error,
+                crate::error::context!(
+                    "AdminClient::execute_gui_listener_change",
+                    Validate,
+                    Some("operation")
+                ),
+            )
+        })?;
         let body = patch.body(self.folder_path_style()?)?;
         super::save_checkpoint(save, receipt.clone()).await?;
 
@@ -95,8 +114,13 @@ impl Client {
         super::save_checkpoint(save, checkpoint).await?;
         let live_version = self.version().await?;
         if receipt.version_fingerprint() != &version_fingerprint(&live_version.version) {
-            return Err(Error::InvalidConfiguration {
+            return Err(Error::InvalidInput {
                 reason: "the engine version changed before the listener change was submitted",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!(
+                    "AdminClient::execute_gui_listener_change",
+                    Validate
+                ),
             });
         }
         self.system_status().await?;
@@ -140,7 +164,7 @@ impl Client {
         let response = checked_response(CHANGE_LISTENER, response, true)?;
         Ok(GuiListenerUpdate {
             previous_configuration,
-            acknowledgement: ResponseDiagnostic::new(response.status, response.body),
+            acknowledgement: crate::ResponseReceipt::new(response.status, response.body),
             requested: patch.clone(),
         })
     }
@@ -148,18 +172,30 @@ impl Client {
 impl crate::admin::AdminClient<'_> {
     /// Read stored GUI listener settings after checking this connection's identity.
     /// This is configuration evidence, not a certificate, bind or reachability test.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Transport` or `Timeout` if the request fails, `Http` for an unsuccessful HTTP
+    /// response or `InvalidResponse` if the reply cannot be decoded.
     pub async fn gui_listener(self) -> Result<GuiListenerConfig> {
-        self.0.system_status().await?;
-        GuiListenerConfig::from_auth(
-            self.gui_authentication().await?,
-            self.0.folder_path_style()?,
-        )
+        crate::error::at_entry!("AdminClient::gui_listener", async move {
+            self.0.system_status().await?;
+            GuiListenerConfig::from_auth(
+                self.gui_authentication().await?,
+                self.0.folder_path_style()?,
+            )
+        })
+        .await
     }
 
     /// Prepare a single-use listener change and its private intent receipt.
     ///
     /// Preparation is local. Execution checks the selected device again before
     /// sending. The bind setting is separate from any address used to reconnect.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the selected listener fields cannot be applied to this target.
     pub fn prepare_gui_listener_change(
         self,
         patch: &GuiListenerPatch,
@@ -185,37 +221,44 @@ impl crate::admin::AdminClient<'_> {
     /// operation on this client or any of its clones. The caller saves the
     /// returned receipt separately. If the application exits during dispatch,
     /// reopen the checkpoint and observe the selected target.
+    ///
+    /// Inspect the returned result for preflight failures or explicit refusals.
+    /// Preserve [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// if a submitted change could have taken effect.
     pub async fn execute_gui_listener_change(
         self,
         operation: PreparedControlOperation,
         mut checkpoint: Option<crate::CheckpointSink<'_>>,
     ) -> ControlOperationResult<GuiListenerUpdate> {
-        let started = Instant::now();
-        let PreparedControlOperation {
-            endpoint,
-            mut receipt,
-        } = operation;
-        let mut response_status = None;
-        let result = self
-            .0
-            .execute_gui_listener_inner(
-                &endpoint,
-                &mut receipt,
-                &mut checkpoint,
-                started,
-                &mut response_status,
-            )
-            .await;
-        let submission = match &result {
-            Ok(update) => ControlSubmission::Acknowledged {
-                status: update.acknowledgement.status(),
-            },
-            Err(_) if receipt.submission() == ControlSubmission::PossiblySubmitted => {
-                ControlSubmission::PossiblySubmitted
-            }
-            Err(_) => ControlSubmission::NotSubmitted,
-        };
-        receipt.note_submission(submission, response_status, started.elapsed());
-        ControlOperationResult { receipt, result }
+        crate::error::at_entry!("AdminClient::execute_gui_listener_change", async move {
+            let started = Instant::now();
+            let PreparedControlOperation {
+                endpoint,
+                mut receipt,
+            } = operation;
+            let mut response_status = None;
+            let result = self
+                .0
+                .execute_gui_listener_inner(
+                    &endpoint,
+                    &mut receipt,
+                    &mut checkpoint,
+                    started,
+                    &mut response_status,
+                )
+                .await;
+            let submission = match &result {
+                Ok(update) => ControlSubmission::Acknowledged {
+                    status: update.acknowledgement.status(),
+                },
+                Err(_) if receipt.submission() == ControlSubmission::PossiblySubmitted => {
+                    ControlSubmission::PossiblySubmitted
+                }
+                Err(_) => ControlSubmission::NotSubmitted,
+            };
+            receipt.note_submission(submission, response_status, started.elapsed());
+            ControlOperationResult { receipt, result }
+        })
+        .await
     }
 }

@@ -1,6 +1,7 @@
 """Check consumer instructions as data and compile public Rust examples offline."""
 import argparse
 from collections import Counter
+from importlib import import_module
 import json
 from pathlib import Path
 import posixpath
@@ -9,14 +10,14 @@ import subprocess
 import tempfile
 import tomllib
 
-from guide_fences import FORMER, HISTORY, MIGRATION, RUST, discover, discover_all
+from guide_fences import FORMER, HISTORY, MIGRATION, RUST, current_text, discover, discover_all
 from release_domains import CLOSE, literal, tokens
 
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
-CRATE = {"verysync-sidecar": "0.2.0"}
+CRATE = {"verysync-sidecar": "0.3.0"}
 TOKIO = ["macros", "rt-multi-thread"]
 MANIFESTS = {
     "README": CRATE,
@@ -37,12 +38,12 @@ COMMANDS = {
     "first-success": [
         "cargo new --bin --edition 2021 first-verysync-task",
         "cd first-verysync-task",
-        "cargo update -p verysync-sidecar --precise 0.2.0",
+        "cargo update -p verysync-sidecar --precise 0.3.0",
         'cp "$VSS_SOURCE/examples/connect_existing.rs" src/main.rs',
         "cargo run -- --help",
         'cargo run -- http "$TEST_URL" "$TEST_DEVICE"',
         'cp "$VSS_SOURCE/examples/first_owned.rs" src/main.rs',
-        'cargo run -- "$TEST_PROGRAM" "$TEST_STATE" http://127.0.0.1:28384/',
+        'cargo run -- "$TEST_PROGRAM" "$TEST_STATE" http://127.0.0.1:28384',
         'cp "$VSS_SOURCE/examples/first_delivery.rs" src/main.rs',
         'cargo run -- copy "$TEST_URL" "$TEST_DEVICE" "$DELIVERY_WORKSPACE"',
         'cargo run -- observe "$TEST_URL" "$TEST_DEVICE" "$DELIVERY_WORKSPACE"',
@@ -54,7 +55,7 @@ COMMANDS = {
         'cp "$VSS_SOURCE/examples/desktop_events.rs" examples/',
         'cp "$VSS_SOURCE/examples/owned_service.rs" examples/',
         "cargo generate-lockfile",
-        "cargo update -p verysync-sidecar --precise 0.2.0",
+        "cargo update -p verysync-sidecar --precise 0.3.0",
         "cargo build --locked --examples",
         "cargo run --locked --example diagnose_instance -- --help",
         "cargo run --locked --example desktop_events -- --help",
@@ -146,15 +147,103 @@ STALE = re.compile(
 )
 
 
-def check_guide(path, text):
-    blocks = list(discover_all(path, text))
-    historical_lines = set()
-    for _, tag, start, body in blocks:
-        if tag in HISTORY:
-            historical_lines.update(range(start + 1, start + 1 + len(body.splitlines())))
+public = import_module("check-public-inputs")
+errors = import_module("check-error-contracts")
+OBSOLETE = re.compile(
+    r"\b(?:native_random_string|local_api_enabled|from_local_archive|EventFilter::new|LocalSyncEventOptions::resume|LocalApiClient::raw)\b")
+CALL = re.compile(r"\b([A-Z]\w*)::([a-z]\w*)\b(?:\(([^()]*)\))?")
+
+
+def signatures(profiles):
+    methods = {}
+    for data in profiles.values():
+        for path, item in data["symbols"].items():
+            if item["kind"] not in {"function", "struct_field"} or "::" not in path:
+                continue
+            owner, method = path.rsplit("::", 1)
+            name = owner.split("<")[0].split("::")[-1]
+            if item["kind"] == "struct_field":
+                if item["visibility"] == "public":
+                    # A field can be referenced by path but never called as a method.
+                    methods.setdefault(name, {}).setdefault(method, set())
+                continue
+            inputs = item["signature"]["sig"]["inputs"]
+            types = tuple(public.type_name(ty, short=True) for arg, ty in inputs if arg != "self")
+            methods.setdefault(name, {}).setdefault(method, set()).add(types)
+    return methods
+
+
+TYPE = re.compile(
+    r"(?:&(?:'\w+\s+)?(?:mut\s+)?)?(?:\w+::)*(?:[A-Z]\w*|str|bool|char|[iu](?:8|16|32|64|128|size)|f32|f64)\b")
+
+
+def inline_arguments(args):
+    """Split generic arguments only at top-level commas and retain explicit types."""
+    depth = start = 0
+    for index, char in enumerate(args + ","):
+        if char == "<":
+            depth += 1
+        elif char == ">":
+            depth -= 1
+            if depth < 0:
+                raise ValueError(f"unbalanced signature {args}")
+        elif char == "," and depth == 0:
+            value = args[start:index].strip()
+            start = index + 1
+            if not value and index == len(args):
+                break
+            label = re.match(r"\w+\s*:(?!:)\s*", value)
+            if label:
+                value = value[label.end():]
+            # Unannotated examples can contain variable names or literals.
+            if not label and re.fullmatch(r"[A-Z]\w*::[A-Z]\w*", value):
+                value = value.split("::")[0]
+            yield value if label or TYPE.match(value) or value.startswith("&[") else None
+    if depth:
+        raise ValueError(f"unbalanced signature {args}")
+
+
+def compact_type(value):
+    return re.sub(r"\s+", "", value)
+
+
+def check_inline(path, text, methods):
     for number, line in enumerate(text.splitlines(), 1):
-        if number in historical_lines:
-            continue
+        match = OBSOLETE.search(line) or errors.RETIRED.search(line)
+        if match:
+            raise ValueError(f"{path}:{number} retired API {match[0]}")
+        for code in re.findall(r"(?<!`)`([^`\n]+)`(?!`)", line):
+            if re.search(r"\brotate_api_key\b", code) and "ManagedInstance::rotate_api_key" not in code:
+                raise ValueError(f"{path}:{number} use the typed ManagedInstance::rotate_api_key signature")
+            for call in CALL.finditer(code):
+                owner, method, args = call.groups()
+                if owner == "Self" or (owner, method) == ("Path", "join") or not methods:
+                    continue
+                if owner not in methods:
+                    # Nested variant fields are not inherent methods.
+                    if args is None and code[:call.start()].endswith("::"):
+                        continue
+                    raise ValueError(f"{path}:{number} unknown API owner {owner}")
+                if method in {"default", "from", "try_from", "from_str", "clone"}:
+                    continue
+                choices = methods[owner].get(method)
+                called = args is not None or re.match(r"\s*\(", code[call.end():])
+                if choices is None or (not choices and called):
+                    raise ValueError(f"{path}:{number} unknown API {owner}::{method}")
+                if args is None or any(token in args for token in ("...", "\u2026")):
+                    continue
+                values = list(inline_arguments(args))
+                if not any(len(types) == len(values) and all(
+                        value is None or compact_type(value) == compact_type(ty)
+                        for value, ty in zip(values, types)) for types in choices):
+                    raise ValueError(f"{path}:{number} invalid signature {owner}::{method}({args})")
+
+
+def check_guide(path, text, methods=None):
+    text = current_text(path, text)
+    check_inline(path, text, methods or {})
+    blocks = list(discover_all(path, text))
+    for number, line in enumerate(text.splitlines(), 1):
         if STALE.search(line) or (path.stem == "getting-started" and "`folders().create`" in line):
             raise ValueError(f"{path}:{number} outdated consumer guidance")
         if path.stem in {"control-preview", "events"} and "`folders().get`" in line:
@@ -269,25 +358,48 @@ def probe_evidence(tool, work, library):
     print(f"consumed={len(EVIDENCE)} discarded=unused_must_use {EVIDENCE}", flush=True)
 
 
+def verify_frozen_guide(root, guide):
+    """Type-check the historical After examples inside the verified 0.2.0 source."""
+    blocks = list(discover(guide, guide.read_text(encoding="utf-8")))
+    examples = [body for _, tag, _, body in blocks if tag in RUST]
+    if len(examples) < 2 or not HISTORY <= {tag for _, tag, _, _ in blocks}:
+        raise ValueError("missing historical migration examples")
+    with (root / "Cargo.toml").open("a", encoding="utf-8") as manifest:
+        manifest.write('\n[[example]]\nname = "migration_after"\npath = "after.rs"\n')
+    modules = [f"mod example{index} {{\n{body}\n}}" for index, body in enumerate(examples)]
+    (root / "after.rs").write_text("\n".join(["fn main() {}", *modules]), encoding="utf-8")
+    subprocess.run(["cargo", "+1.99.1", "check", "--offline", "--locked", "--example", "migration_after"],
+                   cwd=root, check=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--toolchain", required=True)
-    tool = "+" + parser.parse_args().toolchain
+    parser.add_argument("--public-index", type=Path)
+    args = parser.parse_args()
+    tool = "+" + args.toolchain
+    profiles = {}
+    if args.public_index is not None or args.toolchain == public.TOOLCHAIN:
+        profiles = public.load_index(args.public_index)
+    methods = signatures(profiles)
+    for profile, data in profiles.items():
+        for name, item in data["symbols"].items():
+            check_inline(f"{profile} {name}", item["docs"], methods)
     check_embeds((ROOT / "src/lib.rs").read_text())
-    counts = {group: Counter() for group in ("former", "other", "migration", "readme")}
+    counts = {group: Counter() for group in ("former", "other", "readme")}
     blocks = []
     guides = [ROOT / "README.md", *sorted((ROOT / "docs/public").glob("*.md"))]
     if (FORMER | MANIFESTS.keys()) - {path.stem for path in guides}:
         raise ValueError("missing required guide")
     for path in guides:
-        for group, tag, line, body in check_guide(path, path.read_text()):
-            if tag not in RUST and tag not in HISTORY:
+        if path.stem == MIGRATION:
+            continue
+        for group, tag, line, body in check_guide(path, path.read_text(), methods):
+            if tag not in RUST:
                 continue
             if path == ROOT / "README.md":
                 group = "readme"
             counts[group][tag] += 1
-            if tag in HISTORY:
-                continue
             if 'cfg(feature = "download")' in body:
                 counts[group]["download_subset"] += 1
             blocks.append(f"# {path.stem} at {line}\n\n```{tag}\n{body}\n```\n")
@@ -296,9 +408,7 @@ def main():
             group.setdefault(tag, 0)
         group["rust_total"] = sum(group[tag] for tag in RUST)
     print(json.dumps(counts, sort_keys=True), flush=True)
-    if not all(counts["migration"][tag] for tag in HISTORY):
-        raise ValueError("missing historical examples")
-    for group, minimum in (("former", 77), ("other", 4), ("migration", 2), ("readme", 3)):
+    for group, minimum in (("former", 77), ("other", 4), ("readme", 3)):
         if counts[group]["rust_total"] < minimum:
             raise ValueError(f"missing examples in {group}")
     build = subprocess.check_output(

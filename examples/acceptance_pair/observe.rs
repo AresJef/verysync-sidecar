@@ -7,7 +7,7 @@ use std::time::Duration;
 use verysync_sidecar::{
     files::ResourcePath, files::ResourceTransferOptions, files::ResourceVolumeId,
     network::PeerConnection, network::PeerConnectionType, ApiKey, Client, ConnectOptions, DeviceId,
-    ManagementEndpoint, PathStyle, TargetPath, BASELINE_ENGINE_VERSION,
+    ManagementEndpoint, PathStyle, RelativeSubpath, BASELINE_ENGINE_VERSION,
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -149,7 +149,9 @@ impl Node {
             Management::Loopback { port } => Ok(ManagementEndpoint::http(&format!(
                 "http://127.0.0.1:{port}/"
             ))?),
-            Management::UnixSocket { path } => Ok(ManagementEndpoint::unix_socket(path)?),
+            Management::UnixSocket { path } => Ok(ManagementEndpoint::unix_socket(
+                verysync_sidecar::LocalAbsolutePath::parse(path)?,
+            )?),
         }
     }
 
@@ -160,7 +162,8 @@ impl Node {
         };
         Ok(ResourcePath::relative(
             ResourceVolumeId::parse(&self.volume)?,
-            &TargetPath::remote(style, &self.resource)?,
+            style,
+            &RelativeSubpath::parse(&self.resource)?,
         )?)
     }
 }
@@ -204,13 +207,18 @@ async fn fetch(
     destination: &Path,
     input: &Input,
 ) -> Result<()> {
-    let options = ResourceTransferOptions {
-        max_bytes: input.expected_bytes,
-        deadline: Duration::from_secs(30),
-    };
+    let options = ResourceTransferOptions::new(
+        verysync_sidecar::ByteLimit::new(input.expected_bytes)?,
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30))?,
+    );
     let got = client
         .files()
-        .download_resource(resource, destination, None, &options)
+        .download_resource(
+            resource,
+            &verysync_sidecar::LocalAbsolutePath::parse(destination)?,
+            None,
+            &options,
+        )
         .await?;
     let saved = tokio::fs::read(destination).await?;
     if got.bytes != input.expected_bytes

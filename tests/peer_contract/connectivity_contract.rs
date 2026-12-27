@@ -39,7 +39,10 @@ async fn remote_tunnel_connection_preserves_prefix_and_requires_target_identity(
             .contains(&format!("x-api-key: {KEY}"))));
     }
     assert!(ConnectOptions::remote_tunnel(
-        ManagementEndpoint::unix_socket(std::env::temp_dir().join("synthetic.sock"))?,
+        ManagementEndpoint::unix_socket(
+            verysync_sidecar::LocalAbsolutePath::parse(std::env::temp_dir().join("synthetic.sock"))
+                .unwrap()
+        )?,
         target,
         ApiKey::new(KEY)?
     )
@@ -141,12 +144,15 @@ fn tunnel_device_settings_are_explicit_and_missing_readback_stays_missing() -> T
     use verysync_sidecar::{devices::DeviceConfig, devices::DevicePatch};
     let patch = DevicePatch::default()
         .allow_tunnel(false)
-        .remote_gui_port(42391)?;
+        .remote_gui_port(verysync_sidecar::NonZeroPort::new(42391).unwrap());
     assert_eq!(
         serde_json::to_value(patch)?,
         serde_json::json!({"allowTunnel":false,"remoteGUIPort":42391})
     );
-    assert!(DevicePatch::default().remote_gui_port(0).is_err());
+    assert!(matches!(
+        verysync_sidecar::NonZeroPort::new(0),
+        Err(Error::InvalidInput { .. })
+    ));
     let device: DeviceConfig = serde_json::from_value(
         serde_json::json!({"deviceID":ID,"name":"peer","addresses":[],"compression":"metadata","paused":true}),
     )?;
@@ -189,7 +195,9 @@ Reply::json(serde_json::Value::Null)]);replies})
             verysync_sidecar::admin::PreferenceChange::Transport(
                 &TransportPatch::default().udp(true),
             ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?;
     assert!(matches!(changed.original, Ok(Some(_))));
@@ -213,7 +221,9 @@ Reply::json(serde_json::Value::Null)]);replies})
             verysync_sidecar::admin::PreferenceChange::RelayServer(
                 &RelayServerPatch::default().enabled(true),
             ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?;
     assert!(failed.current.is_none() && failed.observation_error.is_some());
@@ -224,9 +234,12 @@ Reply::json(serde_json::Value::Null)]);replies})
     let error = failed.original.unwrap_err();
     assert!(matches!(error, Error::MutationOutcomeUnknown { .. }));
     assert!(!format!("{error:?}").contains(KEY));
+    assert!(matches!(
+        verysync_sidecar::NonZeroPort::new(0),
+        Err(Error::InvalidInput { .. })
+    ));
     for patch in [
         TransportPatch::default(),
-        TransportPatch::default().udp_port(0),
         TransportPatch::default().stun_servers(vec!["bad\naddress".into()]),
     ] {
         assert!(matches!(
@@ -234,10 +247,13 @@ Reply::json(serde_json::Value::Null)]);replies})
                 .admin()
                 .change_preferences(
                     verysync_sidecar::admin::PreferenceChange::Transport(&patch),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap()
+                    )
                 )
                 .await,
-            Err(Error::InvalidConfiguration { .. })
+            Err(Error::InvalidInput { .. })
         ));
     }
     let requests = server.finish().await?;
@@ -285,7 +301,9 @@ async fn relay_changed_readback_is_unknown_and_probe_never_follows_changed_ident
             verysync_sidecar::admin::PreferenceChange::RelayServer(
                 &RelayServerPatch::default().enabled(false),
             ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?;
     assert!(matches!(report.original, Ok(Some(_))));
@@ -298,7 +316,9 @@ async fn relay_changed_readback_is_unknown_and_probe_never_follows_changed_ident
     assert!(matches!(
         client
             .network()
-            .probe_relay("relay://127.0.0.1:12345/")
+            .probe_relay(&verysync_sidecar::network::RelayUrl::parse(
+                "relay://127.0.0.1:12345/"
+            )?)
             .await,
         Err(Error::IdentityMismatch { .. })
     ));
@@ -330,11 +350,14 @@ async fn explicit_relay_probe_preserves_unknown_result_and_redacts_sensitive_url
         "relay://127.0.0.1:12345/#fragment",
     ] {
         assert!(matches!(
-            client.network().probe_relay(invalid).await,
-            Err(Error::InvalidConfiguration { .. })
+            verysync_sidecar::network::RelayUrl::parse(invalid),
+            Err(Error::InvalidInput { .. })
         ));
     }
-    let probe = client.network().probe_relay(&address).await?;
+    let probe = client
+        .network()
+        .probe_relay(&verysync_sidecar::network::RelayUrl::parse(&address)?)
+        .await?;
     assert_eq!(probe.result, RelayProbeResult::Unknown(KEY.into()));
     assert_eq!(probe.error.as_deref(), Some(KEY));
     assert_eq!(probe.extra["futureSecret"], KEY);
@@ -372,7 +395,9 @@ Reply::json(serde_json::json!({}))]; replies.extend(preference_observation(Reply
             verysync_sidecar::admin::PreferenceChange::Network(
                 &NetworkPatch::default().global_discovery(true),
             ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?;
     assert!(matches!(result.original, Ok(Some(_))));
@@ -430,7 +455,10 @@ async fn network_patch_rechecks_identity_and_never_retries_unknown_outcomes() ->
                 verysync_sidecar::admin::PreferenceChange::Network(
                     &NetworkPatch::default().global_discovery(true),
                 ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                ),
             )
             .await?;
 

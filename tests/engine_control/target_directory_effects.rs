@@ -19,7 +19,10 @@ async fn actual_target_directory_helpers_create_read_and_retain_only_explicit_sy
     let locations = owner.client().admin().target_directory_locations().await?;
     assert!(!locations.is_empty());
     for location in &locations {
-        assert_eq!(location.path.style(), TargetPath::local(&data).style());
+        assert_eq!(
+            location.path.style(),
+            TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&data).unwrap()).style()
+        );
         assert!(location.path.local_path().is_none());
         assert!(!location.path.to_protocol()?.is_empty());
         assert!(!location.title.is_empty());
@@ -27,7 +30,9 @@ async fn actual_target_directory_helpers_create_read_and_retain_only_explicit_sy
     let entries = owner
         .client()
         .admin()
-        .target_directories(&TargetPath::local(&data))
+        .target_directories(&TargetPath::local(
+            verysync_sidecar::LocalAbsolutePath::parse(&data).unwrap(),
+        ))
         .await?;
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].name, "child");
@@ -35,14 +40,16 @@ async fn actual_target_directory_helpers_create_read_and_retain_only_explicit_sy
     assert!(!format!("{:?}", entries[0]).contains("child"));
     let added = data.join("new & + % 测试");
     assert!(!added.exists());
-    let requested = TargetPath::local(&added);
+    let requested = TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&added).unwrap());
     for expect_write in [true, false] {
         let report = owner
             .client()
             .files()
             .create_directory_and_verify(
                 DirectoryTarget::NativePicker(&requested),
-                OperationOptions::new(Duration::from_secs(10)),
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+                ),
             )
             .await?;
         assert_eq!(
@@ -54,18 +61,21 @@ async fn actual_target_directory_helpers_create_read_and_retain_only_explicit_sy
         assert_eq!(report.write.dispatched, expect_write);
         assert_eq!(report.original?.is_some(), expect_write);
     }
-    let existing_file = TargetPath::local(&sentinel);
+    let existing_file =
+        TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&sentinel).unwrap());
     let rejected = owner
         .client()
         .files()
         .create_directory_and_verify(
             DirectoryTarget::NativePicker(&existing_file),
-            OperationOptions::new(Duration::from_secs(10)),
+            OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+            ),
         )
         .await?;
     assert!(matches!(
         rejected.original,
-        Err(Error::ResourceAlreadyExists)
+        Err(Error::ResourceAlreadyExists { .. })
     ));
     assert!(!rejected.write.dispatched);
     assert!(added.is_dir());
@@ -73,20 +83,26 @@ async fn actual_target_directory_helpers_create_read_and_retain_only_explicit_sy
     assert!(owner
         .client()
         .admin()
-        .target_directories(&TargetPath::local(&added))
+        .target_directories(&TargetPath::local(
+            verysync_sidecar::LocalAbsolutePath::parse(&added).unwrap()
+        ))
         .await?
         .is_empty());
     // Existing directories are native idempotent success; files are preserved.
     owner
         .client()
         .admin()
-        .create_target_directory(&TargetPath::local(&added))
+        .create_target_directory(&TargetPath::local(
+            verysync_sidecar::LocalAbsolutePath::parse(&added).unwrap(),
+        ))
         .await?;
     assert!(matches!(
         owner
             .client()
             .admin()
-            .target_directories(&TargetPath::local(&sentinel))
+            .target_directories(&TargetPath::local(
+                verysync_sidecar::LocalAbsolutePath::parse(&sentinel).unwrap()
+            ))
             .await,
         Err(Error::Api { .. })
     ));
@@ -94,7 +110,9 @@ async fn actual_target_directory_helpers_create_read_and_retain_only_explicit_sy
         owner
             .client()
             .admin()
-            .create_target_directory(&TargetPath::local(&sentinel))
+            .create_target_directory(&TargetPath::local(
+                verysync_sidecar::LocalAbsolutePath::parse(&sentinel).unwrap()
+            ))
             .await,
         Err(Error::MutationOutcomeUnknown { .. })
     ));
@@ -103,7 +121,9 @@ async fn actual_target_directory_helpers_create_read_and_retain_only_explicit_sy
         owner
             .client()
             .admin()
-            .target_directories(&TargetPath::local(&absent))
+            .target_directories(&TargetPath::local(
+                verysync_sidecar::LocalAbsolutePath::parse(&absent).unwrap()
+            ))
             .await,
         Err(Error::Api { .. })
     ));

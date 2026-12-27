@@ -12,12 +12,13 @@ submit a change, an accepted reply confirms that VerySync received it. Read back
 the settings to check what changed. A file or scan result needs its own observation.
 
 Add the published crate to your application's `Cargo.toml`. Cargo can resolve
-a compatible 0.2.x release. To reproduce 0.2.0, check your application's
+a compatible 0.3.x release. To reproduce 0.3.0, run
+`cargo update -p verysync-sidecar --precise 0.3.0`, then check your application's
 `Cargo.lock` for that exact version and build with `--locked`.
 
 ```toml
 [dependencies]
-verysync-sidecar = "0.2.0"
+verysync-sidecar = "0.3.0"
 ```
 
 Rust 1.89 or later and a caller-owned Tokio runtime with I/O and timers
@@ -28,7 +29,7 @@ requires an explicit `VersionPolicy::AllowUnverified` choice.
 
 Follow [the first-use tasks](first-success.md) to connect, manage a process,
 or deliver one file from an empty project. For those tasks, `VSS_SOURCE`
-selects examples from the 0.2.0 archive. For [host integration](host-integration.md),
+selects examples from the 0.3.0 archive. For [host integration](host-integration.md),
 use examples from the same revision as that guide. See the
 [local development instructions](first-success.md#local-development) for a path dependency.
 
@@ -38,7 +39,7 @@ explicit communication address and synthetic files. Do not point experiments at
 an instance containing real data. Obtain the API key and device ID from that
 chosen instance; the crate never discovers another running instance.
 
-Use `ManagementEndpoint::unix_socket(PathBuf)` for an absolute Unix socket, or
+Use `ManagementEndpoint::unix_socket(LocalAbsolutePath)` for an absolute Unix socket, or
 `ManagementEndpoint::http(url)` for an explicit HTTP(S) base URL. Private LAN
 addresses and reverse-proxy base paths are accepted. URL user information,
 queries and fragments are rejected. HTTPS verifies the server certificate and
@@ -64,7 +65,7 @@ async fn connect_dedicated(
     expected_id: &str,
 ) -> verysync_sidecar::Result<Client> {
     let options = ConnectOptions::new(
-        ManagementEndpoint::unix_socket(socket)?,
+        ManagementEndpoint::unix_socket(verysync_sidecar::LocalAbsolutePath::new(socket)?)?,
         ApiKey::new(&key)?,
     ).expected_device_id(DeviceId::parse(expected_id)?);
     Client::connect(options).await
@@ -100,7 +101,7 @@ async fn register_paused(
     local_path: PathBuf,
 ) -> verysync_sidecar::Result<FolderConfig> {
     let options = CreateFolderOptions::new(
-        FolderId::parse(id)?, TargetPath::local(local_path),
+        FolderId::parse(id)?, TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(local_path)?),
     ).paused(true);
     client.folders().create(&options).await
 }

@@ -1,4 +1,5 @@
 //! Per-connection trust and explicit proxy policy, without global state changes.
+use crate::internal::limits::{MAX_TRUSTED_CERT_COUNT, MAX_TRUSTED_CERT_TOTAL_BYTES};
 use crate::{Error, ManagementEndpoint, Result};
 use std::fmt;
 
@@ -14,25 +15,41 @@ impl ManagementProxy {
     /// Select an HTTP(S) proxy authority with no user information, query,
     /// fragment, path prefix or zero port. Constructing this does not connect.
     /// HTTPS proxies require `tls`. Supply credentials separately.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the proxy URL is malformed or uses an unsupported scheme.
     pub fn new(address: &str) -> Result<Self> {
-        let endpoint = ManagementEndpoint::http(address)?;
-        let url = endpoint.http_url().ok_or(Error::InvalidEndpoint {
+        let endpoint = ManagementEndpoint::http(address).map_err(|error| {
+            crate::core::validation_at(
+                error,
+                crate::error::context!("ManagementProxy::new", Validate, Some("address")),
+            )
+        })?;
+        let url = endpoint.http_url().ok_or(Error::InvalidInput {
             reason: "management proxy requires HTTP(S)",
+            issue: crate::InputIssue::Format,
+            context: crate::error::context!("ManagementProxy::new", Validate, Some("address")),
         })?;
         if url.path() != "/" {
-            return Err(Error::InvalidEndpoint {
+            return Err(Error::InvalidInput {
                 reason: "management proxy must not have a path prefix",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!("ManagementProxy::new", Validate, Some("address")),
             });
         }
         let https = url.scheme() == "https";
         #[cfg(not(feature = "tls"))]
         if https {
             return Err(Error::UnsupportedTransport {
-                transport: "HTTPS proxy requires the tls feature",
+                kind: crate::UnsupportedTransportKind::HttpsProxyRequiresTls,
+                context: crate::error::context!("ManagementProxy::new", Validate),
             });
         }
-        let wire = reqwest::Proxy::all(url.as_str()).map_err(|_| Error::InvalidEndpoint {
+        let wire = reqwest::Proxy::all(url.as_str()).map_err(|_| Error::InvalidInput {
             reason: "invalid management proxy authority",
+            issue: crate::InputIssue::Format,
+            context: crate::error::context!("ManagementProxy::new", Validate, Some("address")),
         })?;
         Ok(Self {
             wire,
@@ -44,16 +61,39 @@ impl ManagementProxy {
     /// controls; a username cannot contain a colon. Credentials are not added
     /// to the target URL or target Authorization header. An HTTP proxy does not
     /// encrypt credentials on the proxy hop.
+    ///
+    /// # Errors
+    ///
+    /// Returns `LimitExceeded` for credentials longer than 4096 bytes per field.
+    /// Returns `InvalidInput` for credentials that cannot be used for proxy authentication.
     pub fn basic_auth(mut self, username: &str, password: &str) -> Result<Self> {
-        if username.len() > 4096
-            || password.len() > 4096
-            || username.contains(':')
-            || username.chars().any(char::is_control)
-            || password.chars().any(char::is_control)
-        {
-            return Err(Error::InvalidCredential {
-                reason: "invalid or oversized proxy credentials",
-            });
+        for (value, context, invalid) in [
+            (
+                username,
+                crate::error::context!("ManagementProxy::basic_auth", Validate, Some("username")),
+                username.contains(':') || username.chars().any(char::is_control),
+            ),
+            (
+                password,
+                crate::error::context!("ManagementProxy::basic_auth", Validate, Some("password")),
+                password.chars().any(char::is_control),
+            ),
+        ] {
+            const LIMIT: usize = 4096;
+            if value.len() > LIMIT {
+                return Err(Error::LimitExceeded {
+                    resource: crate::LimitResource::CredentialBytes,
+                    limit: LIMIT,
+                    context,
+                });
+            }
+            if invalid {
+                return Err(Error::InvalidInput {
+                    reason: "invalid proxy credentials",
+                    issue: crate::InputIssue::Forbidden,
+                    context,
+                });
+            }
         }
         self.wire = self.wire.basic_auth(username, password);
         self.authenticated = true;
@@ -75,6 +115,7 @@ impl fmt::Debug for ManagementProxy {
 #[derive(Clone, Default)]
 pub struct ManagementTransport {
     proxy: Option<ManagementProxy>,
+    root_bytes: usize,
     #[cfg(feature = "tls")]
     roots: Vec<reqwest::tls::Certificate>,
 }
@@ -90,60 +131,157 @@ impl ManagementTransport {
     /// are accepted across calls. PEM decoding and final TLS validation are
     /// separate; malformed DER can fail at connection construction. Certificate
     /// and hostname verification remain on. Requires `tls`; no system import.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for invalid PEM, `LimitExceeded` for excess trust material or
+    /// `UnsupportedTransport` without TLS support.
     pub fn trusted_certificates_pem(self, bytes: &[u8]) -> Result<Self> {
-        if bytes.is_empty() || bytes.len() > 1024 * 1024 {
-            return Err(Error::InvalidConfiguration {
+        let context = || {
+            crate::error::context!(
+                "ManagementTransport::trusted_certificates_pem",
+                Validate,
+                Some("bytes")
+            )
+        };
+        self.check_root_budget(bytes.len(), context())?;
+        if bytes.is_empty() {
+            return Err(Error::InvalidInput {
                 reason: "trusted PEM bundle must contain one byte to one MiB",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!(
+                    "ManagementTransport::trusted_certificates_pem",
+                    Validate,
+                    Some("bytes")
+                ),
             });
         }
         #[cfg(feature = "tls")]
         {
             let certificates = reqwest::tls::Certificate::from_pem_bundle(bytes).map_err(|_| {
-                Error::InvalidConfiguration {
+                Error::InvalidInput {
                     reason: "trusted PEM certificate bundle cannot be decoded",
+                    issue: crate::InputIssue::Format,
+                    context: crate::error::context!(
+                        "ManagementTransport::trusted_certificates_pem",
+                        Validate,
+                        Some("bytes")
+                    ),
                 }
             })?;
-            self.with_roots(certificates)
+            self.with_roots(certificates, bytes.len(), context())
         }
         #[cfg(not(feature = "tls"))]
         {
             Err(Error::UnsupportedTransport {
-                transport: "trusted certificates require the tls feature",
+                kind: crate::UnsupportedTransportKind::TrustedCertificatesRequireTls,
+                context: crate::error::context!(
+                    "ManagementTransport::trusted_certificates_pem",
+                    Validate
+                ),
             })
         }
     }
     /// Add one DER certificate, at most one MiB, to normal roots. Full trust-store
     /// validation occurs when the client is built. Hostname verification remains
     /// enabled. Requires `tls` and does not import into the operating system.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for an invalid certificate, `LimitExceeded` for excess trust
+    /// material or `UnsupportedTransport` without TLS support.
     pub fn trusted_certificate_der(self, bytes: &[u8]) -> Result<Self> {
-        if bytes.is_empty() || bytes.len() > 1024 * 1024 {
-            return Err(Error::InvalidConfiguration {
+        let context = || {
+            crate::error::context!(
+                "ManagementTransport::trusted_certificate_der",
+                Validate,
+                Some("bytes")
+            )
+        };
+        self.check_root_budget(bytes.len(), context())?;
+        if bytes.is_empty() {
+            return Err(Error::InvalidInput {
                 reason: "trusted DER certificate must contain one byte to one MiB",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!(
+                    "ManagementTransport::trusted_certificate_der",
+                    Validate,
+                    Some("bytes")
+                ),
             });
         }
         #[cfg(feature = "tls")]
         {
-            let certificate = reqwest::tls::Certificate::from_der(bytes).map_err(|_| {
-                Error::InvalidConfiguration {
+            let certificate =
+                reqwest::tls::Certificate::from_der(bytes).map_err(|_| Error::InvalidInput {
                     reason: "trusted DER certificate cannot be decoded",
-                }
-            })?;
-            self.with_roots(vec![certificate])
+                    issue: crate::InputIssue::Format,
+                    context: crate::error::context!(
+                        "ManagementTransport::trusted_certificate_der",
+                        Validate,
+                        Some("bytes")
+                    ),
+                })?;
+            self.with_roots(vec![certificate], bytes.len(), context())
         }
         #[cfg(not(feature = "tls"))]
         {
             Err(Error::UnsupportedTransport {
-                transport: "trusted certificates require the tls feature",
+                kind: crate::UnsupportedTransportKind::TrustedCertificatesRequireTls,
+                context: crate::error::context!(
+                    "ManagementTransport::trusted_certificate_der",
+                    Validate
+                ),
             })
         }
     }
-    #[cfg(feature = "tls")]
-    fn with_roots(mut self, certificates: Vec<reqwest::tls::Certificate>) -> Result<Self> {
-        if certificates.is_empty() || certificates.len() > 64 - self.roots.len() {
-            return Err(Error::InvalidConfiguration {
-                reason: "management transport requires one to 64 additional roots",
+    fn check_root_budget(&self, bytes: usize, context: crate::ErrorContext) -> Result<()> {
+        if self.root_bytes.saturating_add(bytes) > MAX_TRUSTED_CERT_TOTAL_BYTES {
+            return Err(Error::LimitExceeded {
+                resource: crate::LimitResource::InputBytes,
+                limit: MAX_TRUSTED_CERT_TOTAL_BYTES,
+                context,
             });
         }
+        const MAX_INPUT: usize = 1024 * 1024;
+        if bytes > MAX_INPUT {
+            return Err(Error::LimitExceeded {
+                resource: crate::LimitResource::InputBytes,
+                limit: MAX_INPUT,
+                context,
+            });
+        }
+        if self.root_count() >= MAX_TRUSTED_CERT_COUNT {
+            return Err(Error::LimitExceeded {
+                resource: crate::LimitResource::InputItems,
+                limit: MAX_TRUSTED_CERT_COUNT,
+                context,
+            });
+        }
+        Ok(())
+    }
+    #[cfg(feature = "tls")]
+    fn with_roots(
+        mut self,
+        certificates: Vec<reqwest::tls::Certificate>,
+        bytes: usize,
+        context: crate::ErrorContext,
+    ) -> Result<Self> {
+        if certificates.is_empty() {
+            return Err(Error::InvalidInput {
+                reason: "management transport requires additional roots",
+                issue: crate::InputIssue::Format,
+                context,
+            });
+        }
+        if certificates.len() > MAX_TRUSTED_CERT_COUNT - self.roots.len() {
+            return Err(Error::LimitExceeded {
+                resource: crate::LimitResource::InputItems,
+                limit: MAX_TRUSTED_CERT_COUNT,
+                context,
+            });
+        }
+        self.root_bytes += bytes;
         self.roots.extend(certificates);
         Ok(self)
     }
@@ -157,24 +295,30 @@ impl ManagementTransport {
             0
         }
     }
-    pub(crate) fn version_diagnostic(&self, value: &str) -> String {
+    pub(crate) fn private_proxy(&self) -> bool {
+        self.proxy.as_ref().is_some_and(|p| p.authenticated)
+    }
+    pub(crate) fn version_diagnostic(&self, value: &str) -> crate::VersionDiagnostic {
         // A credentialed proxy can reflect even the encoded authentication
         // header into a free-form version response. Ordinary errors/Debug do
         // not need that untrusted text; callers can inspect explicit metadata.
-        if self.proxy.as_ref().is_some_and(|p| p.authenticated) {
-            "[REDACTED proxy-authenticated version]".to_owned()
+        if self.private_proxy() {
+            crate::VersionDiagnostic::capture(Some(crate::internal::redact::REDACTED_MARKER), None)
         } else {
-            value.to_owned()
+            crate::VersionDiagnostic::capture(Some(value), Some(&[]))
         }
     }
     pub(crate) fn apply(
         &self,
         mut builder: reqwest::ClientBuilder,
         endpoint: &ManagementEndpoint,
+        context: crate::ErrorContext,
     ) -> Result<reqwest::ClientBuilder> {
         if endpoint.socket_path().is_some() && (self.proxy.is_some() || self.root_count() != 0) {
-            return Err(Error::InvalidConfiguration {
+            return Err(Error::InvalidInput {
                 reason: "Unix management sockets do not use TCP proxy or TLS root settings",
+                issue: crate::InputIssue::Format,
+                context,
             });
         }
         if let Some(proxy) = &self.proxy {

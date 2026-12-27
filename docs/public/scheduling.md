@@ -42,10 +42,14 @@ hidden from Debug.
 use verysync_sidecar::{folders::BandwidthPatch, devices::DevicePatch, folders::FolderPullOrder};
 client.folders().set_pull_order(folder, &FolderPullOrder::Alphabetic).await?;
 let bandwidth = client.admin().change_preferences(verysync_sidecar::admin::PreferenceChange::Bandwidth(&BandwidthPatch::default()
-    .max_send_kib_per_second(256).limit_in_lan(true)), verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))).await?;
+    .max_send_kib_per_second(verysync_sidecar::network::RateLimitKibPerSecond::Limited(
+        std::num::NonZeroU32::new(256).unwrap(),
+    )).limit_in_lan(true)), verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(30)?)).await?;
 println!("Bandwidth readback: {:?}", bandwidth.completion());
 client.devices().update(peer, &DevicePatch::default()
-    .max_receive_kib_per_second(128)).await?;
+    .max_receive_kib_per_second(verysync_sidecar::network::RateLimitKibPerSecond::Limited(
+        std::num::NonZeroU32::new(128).unwrap(),
+    ))).await?;
 # Ok(()) }
 ```
 

@@ -179,7 +179,9 @@ async fn opted_in_version_query_recovers_one_timeout_and_keeps_its_evidence(
     let report = client
         .with_transient_read_retries()
         .upgrades()
-        .query_provider(OperationOptions::new(DEADLINE))
+        .query_provider(OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(DEADLINE).unwrap(),
+        ))
         .await?;
     let first = report
         .first_failed_attempt
@@ -203,7 +205,8 @@ async fn per_operation_opt_out_and_complete_denial_send_only_one_query(
         let (client, observed) =
             peer_with_replies(move |attempt| if attempt == 0 { source } else { Some(RELEASE) })
                 .await?;
-        let options = OperationOptions::new(DEADLINE);
+        let options =
+            OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(DEADLINE).unwrap());
         let options = if disable {
             options.without_read_retry()
         } else {
@@ -244,7 +247,9 @@ async fn slow_viable_query_and_native_no_release_stop_after_one_request(
         let report = client
             .with_transient_read_retries()
             .upgrades()
-            .query_provider(OperationOptions::new(DEADLINE))
+            .query_provider(OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(DEADLINE).unwrap(),
+            ))
             .await?;
         assert!(report.first_failed_attempt.is_none());
         if reply == RELEASE {
@@ -270,9 +275,9 @@ async fn a_slow_initial_response_can_finish_before_the_reserved_retry_window(
         } else {
             client
         };
-        let query = client
-            .upgrades()
-            .query_provider(OperationOptions::new(DEADLINE));
+        let query = client.upgrades().query_provider(OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(DEADLINE).unwrap(),
+        ));
         tokio::pin!(query);
         tokio::select! {
             _ = gate.arrived.notified() => (),
@@ -282,7 +287,7 @@ async fn a_slow_initial_response_can_finish_before_the_reserved_retry_window(
         let (other, witness) = peer(Some(RELEASE)).await?;
         other
             .upgrades()
-            .query_provider_once(DEADLINE)
+            .query_provider_once(verysync_sidecar::NonZeroTimeout::new(DEADLINE).unwrap())
             .await?
             .result?;
         assert_eq!(witness.finish().await?, ["GET"]);
@@ -314,7 +319,9 @@ async fn bounded_read_retries_never_query_a_replacement_identity(
     let report = client
         .with_transient_read_retries()
         .upgrades()
-        .query_provider(OperationOptions::new(DEADLINE))
+        .query_provider(OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(DEADLINE).unwrap(),
+        ))
         .await?;
     assert!(matches!(
         report
@@ -369,7 +376,9 @@ async fn run_read_burst(client: &Client, count: usize, budget: Duration) -> (Vec
             let start = tokio::time::Instant::now();
             let report = client
                 .upgrades()
-                .query_provider(OperationOptions::new(budget))
+                .query_provider(OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(budget).unwrap(),
+                ))
                 .await
                 .unwrap();
             (
@@ -513,7 +522,9 @@ async fn permanent_silence_stops_at_one_retry_and_cancellation_stops_during_back
     let report = client
         .with_transient_read_retries()
         .upgrades()
-        .query_provider(OperationOptions::new(DEADLINE))
+        .query_provider(OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(DEADLINE).unwrap(),
+        ))
         .await?;
     assert!(report.first_failed_attempt.is_some());
     assert!(matches!(
@@ -528,7 +539,7 @@ async fn permanent_silence_stops_at_one_retry_and_cancellation_stops_during_back
     let (progress, mut phases) = mpsc::channel(8);
     let client = client.with_transient_read_retries();
     let job = client.upgrades().query_provider(
-        OperationOptions::new(DEADLINE)
+        OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(DEADLINE).unwrap())
             .cancel_wait_on(signal)
             .report_progress_to(progress),
     );
@@ -549,7 +560,7 @@ async fn permanent_silence_stops_at_one_retry_and_cancellation_stops_during_back
     assert!(report.first_failed_attempt.is_some());
     assert!(matches!(
         report.final_attempt.result,
-        Err(Error::OperationWaitCancelled { .. })
+        Err(Error::Cancelled { .. })
     ));
     assert_eq!(
         report.final_attempt.receipt.dispatch(),
@@ -575,7 +586,10 @@ async fn full_or_closed_progress_queue_does_not_delay_the_query(
         };
         let report = client
             .upgrades()
-            .query_provider(OperationOptions::new(DEADLINE).report_progress_to(progress))
+            .query_provider(
+                OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(DEADLINE).unwrap())
+                    .report_progress_to(progress),
+            )
             .await?;
         assert!(report.final_attempt.result.is_ok());
         assert_eq!(requests.finish().await?, ["GET"]);
@@ -587,7 +601,10 @@ async fn full_or_closed_progress_queue_does_not_delay_the_query(
 async fn query_expiry_reports_no_installation(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (client, observed) = peer(None).await?;
-    let attempt = client.upgrades().query_provider_once(DEADLINE).await?;
+    let attempt = client
+        .upgrades()
+        .query_provider_once(verysync_sidecar::NonZeroTimeout::new(DEADLINE).unwrap())
+        .await?;
     assert!(matches!(attempt.result, Err(Error::Timeout { .. })));
     assert_eq!(attempt.receipt.outcome(), UpgradeOutcome::QueryFailed);
     assert_eq!(
@@ -611,7 +628,7 @@ async fn installation_preserves_distinct_application_response_stages(
         ("HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 36\r\n\r\ncouldn't find a release to download\n", 500, true, UpgradeOutcome::ReleaseUnavailable),
     ] {
         let (client, observed) = peer(Some(reply)).await?;
-        let attempt = client.upgrades().request_provider_upgrade(DEADLINE).await?;
+        let attempt = client.upgrades().request_provider_upgrade(verysync_sidecar::NonZeroTimeout::new(DEADLINE).unwrap()).await?;
         assert_eq!(attempt.receipt.dispatch(), UpgradeDispatch::Http { status: Some(status), complete });
         assert_eq!(attempt.receipt.outcome(), outcome);
         match outcome {
@@ -635,22 +652,19 @@ async fn fixed_archive_preflight_preserves_legacy_error_and_sends_no_upgrade_req
         .next()
         .ok_or("fixed catalog is empty")?;
     assert!(matches!(
-        client
-            .upgrades()
-            .upload_archive(
-                "relative-archive.zip",
-                &target,
-                std::time::Duration::from_secs(30)
-            )
-            .await
-            .and_then(|report| report.result),
-        Err(Error::InvalidPath { .. })
+        verysync_sidecar::LocalAbsolutePath::parse("relative-archive.zip"),
+        Err(Error::InvalidInput { .. })
     ));
+    let empty = tempfile::NamedTempFile::new()?;
     let attempt = client
         .upgrades()
-        .upload_archive("relative-archive.zip", &target, DEADLINE)
+        .upload_archive(
+            verysync_sidecar::LocalAbsolutePath::parse(empty.path())?,
+            &target,
+            verysync_sidecar::NonZeroTimeout::new(DEADLINE).unwrap(),
+        )
         .await?;
-    assert!(matches!(attempt.result, Err(Error::InvalidPath { .. })));
+    assert!(matches!(attempt.result, Err(Error::InvalidArtifact { .. })));
     assert_eq!(attempt.receipt.outcome(), UpgradeOutcome::NotSubmitted);
     assert_eq!(attempt.receipt.dispatch(), UpgradeDispatch::Preparing);
     assert_eq!(
@@ -721,7 +735,9 @@ async fn package_consumer_reopen_receipt_observes_current_program_read_only(
     assert!(executable.is_absolute() && executable.is_file());
     let root = tempfile::tempdir()?;
     let state = root.path().join("state");
-    let mut directory = fs::DirBuilder::new();
+    let directory = fs::DirBuilder::new();
+    #[cfg(unix)]
+    let mut directory = directory;
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;

@@ -72,7 +72,10 @@ async fn network_limits_require_every_selected_readback_and_preserve_unknown_out
                             .connection_limit_max(3)
                             .connection_limit_enough(2),
                     ),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap(),
+                    ),
                 )
                 .await;
             if matches!(shape, "private-type" | "negative") {
@@ -151,17 +154,25 @@ Reply::json(serde_json::json!({}))]; replies.extend(preference_observation(Reply
                     .admin()
                     .change_preferences(
                         verysync_sidecar::admin::PreferenceChange::Network(&patch(value)),
-                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                        verysync_sidecar::OperationOptions::new(
+                            verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(
+                                30
+                            ))
+                            .unwrap()
+                        )
                     )
                     .await,
-                Err(Error::InvalidConfiguration { .. })
+                Err(Error::InvalidInput { .. })
             ));
         }
         let update = client
             .admin()
             .change_preferences(
                 verysync_sidecar::admin::PreferenceChange::Network(&patch(0)),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                ),
             )
             .await?;
         assert!(matches!(update.original, Ok(Some(_))));

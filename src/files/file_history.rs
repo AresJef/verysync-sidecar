@@ -47,16 +47,30 @@ pub enum FolderVersioningPolicy {
 #[derive(Clone, Eq, PartialEq)]
 pub struct ExternalVersioningCommand(String);
 impl ExternalVersioningCommand {
-    /// Retain 1–8192 bytes of nonempty command text without control characters.
+    /// Retain 1\u{2013}8192 bytes of nonempty command text without control characters.
     /// The SDK does not parse arguments, add quoting or select an executable.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the command is empty or contains a forbidden character. Returns
+    /// `LimitExceeded` when input exceeds its size budget.
     pub fn new(command: impl Into<String>) -> Result<Self> {
         let command = command.into();
-        if command.trim().is_empty()
-            || command.len() > 8192
-            || command.chars().any(char::is_control)
-        {
-            return Err(invalid(
-                "external versioner command is empty or exceeds its text bounds",
+        if command.len() > 8192 {
+            return Err(Error::LimitExceeded {
+                resource: crate::LimitResource::InputBytes,
+                limit: 8192,
+                context: crate::error::context!(
+                    "ExternalVersioningCommand::new",
+                    Validate,
+                    Some("command")
+                ),
+            });
+        }
+        if command.trim().is_empty() || command.chars().any(char::is_control) {
+            return Err(crate::Error::invalid_input(
+                "external versioner command is blank or contains control characters",
+                crate::error::context!("ExternalVersioningCommand::new", Validate, Some("command")),
             ));
         }
         Ok(Self(command))
@@ -84,7 +98,7 @@ pub enum VersionArchiveLocation {
     /// Native FTP/SFTP URI, including any explicitly supplied credentials and
     /// selectors. Configuration readback is not proof of successful archival.
     /// This is separate from Local Sync endpoint options. Debug redacts it.
-    RemoteUri(url::Url),
+    RemoteUri(ArchiveRemoteUri),
 }
 impl fmt::Debug for VersionArchiveLocation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -100,23 +114,28 @@ impl VersionArchiveLocation {
     /// Userinfo and native query selectors are private and passed to the core;
     /// their authentication, host verification and effects require independent
     /// native validation. Fragments, missing hosts and other schemes are refused.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the archive URI lacks a valid FTP or SFTP authority.
     pub fn remote_uri(uri: impl AsRef<str>) -> Result<Self> {
-        let text = uri.as_ref();
-        if text.len() > 32768 || text.chars().any(char::is_control) {
-            return Err(Error::InvalidConfiguration {
-                reason: "archive URI exceeds its bound or contains controls",
-            });
-        }
-        let uri = url::Url::parse(text).map_err(|_| Error::InvalidConfiguration {
-            reason: "archive URI is invalid",
-        })?;
-        validate_archive_uri(&uri)?;
-        Ok(Self::RemoteUri(uri))
+        ArchiveRemoteUri::parse(uri.as_ref())
+            .map(Self::RemoteUri)
+            .map_err(|error| {
+                crate::core::validation_at(
+                    error,
+                    crate::error::context!(
+                        "VersionArchiveLocation::remote_uri",
+                        Validate,
+                        Some("uri")
+                    ),
+                )
+            })
     }
 
     pub(crate) fn filesystem_type(&self) -> &str {
         match self {
-            Self::RemoteUri(uri) => uri.scheme(),
+            Self::RemoteUri(uri) => uri.0.scheme(),
             _ => "basic",
         }
     }
@@ -124,17 +143,27 @@ impl VersionArchiveLocation {
     pub(crate) fn protocol(&self, style: crate::PathStyle) -> Result<&str> {
         match self {
             Self::FolderDefault => Ok(""),
-            Self::RemoteUri(uri) => validate_archive_uri(uri),
+            Self::RemoteUri(uri) => Ok(uri.as_str()),
             Self::BasicDirectory(path) => {
                 if path.style() != style {
-                    return Err(Error::InvalidPath {
+                    return Err(Error::InvalidInput {
                         reason: "archive path syntax differs from the target",
+                        issue: crate::InputIssue::Format,
+                        context: crate::ErrorContext::request(
+                            "validate version archive location",
+                            crate::ErrorStage::Validate,
+                        ),
                     });
                 }
                 let value = path.to_protocol()?;
-                if value.len() > 32768 {
-                    return Err(Error::InvalidPath {
-                        reason: "archive path exceeds its text bound",
+                if value.len() > crate::internal::limits::MAX_TARGET_PATH_BYTES {
+                    return Err(Error::LimitExceeded {
+                        resource: crate::LimitResource::PathBytes,
+                        limit: crate::internal::limits::MAX_TARGET_PATH_BYTES,
+                        context: crate::ErrorContext::request(
+                            "validate version archive location",
+                            crate::ErrorStage::Validate,
+                        ),
                     });
                 }
                 Ok(value)
@@ -143,21 +172,16 @@ impl VersionArchiveLocation {
     }
 }
 
-fn validate_archive_uri(uri: &url::Url) -> Result<&str> {
-    if !matches!(uri.scheme(), "ftp" | "sftp")
-        || uri.host_str().is_none()
-        || uri.port() == Some(0)
-        || uri.fragment().is_some()
-        || uri.as_str().len() > 32768
-    {
-        return Err(Error::InvalidConfiguration {
-            reason: "archive URI requires a bounded FTP/SFTP authority without fragment",
-        });
-    }
-    Ok(uri.as_str())
-}
 impl FolderVersioningPolicy {
     pub(crate) fn apply(&self, config: &mut FolderVersioningConfiguration) -> Result<()> {
+        let out_of_range = |reason| Error::InvalidInput {
+            reason,
+            issue: crate::InputIssue::OutOfRange,
+            context: crate::ErrorContext::request(
+                "validate versioning policy",
+                crate::ErrorStage::Validate,
+            ),
+        };
         let (kind, keep, days, interval) = match self {
             Self::Disabled => ("", None, None, None),
             Self::Trashcan {
@@ -175,7 +199,7 @@ impl FolderVersioningPolicy {
                 cleanup_interval_seconds,
             } => {
                 if *keep == 0 || *keep > i32::MAX as u32 {
-                    return Err(invalid(
+                    return Err(out_of_range(
                         "version retention count must be between one and i32::MAX",
                     ));
                 }
@@ -191,7 +215,7 @@ impl FolderVersioningPolicy {
                 cleanup_interval_seconds,
             } => {
                 if *max_age_seconds > i32::MAX as u32 {
-                    return Err(invalid(
+                    return Err(out_of_range(
                         "staggered maximum age exceeds its explicit integer bound",
                     ));
                 }
@@ -202,7 +226,7 @@ impl FolderVersioningPolicy {
         if interval.is_some_and(|s| s == 0 || s > i32::MAX as u32)
             || days.is_some_and(|s| s > i32::MAX as u32)
         {
-            return Err(invalid(
+            return Err(out_of_range(
                 "version cleanout/cleanup values exceed their explicit integer bounds",
             ));
         }
@@ -286,6 +310,12 @@ pub struct FolderVersioningUpdate {
     pub requested_fields_match: bool,
 }
 
+crate::internal::redact::private_debug!(
+    VersioningTarget<'_>,
+    RestoreFileExpectation,
+    VerifiedRestoreSelection<'_>
+);
+
 /// The scope whose native versioner settings should change.
 #[derive(Clone, Copy)]
 #[non_exhaustive]
@@ -304,7 +334,7 @@ pub struct VersioningChangeReport {
     /// Dispatch and response facts for the optional configuration PATCH.
     pub write: crate::ManagementWriteEvidence,
     /// Original result. An empty successful reply means no change was necessary.
-    pub original: Result<Option<crate::ResponseDiagnostic>>,
+    pub original: Result<Option<crate::ResponseReceipt>>,
     /// Actual settings from the selected scope.
     pub current: Option<FolderVersioningConfiguration>,
     /// Whether the entire expected versioner configuration was observed.
@@ -383,7 +413,7 @@ impl fmt::Debug for FolderVersionHistory {
 /// data. It does not restore a directory tree or coordinate other peers.
 #[derive(Clone)]
 pub struct FileVersionRestore {
-    pub(crate) path: TargetPath,
+    pub(crate) path: crate::RelativeSubpath,
     pub(crate) version_time: String,
 }
 impl FileVersionRestore {
@@ -392,14 +422,28 @@ impl FileVersionRestore {
     /// should come directly from an archive listing. Connected restore methods
     /// validate its RFC3339 instant and the target clock before sending the
     /// unchanged token to the kernel.
-    pub fn new(path: TargetPath, version_time: impl Into<String>) -> Result<Self> {
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the selected version timestamp is invalid. Returns
+    /// `LimitExceeded` when input exceeds its size budget.
+    pub fn new(path: crate::RelativeSubpath, version_time: impl Into<String>) -> Result<Self> {
         let version_time = version_time.into();
-        if version_time.is_empty()
-            || version_time.len() > 128
-            || version_time.chars().any(char::is_control)
-        {
-            return Err(invalid(
+        if version_time.len() > 128 {
+            return Err(Error::LimitExceeded {
+                resource: crate::LimitResource::InputBytes,
+                limit: 128,
+                context: crate::error::context!(
+                    "FileVersionRestore::new",
+                    Validate,
+                    Some("version_time")
+                ),
+            });
+        }
+        if version_time.is_empty() || version_time.chars().any(char::is_control) {
+            return Err(crate::Error::invalid_input(
                 "archive timestamp must be nonempty, bounded and free of controls",
+                crate::error::context!("FileVersionRestore::new", Validate, Some("version_time")),
             ));
         }
         Ok(Self { path, version_time })
@@ -417,24 +461,6 @@ impl fmt::Debug for FileVersionRestore {
 #[must_use]
 pub struct FileVersionRestoreReport(pub BTreeMap<String, Option<String>>);
 
-/// An explicit configured-folder root or one relative directory whose archived
-/// file versions should be selected by the native directory restore planner.
-#[derive(Clone)]
-pub enum VersionedDirectory {
-    /// The configured folder's root, deliberately encoded as native dot-root.
-    /// This is separate from accepting an arbitrary dot-segment input path.
-    FolderRoot,
-    /// A relative target directory. Absolute and parent paths are refused.
-    Path(TargetPath),
-}
-impl fmt::Debug for VersionedDirectory {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::FolderRoot => "VersionedDirectory::FolderRoot",
-            Self::Path(_) => "VersionedDirectory::Path([REDACTED])",
-        })
-    }
-}
 /// Which native archived version to request for files in a directory scope.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DirectoryVersionOrder {
@@ -448,13 +474,22 @@ pub enum DirectoryVersionOrder {
 /// The caller obtains these values from trusted archive or backup evidence.
 /// Only length and SHA-256 are compared. No controller path is opened.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct RestoreFileExpectation {
-    /// File relative to the configured folder, in target syntax.
-    pub path: TargetPath,
-    /// Expected byte length.
-    pub bytes: u64,
-    /// Expected SHA-256 of the complete restored file.
-    pub sha256: [u8; 32],
+    pub(crate) path: crate::RelativeSubpath,
+    pub(crate) bytes: u64,
+    pub(crate) sha256: [u8; 32],
+}
+
+impl RestoreFileExpectation {
+    /// Bind an exact logical path to the expected file length and digest.
+    pub fn new(path: crate::RelativeSubpath, bytes: u64, sha256: [u8; 32]) -> Self {
+        Self {
+            path,
+            bytes,
+            sha256,
+        }
+    }
 }
 
 /// An exact historical restore and its independently known contents.
@@ -470,7 +505,7 @@ pub enum VerifiedRestoreSelection<'a> {
     /// Select a native directory planner and cover all inventoried files.
     Directory {
         /// Explicit directory or configured folder root.
-        scope: &'a VersionedDirectory,
+        scope: &'a crate::FolderScope,
         /// Version order for the native directory planner.
         order: DirectoryVersionOrder,
         /// Expected complete file contents for the exact inventory below this scope.
@@ -578,7 +613,14 @@ impl fmt::Debug for FileVersionRestoreReport {
     }
 }
 fn invalid(reason: &'static str) -> Error {
-    Error::InvalidConfiguration { reason }
+    Error::InvalidInput {
+        reason,
+        issue: crate::InputIssue::Format,
+        context: crate::ErrorContext::request(
+            "validate versioning configuration",
+            crate::ErrorStage::Validate,
+        ),
+    }
 }
 
 /// The native global file audit-log settings, distinct from folder versioning.
@@ -740,4 +782,215 @@ impl fmt::Display for AuditHistoryResetReport {
         }
         Ok(())
     }
+}
+
+/// A private FTP or SFTP archive destination including native authentication.
+#[derive(Clone, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct ArchiveRemoteUri(url::Url);
+impl ArchiveRemoteUri {
+    /// Require an absolute, bounded FTP or SFTP URI without a fragment.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the archive URI is malformed or uses an unsupported scheme.
+    /// Returns `LimitExceeded` when input exceeds its size budget.
+    pub fn parse(value: &str) -> Result<Self> {
+        let context = || crate::error::context!("ArchiveRemoteUri::parse", Validate, Some("value"));
+        let invalid = || Error::InvalidInput {
+            reason: "expected an FTP or SFTP archive URI with a host and nonzero port",
+            issue: crate::InputIssue::Format,
+            context: context(),
+        };
+        let check_size = |size| {
+            crate::internal::validate::bounded(
+                size,
+                crate::internal::limits::MAX_URL_BYTES,
+                "archive URI exceeds the byte limit",
+            )
+            .map_err(|failure| {
+                crate::core::bounded_input(
+                    failure,
+                    crate::LimitResource::UrlBytes,
+                    crate::InputIssue::Format,
+                    context(),
+                )
+            })
+        };
+        check_size(value.len())?;
+        let (_, rest) = value.split_once("://").ok_or_else(invalid)?;
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if value.contains('\\')
+            || value.chars().any(|c| c.is_control() || c.is_whitespace())
+            || authority.is_empty()
+            || authority.ends_with(':')
+            || authority.matches('@').count() > 1
+        {
+            return Err(invalid());
+        }
+        let uri = url::Url::parse(value).map_err(|_| invalid())?;
+        if !matches!(uri.scheme(), "ftp" | "sftp")
+            || uri.host_str().is_none()
+            || uri.port() == Some(0)
+            || uri.fragment().is_some()
+        {
+            return Err(invalid());
+        }
+        check_size(uri.as_str().len())?;
+        Ok(Self(uri))
+    }
+    /// Borrow the URI, including private credentials and query parameters.
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+impl std::fmt::Debug for ArchiveRemoteUri {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ArchiveRemoteUri({})",
+            crate::internal::redact::REDACTED_MARKER
+        )
+    }
+}
+#[test]
+fn archive_remote_uri_guards_destination_and_debug() {
+    let value = ArchiveRemoteUri::parse("sftp://example.invalid/archive").unwrap();
+    assert_eq!(value.as_str(), "sftp://example.invalid/archive");
+    assert_eq!(format!("{value:?}"), "ArchiveRemoteUri([REDACTED])");
+    assert!(ArchiveRemoteUri::parse("ftp://example.invalid:0/archive").is_err());
+    assert!(ArchiveRemoteUri::parse(&"a".repeat(4097)).is_err());
+}
+
+/// Audit retention settings. Disabling recording preserves the explicit ceiling.
+#[derive(Clone, Copy)]
+#[non_exhaustive]
+pub struct AuditHistoryPolicy(AuditHistorySettings);
+crate::internal::redact::private_debug!(AuditHistoryPolicy);
+impl AuditHistoryPolicy {
+    /// Preserve the record ceiling even when recording is disabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the retention settings are outside the supported range.
+    pub fn new(enabled: bool, maximum_records: u32) -> Result<Self> {
+        if maximum_records > i32::MAX as u32 {
+            return Err(Error::InvalidInput {
+                reason: "audit retention exceeds signed 32-bit range",
+                issue: crate::InputIssue::OutOfRange,
+                context: crate::error::context!(
+                    "AuditHistoryPolicy::new",
+                    Validate,
+                    Some("maximum_records")
+                ),
+            });
+        }
+        Ok(Self(AuditHistorySettings {
+            enabled,
+            maximum_records,
+        }))
+    }
+    /// Inspect the selected settings.
+    pub fn settings(self) -> AuditHistorySettings {
+        self.0
+    }
+}
+#[test]
+fn disabled_audit_preserves_the_explicit_ceiling() {
+    let settings = AuditHistoryPolicy::new(false, 12).unwrap().settings();
+    assert_eq!(settings.retention(), AuditHistoryRetention::Disabled);
+    assert_eq!(settings.maximum_records, 12);
+    assert!(AuditHistoryPolicy::new(false, u32::MAX).is_err());
+    for scheme in ["ftp", "sftp"] {
+        let location = VersionArchiveLocation::remote_uri(format!("{scheme}://host/archive"))
+            .expect("valid archive");
+        assert_eq!(location.filesystem_type(), scheme);
+    }
+}
+
+impl FolderVersioningConfiguration {
+    pub(crate) fn validate_for_target(&self, style: crate::PathStyle) -> Result<()> {
+        let path = &self.filesystem_path;
+        match self.filesystem_type.as_str() {
+            "" | "basic" if path.is_empty() => {}
+            "basic" => {
+                VersionArchiveLocation::BasicDirectory(TargetPath::remote(style, path)?)
+                    .protocol(style)?;
+            }
+            "ftp" | "sftp" => {
+                let location = VersionArchiveLocation::RemoteUri(ArchiveRemoteUri::parse(path)?);
+                if location.filesystem_type() != self.filesystem_type {
+                    return Err(invalid("archive backend does not match the destination"));
+                }
+            }
+            _ => return Err(invalid("unknown archive backend")),
+        }
+        let number = |key: &str| {
+            self.params
+                .get(key)
+                .ok_or_else(|| invalid("missing versioning parameter"))?
+                .parse::<u32>()
+                .map_err(|_| invalid("invalid numeric versioning parameter"))
+        };
+        let cleanup_interval_seconds = self.cleanup_interval_seconds;
+        let policy = match self.kind.as_str() {
+            "" => FolderVersioningPolicy::Disabled,
+            "simple" => FolderVersioningPolicy::Simple {
+                keep: number("keep")?,
+                // The native simple template omits cleanoutDays. Validate without
+                // inserting a default into the configuration being written.
+                cleanout_days: if self.params.contains_key("cleanoutDays") {
+                    number("cleanoutDays")?
+                } else {
+                    0
+                },
+                cleanup_interval_seconds,
+            },
+            "trashcan" => FolderVersioningPolicy::Trashcan {
+                cleanout_days: number("cleanoutDays")?,
+                cleanup_interval_seconds,
+            },
+            "staggered" => FolderVersioningPolicy::Staggered {
+                max_age_seconds: number("maxAge")?,
+                cleanup_interval_seconds,
+            },
+            "external" => FolderVersioningPolicy::External {
+                command: ExternalVersioningCommand::new(
+                    self.params
+                        .get("command")
+                        .ok_or_else(|| invalid("missing versioning command"))?,
+                )?,
+            },
+            _ => return Err(invalid("unknown versioning policy")),
+        };
+        policy.validate()
+    }
+}
+
+#[test]
+fn archive_authentication_preserves_native_credentials_and_redacts_errors() -> Result<()> {
+    for value in [
+        "ftp://reader:p%40ss@host/archive",
+        "sftp://reader:p%40ss@[::1]:22/archive",
+        "sftp://reader@host/archive?privateKey=%2Fkey",
+    ] {
+        let uri = ArchiveRemoteUri::parse(value)?;
+        assert_eq!(uri.as_str(), value);
+        assert_eq!(format!("{uri:?}"), "ArchiveRemoteUri([REDACTED])");
+        assert!(!format!("{:?}", VersionArchiveLocation::RemoteUri(uri)).contains("reader"));
+    }
+    for suffix in [
+        "host:0/",
+        "[::1]:000/",
+        "host:/",
+        "host/#fragment",
+        "ho\nst/",
+        "other@host/",
+    ] {
+        let value = format!("ftp://reader:p%40ss@{suffix}");
+        let error = ArchiveRemoteUri::parse(&value).unwrap_err();
+        let message = format!("{error:?} {error}");
+        assert!(!message.contains("reader") && !message.contains("p%40ss"));
+    }
+    Ok(())
 }

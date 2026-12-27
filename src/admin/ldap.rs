@@ -79,11 +79,11 @@ pub struct LdapPatch {
 }
 impl LdapPatch {
     /// Set or explicitly clear the native server:port string. No DNS is resolved.
-    pub fn address(mut self, value: impl Into<String>) -> Self {
-        self.address = Some(value.into());
+    pub fn address(mut self, value: HostPort) -> Self {
+        self.address = Some(value.0);
         self
     }
-    /// Set the native DN template. The library does not interpret directory DNs.
+    /// Empty text is the native unconfigured DN. Set the native DN template. The library does not interpret directory DNs.
     pub fn bind_dn(mut self, value: impl Into<String>) -> Self {
         self.bind_dn = Some(value.into());
         self
@@ -108,17 +108,13 @@ impl LdapPatch {
         self.search_filter = Some(value.into());
         self
     }
-    pub(crate) fn validate(&self) -> crate::Result<()> {
-        let invalid = || crate::Error::InvalidConfiguration {
-            reason: "LDAP patch is empty, oversized or has invalid native fields",
+    pub(super) fn validate_fields(&self) -> crate::Result<()> {
+        let invalid = || crate::Error::InvalidInput {
+            reason: "LDAP patch is empty or has invalid native fields",
+            issue: crate::InputIssue::Missing,
+            context: crate::error::context!("LdapPatch::validate", Validate),
         };
-        if self.address.is_none()
-            && self.bind_dn.is_none()
-            && self.transport.is_none()
-            && self.insecure_skip_verify.is_none()
-            && self.search_base_dn.is_none()
-            && self.search_filter.is_none()
-        {
+        if self.is_empty() {
             return Err(invalid());
         }
         for text in [
@@ -130,26 +126,12 @@ impl LdapPatch {
         .into_iter()
         .flatten()
         {
-            if text.len() > 32768 || text.contains('\0') {
+            if text.contains('\0') {
                 return Err(invalid());
             }
         }
         if matches!(self.transport, Some(LdapTransport::Unknown(_))) {
             return Err(invalid());
-        }
-        if let Some(address) = self.address.as_ref().filter(|s| !s.is_empty()) {
-            let url = url::Url::parse(&format!("ldap://{address}")).map_err(|_| invalid())?;
-            if address.chars().any(char::is_control)
-                || url.host_str().is_none()
-                || url.port().is_none_or(|p| p == 0)
-                || !url.username().is_empty()
-                || url.password().is_some()
-                || url.query().is_some()
-                || url.fragment().is_some()
-                || !matches!(url.path(), "" | "/")
-            {
-                return Err(invalid());
-            }
         }
         Ok(())
     }
@@ -174,4 +156,119 @@ pub struct GuiAuthModeUpdate {
     pub requested_mode_matches: bool,
     /// The modifying request was acknowledged before read-only reconciliation.
     pub write_acknowledged: bool,
+}
+
+impl LdapPatch {
+    /// Count selected wire fields, including explicit clears.
+    pub fn selected_field_count(&self) -> usize {
+        usize::from(self.address.is_some())
+            + usize::from(self.bind_dn.is_some())
+            + usize::from(self.transport.is_some())
+            + usize::from(self.insecure_skip_verify.is_some())
+            + usize::from(self.search_base_dn.is_some())
+            + usize::from(self.search_filter.is_some())
+    }
+    /// Whether no fields were selected.
+    pub fn is_empty(&self) -> bool {
+        self.selected_field_count() == 0
+    }
+    /// Explicitly clear the selected setting.
+    pub fn clear_address(mut self) -> Self {
+        self.address = Some(String::new());
+        self
+    }
+    /// Explicitly clear the selected setting.
+    pub fn clear_bind_dn(self) -> Self {
+        self.bind_dn("")
+    }
+    /// Explicitly clear the selected setting.
+    pub fn clear_search_base_dn(self) -> Self {
+        self.search_base_dn("")
+    }
+    /// Explicitly clear the selected setting.
+    pub fn clear_search_filter(self) -> Self {
+        self.search_filter("")
+    }
+    /// Validate all selected fields before submission.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for an invalid field selection or incompatible values.
+    pub fn validate(&self) -> crate::Result<()> {
+        self.validate_submission().map_err(|error| {
+            crate::core::validation_at(
+                error,
+                crate::error::context!("LdapPatch::validate", Validate),
+            )
+        })
+    }
+    fn validate_submission(&self) -> crate::Result<()> {
+        crate::admin::preferences::validate_patch_budget(self)?;
+        for text in [&self.bind_dn, &self.search_base_dn, &self.search_filter]
+            .into_iter()
+            .flatten()
+        {
+            crate::internal::validate::patch_text(text)
+                .map_err(crate::admin::preferences::validation_error)?;
+        }
+        self.validate_fields()
+    }
+}
+
+/// A host with an explicit nonzero port.
+#[non_exhaustive]
+#[derive(Clone, Eq, PartialEq)]
+pub struct HostPort(String);
+impl HostPort {
+    /// Validate the supplied value without performing I/O.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the LDAP address lacks a valid host and numeric port. Returns
+    /// `LimitExceeded` when input exceeds its size budget.
+    pub fn parse(value: &str) -> crate::Result<Self> {
+        crate::internal::validate::bounded(
+            value.len(),
+            crate::internal::limits::MAX_URL_BYTES,
+            "URL exceeds the byte limit",
+        )
+        .map_err(|failure| {
+            crate::core::bounded_input(
+                failure,
+                crate::LimitResource::UrlBytes,
+                crate::InputIssue::Format,
+                crate::error::context!("HostPort::parse", Validate, Some("value")),
+            )
+        })?;
+        let url = crate::core::validated_url(
+            &format!("ldap://{value}"),
+            &["ldap"],
+            crate::error::context!("HostPort::parse", Validate, Some("value")),
+        )?;
+        if url.port().is_none() || value.contains(['/', '?', '#']) {
+            return Err(crate::Error::InvalidInput {
+                reason: "expected a host and explicit port",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!("HostPort::parse", Validate, Some("value")),
+            });
+        }
+        Ok(Self(value.to_owned()))
+    }
+    /// Borrow the validated representation.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+impl std::fmt::Debug for HostPort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HostPort({})", crate::internal::redact::REDACTED_MARKER)
+    }
+}
+#[test]
+fn host_port_guards_destination_and_debug() {
+    let value = HostPort::parse("[::1]:389").unwrap();
+    assert_eq!(value.as_str(), "[::1]:389");
+    assert_eq!(format!("{value:?}"), "HostPort([REDACTED])");
+    assert!(HostPort::parse("localhost:0").is_err());
+    assert!(HostPort::parse(&"a".repeat(4097)).is_err());
 }

@@ -132,9 +132,9 @@ and any current connections. Compare snapshots before and after the native
 peer exchange to verify what was added or removed. The read does not change
 any peer settings. A separate file check is needed to verify delivery.
 
-Use `folders().observe_introduction` when the caller needs to explain
-an interrupted check. It reports the read stage and which facts changed,
-such as the selected peer's registration, the folder path, or the engine
-generation. When a read fails, the original error is available as its cause.
-If the snapshots disagree, read the current introduction status again before
-relying on the result. This check makes no changes.
+A successful check returns `Ok(report)`.
+Read failures propagate directly. Match
+`Err(Error::StateChanged { kind: ChangeKind::Introduction { stage, changes }, .. })`
+to see when the check detected a change and which facts changed, such as the
+peer's registration, the folder path or the engine generation. Read the current
+introduction status again before relying on it. This check makes no changes.

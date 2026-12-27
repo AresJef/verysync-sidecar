@@ -4,14 +4,34 @@ use serde::Deserialize;
 use url::Url;
 
 /// An explicitly pinned numeric upstream version. No moving version selectors.
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Eq, PartialEq, Hash)]
 pub struct PinnedVersion(String);
+crate::internal::redact::private_debug!(PinnedVersion);
+impl std::str::FromStr for PinnedVersion {
+    type Err = Error;
+    fn from_str(value: &str) -> Result<Self> {
+        Self::new(value).map_err(|error| {
+            crate::core::validation_at(
+                error,
+                crate::error::context!("PinnedVersion::from_str", Validate, Some("value")),
+            )
+        })
+    }
+}
+
 impl PinnedVersion {
     /// Accept canonical vMAJOR.MINOR.PATCH; this does not add it to the catalog.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the release name is not a supported v-prefixed version. Returns
+    /// `LimitExceeded` when input exceeds its size budget.
     pub fn new(value: &str) -> Result<Self> {
         if value.len() > 33 {
-            return Err(Error::InvalidConfiguration {
-                reason: "version exceeds canonical numeric component bounds",
+            return Err(Error::LimitExceeded {
+                resource: crate::LimitResource::InputBytes,
+                limit: 33,
+                context: crate::error::context!("PinnedVersion::new", Validate, Some("value")),
             });
         }
         let parts: Vec<_> = value.strip_prefix('v').unwrap_or("").split('.').collect();
@@ -23,8 +43,10 @@ impl PinnedVersion {
                     || p.parse::<u32>().is_err()
             })
         {
-            return Err(Error::InvalidConfiguration {
+            return Err(Error::InvalidInput {
                 reason: "version must be an explicit canonical vMAJOR.MINOR.PATCH",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!("PinnedVersion::new", Validate, Some("value")),
             });
         }
         Ok(Self(value.to_owned()))
@@ -170,7 +192,7 @@ pub enum ArchiveFormat {
     TarGz,
 }
 /// Recorded compatibility conditions; a package's existence is not runtime proof.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ProgramAbi {
     /// Candidate Rust controller triples, distinct from the upstream executable ABI.
     pub controller_target_candidates: Vec<String>,
@@ -183,6 +205,7 @@ pub struct ProgramAbi {
     /// Whether the exact minimum OS has separate runtime evidence.
     pub minimum_os_runtime_verified: bool,
 }
+crate::internal::redact::private_debug!(ProgramAbi);
 /// One immutable fixed official artifact, with its archive SHA-256.
 /// Construction performs no filesystem access, HTTP request or execution.
 #[derive(Clone)]
@@ -214,33 +237,103 @@ impl std::fmt::Debug for OfficialProgram {
     }
 }
 
+crate::internal::redact::private_debug!(PinnedProgramSpec);
+
 /// Caller-authenticated artifact metadata. A pin does not certify the publisher
 /// or change the version policy used when connecting to an engine.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct PinnedProgramSpec {
     /// Canonical numeric version with a leading v.
-    pub version: String,
+    version: PinnedVersion,
     /// Exact upstream platform and build variant.
-    pub target: ProgramTarget,
+    target: ProgramTarget,
     /// HTTPS or literal loopback URL ending in the original archive filename.
-    pub url: Url,
+    url: DownloadSourceUrl,
     /// Exact compressed size, at most 256 MiB.
-    pub archive_bytes: u64,
+    archive_bytes: u64,
     /// Lowercase hexadecimal archive SHA-256.
-    pub archive_sha256: String,
+    archive_sha256: String,
     /// Encoding matching the archive suffix.
-    pub format: ArchiveFormat,
+    format: ArchiveFormat,
     /// Single executable filename inside the archive root.
-    pub executable_name: String,
+    executable_name: String,
     /// Optional independent lowercase hexadecimal executable SHA-256.
-    pub binary_sha256: Option<String>,
+    binary_sha256: Option<String>,
+}
+
+impl PinnedProgramSpec {
+    /// Describe a pinned archive. The manifest conversion checks cross-field consistency.
+    pub fn new(
+        version: PinnedVersion,
+        target: ProgramTarget,
+        url: DownloadSourceUrl,
+        archive_bytes: u64,
+        archive_sha256: String,
+        format: ArchiveFormat,
+        executable_name: String,
+    ) -> Self {
+        Self {
+            version,
+            target,
+            url,
+            archive_bytes,
+            archive_sha256,
+            format,
+            executable_name,
+            binary_sha256: None,
+        }
+    }
+    /// Add an independent executable digest.
+    pub fn with_binary_sha256(mut self, digest: String) -> Self {
+        self.binary_sha256 = Some(digest);
+        self
+    }
+    /// Return the selected version.
+    pub fn version(&self) -> &PinnedVersion {
+        &self.version
+    }
+    /// Return the selected target.
+    pub fn target(&self) -> ProgramTarget {
+        self.target
+    }
+    /// Return the selected url.
+    pub fn url(&self) -> &DownloadSourceUrl {
+        &self.url
+    }
+    /// Return the selected archive bytes.
+    pub fn archive_bytes(&self) -> u64 {
+        self.archive_bytes
+    }
+    /// Return the selected archive sha256.
+    pub fn archive_sha256(&self) -> &str {
+        &self.archive_sha256
+    }
+    /// Return the selected format.
+    pub fn format(&self) -> ArchiveFormat {
+        self.format
+    }
+    /// Return the selected executable name.
+    pub fn executable_name(&self) -> &str {
+        &self.executable_name
+    }
+    /// Return the selected binary sha256.
+    pub fn binary_sha256(&self) -> Option<&str> {
+        self.binary_sha256.as_deref()
+    }
 }
 
 fn pin(text: &str) -> Result<[u8; 32]> {
     crate::internal::hex_digest::decode_fixed(text)
         .filter(|_| !text.bytes().any(|b| b.is_ascii_uppercase()))
-        .ok_or(Error::InvalidConfiguration {
+        .ok_or(Error::InvalidInput {
             reason: "expected a lowercase SHA-256 digest",
+            issue: crate::InputIssue::Format,
+            context: crate::error::context!(
+                "OfficialProgram::from_pinned_manifest",
+                Validate,
+                Some("spec")
+            ),
         })
 }
 
@@ -257,10 +350,15 @@ pub(crate) fn clean_name(name: &str) -> bool {
 
 impl OfficialProgram {
     /// Validate caller-supplied pins without I/O. This does not extend the bundled catalog.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for invalid manifest fields or `UnsupportedProgramTarget` for an
+    /// unsupported build.
     pub fn from_pinned_manifest(spec: PinnedProgramSpec) -> Result<Self> {
-        let version = PinnedVersion::new(&spec.version)?;
-        crate::internal::http::validate_source(&spec.url)?;
-        let filename = spec.url.path().rsplit('/').next().unwrap_or_default();
+        let version = spec.version;
+        let url = spec.url.into_url();
+        let filename = url.path().rsplit('/').next().unwrap_or_default();
         let suffix = match spec.format {
             ArchiveFormat::Zip => ".zip",
             ArchiveFormat::TarGz => ".tar.gz",
@@ -275,15 +373,36 @@ impl OfficialProgram {
         if !supported {
             return Err(Error::UnsupportedProgramTarget {
                 target: spec.target,
+                context: crate::error::context!(
+                    "OfficialProgram::from_pinned_manifest",
+                    Validate,
+                    Some("spec")
+                ),
             });
         }
-        if !(1..=256 * 1024 * 1024).contains(&spec.archive_bytes)
-            || !clean_name(&spec.executable_name)
+        if !(1..=256 * 1024 * 1024).contains(&spec.archive_bytes) {
+            return Err(Error::InvalidInput {
+                reason: "pinned archive size must be between 1 byte and 256 MiB",
+                issue: crate::InputIssue::OutOfRange,
+                context: crate::error::context!(
+                    "OfficialProgram::from_pinned_manifest",
+                    Validate,
+                    Some("spec")
+                ),
+            });
+        }
+        if !clean_name(&spec.executable_name)
             || !filename.strip_suffix(suffix).is_some_and(clean_name)
             || filename.contains('%')
         {
-            return Err(Error::InvalidConfiguration {
-                reason: "invalid pinned archive name, size or executable",
+            return Err(Error::InvalidInput {
+                reason: "invalid pinned archive name or executable",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!(
+                    "OfficialProgram::from_pinned_manifest",
+                    Validate,
+                    Some("spec")
+                ),
             });
         }
         Ok(Self {
@@ -292,7 +411,7 @@ impl OfficialProgram {
             bundled: false,
             target: spec.target,
             filename: filename.to_owned(),
-            url: spec.url,
+            url,
             bytes: spec.archive_bytes,
             sha256: pin(&spec.archive_sha256)?,
             binary_sha256: spec.binary_sha256.as_deref().map(pin).transpose()?,
@@ -313,14 +432,30 @@ impl OfficialProgram {
     }
 
     /// Select a listed version/tuple only; unknown requests never fall back.
+    ///
+    /// # Errors
+    ///
+    /// Returns `UnlistedProgramVersion` for an unknown release or `UnsupportedProgramTarget` when
+    /// it lacks the requested build.
     pub fn select(version: &PinnedVersion, target: ProgramTarget) -> Result<Self> {
         if version.as_str() != BASELINE_ENGINE_VERSION {
-            return Err(Error::UnlistedProgramVersion);
+            return Err(Error::UnlistedProgramVersion {
+                context: crate::error::context!("OfficialProgram::select", Preflight),
+            });
         }
-        official_programs()?
+        official_programs()
+            .map_err(|error| {
+                crate::core::validation_at(
+                    error,
+                    crate::error::context!("OfficialProgram::select", Validate),
+                )
+            })?
             .into_iter()
             .find(|a| a.target == target)
-            .ok_or(Error::UnsupportedProgramTarget { target })
+            .ok_or(Error::UnsupportedProgramTarget {
+                target,
+                context: crate::error::context!("OfficialProgram::select", Validate),
+            })
     }
     /// Fixed upstream version.
     pub fn version(&self) -> &PinnedVersion {
@@ -386,8 +521,10 @@ struct Asset {
     minimum_os_runtime_verified: bool,
 }
 fn invalid() -> Error {
-    Error::InvalidConfiguration {
+    Error::InvalidInput {
         reason: "embedded fixed release catalog is inconsistent",
+        issue: crate::InputIssue::Format,
+        context: crate::error::context!("official_programs", Validate),
     }
 }
 fn target(a: &Asset) -> Result<ProgramTarget> {
@@ -423,6 +560,10 @@ fn target(a: &Asset) -> Result<ProgramTarget> {
 }
 /// Read the embedded 21 in-scope artifact facts, without I/O or runtime selection.
 /// The two FreeBSD reference records remain outside this library's project scope.
+///
+/// # Errors
+///
+/// Propagates catalog validation errors if a pinned entry cannot be constructed.
 pub fn official_programs() -> Result<Vec<OfficialProgram>> {
     let manifest: Manifest =
         serde_json::from_str(include_str!("../../releases/verysync-v2.33.2.json"))
@@ -493,4 +634,110 @@ pub fn official_programs() -> Result<Vec<OfficialProgram>> {
             })
         })
         .collect()
+}
+
+/// An HTTPS or literal loopback HTTP source without credentials, query or fragment.
+#[derive(Clone, Eq, PartialEq)]
+pub struct DownloadSourceUrl {
+    original: String,
+    url: Url,
+}
+impl DownloadSourceUrl {
+    /// Validate a download source without making a request.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the HTTP(S) source URL is malformed or includes forbidden
+    /// components. Returns `LimitExceeded` when input exceeds its size budget.
+    pub fn parse(value: &str) -> crate::Result<Self> {
+        let context =
+            || crate::error::context!("DownloadSourceUrl::parse", Validate, Some("value"));
+        let url = crate::core::validated_url(value, &["http", "https"], context())?;
+        crate::internal::http::validate_source(&url).map_err(|error| match error {
+            crate::Error::InvalidArtifact {
+                reason,
+                source: None,
+                ..
+            } => crate::Error::InvalidInput {
+                reason,
+                issue: crate::InputIssue::Forbidden,
+                context: context(),
+            },
+            other => crate::core::validation_at(other, context()),
+        })?;
+        Ok(Self {
+            original: value.to_owned(),
+            url,
+        })
+    }
+    /// Borrow the supplied URL spelling.
+    pub fn as_str(&self) -> &str {
+        &self.original
+    }
+    /// Consume this source and return its validated URL.
+    pub fn into_url(self) -> Url {
+        self.url
+    }
+}
+impl std::str::FromStr for DownloadSourceUrl {
+    type Err = crate::Error;
+    fn from_str(value: &str) -> Result<Self> {
+        Self::parse(value).map_err(|error| {
+            crate::core::validation_at(
+                error,
+                crate::error::context!("DownloadSourceUrl::from_str", Validate, Some("value")),
+            )
+        })
+    }
+}
+impl std::fmt::Debug for DownloadSourceUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "DownloadSourceUrl({})",
+            crate::internal::redact::REDACTED_MARKER
+        )
+    }
+}
+#[test]
+fn download_source_url_guards_destination_and_debug() {
+    let value = DownloadSourceUrl::parse("https://example.invalid/a").unwrap();
+    assert_eq!(value.as_str(), "https://example.invalid/a");
+    assert_eq!(format!("{value:?}"), "DownloadSourceUrl([REDACTED])");
+    assert!(DownloadSourceUrl::parse("https://example.invalid:0/a").is_err());
+    assert!(DownloadSourceUrl::parse(&"a".repeat(4097)).is_err());
+}
+
+#[test]
+fn both_invalid_digests_identify_the_manifest_argument() -> Result<()> {
+    for (archive, binary) in [("a".into(), "a".repeat(64)), ("a".repeat(64), "a".into())] {
+        let spec = PinnedProgramSpec::new(
+            PinnedVersion::new("v2.33.2")?,
+            ProgramTarget::new(
+                ProgramOs::Linux,
+                ProgramArchitecture::Amd64,
+                BuildVariant::Standard,
+            ),
+            DownloadSourceUrl::parse("https://example.invalid/root.zip")?,
+            1,
+            archive,
+            ArchiveFormat::Zip,
+            "verysync".into(),
+        )
+        .with_binary_sha256(binary);
+        let error = OfficialProgram::from_pinned_manifest(spec).unwrap_err();
+        assert!(matches!(
+            error,
+            Error::InvalidInput {
+                issue: crate::InputIssue::Format,
+                ..
+            }
+        ));
+        assert_eq!(
+            error.location().entry(),
+            "OfficialProgram::from_pinned_manifest"
+        );
+        assert_eq!(error.location().parameter(), Some("spec"));
+    }
+    Ok(())
 }

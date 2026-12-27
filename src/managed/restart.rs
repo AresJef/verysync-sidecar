@@ -116,48 +116,57 @@ impl ManagedInstance {
     /// A pending generation must match this owner, selected path and digest.
     /// After a stopped CLI replacement, supply the reconciled executable with
     /// its new expected digest. There is no automatic rollback or force stop.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the operation deadline cannot be established. Inspect
+    /// `Ok(report)` for the shutdown result, process exit and state release. Check startup
+    /// separately before using the replacement.
     pub async fn restart(
         &mut self,
         program: Option<LocalProgram>,
         options: OperationOptions,
     ) -> Result<ManagedRestartReport> {
-        let program = program.unwrap_or_else(|| self.options.program.clone());
-        let context = options.start()?;
-        let stop_deadline = context.started
-            + context
-                .deadline
-                .duration_since(context.started)
-                .mul_f64(2.0 / 3.0);
-        let shutdown = Box::pin(self.shutdown_before(&context, stop_deadline)).await;
-        let mut report = ManagedRestartReport {
-            shutdown,
-            startup_attempted: false,
-            transition: None,
-            startup_error: None,
-        };
-        if let Some(exit) = admits_restart_exit(&report.shutdown) {
-            let startup = context
-                .wait(context.deadline, START, async {
-                    context.phase(OperationPhase::Starting);
-                    report.startup_attempted = true;
-                    let origin = self.restart_origin(normal_stop(exit));
-                    Box::pin(self.start_on_stopped_state(
-                        program,
-                        exit.clone(),
-                        context.deadline,
-                        origin,
-                    ))
-                    .await
-                })
-                .await;
-            match startup {
-                Ok(transition) => report.transition = Some(transition),
-                Err(source) => report.startup_error = Some(source),
+        crate::error::at_entry!("ManagedInstance::restart", async move {
+            let program = program.unwrap_or_else(|| self.options.program.clone());
+            let context = options.start()?;
+            let stop_deadline = context.started
+                + context
+                    .deadline
+                    .duration_since(context.started)
+                    .mul_f64(2.0 / 3.0);
+            let shutdown = Box::pin(self.shutdown_before(&context, stop_deadline)).await;
+            let mut report = ManagedRestartReport {
+                shutdown,
+                startup_attempted: false,
+                transition: None,
+                startup_error: None,
+            };
+            if let Some(exit) = admits_restart_exit(&report.shutdown) {
+                let startup = context
+                    .wait(context.deadline, START, async {
+                        context.phase(OperationPhase::Starting);
+                        report.startup_attempted = true;
+                        let origin = self.restart_origin(normal_stop(exit));
+                        Box::pin(self.start_on_stopped_state(
+                            program,
+                            exit.clone(),
+                            context.deadline,
+                            origin,
+                        ))
+                        .await
+                    })
+                    .await;
+                match startup {
+                    Ok(transition) => report.transition = Some(transition),
+                    Err(source) => report.startup_error = Some(source),
+                }
             }
-        }
-        context.finish_diagnostics(report.completion());
-        context.phase(OperationPhase::Finished);
-        Ok(report)
+            context.finish_diagnostics(report.completion());
+            context.phase(OperationPhase::Finished);
+            Ok(report)
+        })
+        .await
     }
 
     pub(super) fn restart_origin(&self, clean_stop_required: bool) -> RestartOrigin {
@@ -214,5 +223,7 @@ pub(super) fn normal_stop(exit: &ManagedExit) -> bool {
 fn restart_timeout() -> Error {
     Error::Timeout {
         operation: "restart owned program",
+        source: None,
+        context: crate::error::context!("ManagedInstance::restart", Receive),
     }
 }

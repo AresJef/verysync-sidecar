@@ -1,12 +1,16 @@
 //! Bounded offline state copies; partial destinations are retained, not erased.
 use super::{io_error, native, state, ManagedInstance};
+use crate::internal::{
+    limits::MAX_BACKUP_PENDING_NAME_BYTES,
+    worker_pool::{self, WorkerError},
+};
 use crate::{DeviceId, Error, ProgramInfo, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     fmt, fs,
-    io::{Read, Write},
+    io::{self, BufReader, BufWriter, Read, Seek, Write},
     path::{Component, Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -52,9 +56,12 @@ pub struct StateBackupOptions {
 impl StateBackupOptions {
     /// Require a new absolute destination. Defaults: 1 GiB of file data, 65,536
     /// entries and a 120-second cooperative copy deadline. No I/O occurs here.
-    pub fn new(destination: impl Into<PathBuf>) -> Result<Self> {
-        let destination = destination.into();
-        absolute(&destination)?;
+    ///
+    /// # Errors
+    ///
+    /// Currently infallible with a validated `LocalAbsolutePath`. Construction performs no I/O.
+    pub fn new(destination: crate::LocalAbsolutePath) -> Result<Self> {
+        let destination = destination.into_path_buf();
         Ok(Self {
             destination,
             max_bytes: 1 << 30,
@@ -63,26 +70,34 @@ impl StateBackupOptions {
         })
     }
     /// Set the positive total file-content bound; copies use a 64-KiB buffer.
-    pub fn max_total_bytes(mut self, bytes: u64) -> Result<Self> {
-        if bytes == 0 {
-            return Err(rejected("the copy byte bound must be positive"));
-        }
-        self.max_bytes = bytes;
-        Ok(self)
+    pub fn max_total_bytes(mut self, bytes: crate::ByteLimit) -> Self {
+        self.max_bytes = bytes.get();
+        self
     }
     /// Set a positive entry bound, at most 100,000 files and directories.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` outside 1 through 100,000 entries.
     pub fn max_entries(mut self, entries: usize) -> Result<Self> {
         if entries == 0 || entries > MAX_ENTRIES {
-            return Err(rejected("the entry bound is invalid"));
+            return Err(Error::InvalidInput {
+                reason: "the entry bound must be between 1 and 100000",
+                issue: crate::InputIssue::OutOfRange,
+                context: crate::error::context!(
+                    "StateBackupOptions::max_entries",
+                    Validate,
+                    Some("entries")
+                ),
+            });
         }
         self.max_entries = entries;
         Ok(self)
     }
     /// Set a positive cooperative deadline, checked between native I/O calls.
-    pub fn timeout(mut self, timeout: Duration) -> Result<Self> {
-        deadline(timeout)?;
-        self.timeout = timeout;
-        Ok(self)
+    pub fn timeout(mut self, timeout: crate::NonZeroTimeout) -> Self {
+        self.timeout = timeout.as_duration();
+        self
     }
 }
 impl fmt::Debug for StateBackupOptions {
@@ -96,7 +111,7 @@ impl fmt::Debug for StateBackupOptions {
 }
 
 /// Snapshot metadata, distinct from a running/restored engine's readiness.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct StateBackupInfo {
     /// Exact SHA-256 of the complete bounded manifest; retain for later opening.
     pub manifest_sha256: [u8; 32],
@@ -108,6 +123,14 @@ pub struct StateBackupInfo {
     pub file_count: u64,
     /// Total actual file-content bytes copied.
     pub total_bytes: u64,
+}
+impl std::fmt::Debug for StateBackupInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StateBackupInfo")
+            .field("file_count", &self.file_count)
+            .field("total_bytes", &self.total_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 /// An explicit private snapshot. Restore rechecks its pinned manifest and every
@@ -135,14 +158,20 @@ impl StateBackup {
     }
     /// Open an existing snapshot using a separately retained manifest SHA-256.
     /// This validates metadata; restoration verifies file content while copying.
+    ///
+    /// # Errors
+    ///
+    /// Returns `LocalIo` for filesystem failures or `Timeout` if the snapshot worker exceeds its
+    /// deadline. Ownership and integrity checks must succeed.
     pub async fn open(
-        directory: impl Into<PathBuf>,
+        directory: crate::LocalAbsolutePath,
         expected: [u8; 32],
-        timeout: Duration,
+        timeout: crate::NonZeroTimeout,
     ) -> Result<Self> {
-        let directory = directory.into();
-        absolute(&directory)?;
-        worker(timeout, move |control| {
+        let timeout = timeout.as_duration();
+        let directory = directory.into_path_buf();
+        const ENTRY: crate::ErrorLocation = crate::ErrorLocation::new("StateBackup::open", None);
+        worker(&ENTRY, timeout, move |control| {
             control.check()?;
             let (root, manifest, sha) = read_manifest(&directory, Some(expected))?;
             Ok(Self {
@@ -156,16 +185,23 @@ impl StateBackup {
     /// destination or start a program. The copy retains identity/credentials.
     /// Coordinate the original identity's lifetime before starting the result.
     /// Partial/cancelled destinations retain an admission-blocking marker.
+    ///
+    /// # Errors
+    ///
+    /// Returns `LocalIo` for filesystem failures or `Timeout` if the snapshot worker exceeds its
+    /// deadline. Ownership and integrity checks must succeed.
     pub async fn restore_to(
         &self,
-        destination: impl Into<PathBuf>,
-        timeout: Duration,
+        destination: crate::LocalAbsolutePath,
+        timeout: crate::NonZeroTimeout,
     ) -> Result<PathBuf> {
-        let destination = destination.into();
-        absolute(&destination)?;
+        let timeout = timeout.as_duration();
+        let destination = destination.into_path_buf();
         let source = self.directory.clone();
         let expected = self.info.manifest_sha256;
-        worker(timeout, move |control| {
+        const ENTRY: crate::ErrorLocation =
+            crate::ErrorLocation::new("StateBackup::restore_to", None);
+        worker(&ENTRY, timeout, move |control| {
             restore(&source, expected, &destination, control)
         })
         .await
@@ -178,6 +214,11 @@ impl ManagedInstance {
     /// copied. Writes never erase caller paths; partial destinations remain for
     /// diagnosis and cannot be opened as complete snapshots. Cancellation is
     /// cooperative; the private worker retains its locks until I/O has ended.
+    ///
+    /// # Errors
+    ///
+    /// Returns `LocalIo` for filesystem failures or `Timeout` if the snapshot worker exceeds its
+    /// deadline. Ownership and integrity checks must succeed.
     pub async fn backup_state(&self, options: StateBackupOptions) -> Result<StateBackup> {
         if !self.state_ready_for_backup
             || !self.exit_snapshot().is_some_and(|e| {
@@ -190,7 +231,9 @@ impl ManagedInstance {
         let device = self.client().instance().device_id.clone();
         let program = self.program_info().clone();
         let generation = self.generation;
-        worker(options.timeout, move |control| {
+        const ENTRY: crate::ErrorLocation =
+            crate::ErrorLocation::new("ManagedInstance::backup_state", None);
+        worker(&ENTRY, options.timeout, move |control| {
             capture(&source, device, program, generation, options, control)
         })
         .await
@@ -235,7 +278,12 @@ impl Manifest {
 }
 
 fn rejected(reason: &'static str) -> Error {
-    Error::StateBackupRejected { reason }
+    Error::InvalidArtifact {
+        reason,
+        source: None,
+        kind: crate::ArtifactKind::Backup,
+        context: crate::error::context!("ManagedInstance::backup_state", Verify),
+    }
 }
 fn absolute(path: &Path) -> Result<()> {
     if !path.is_absolute()
@@ -268,6 +316,8 @@ impl Control {
         if Instant::now() >= self.deadline {
             return Err(Error::Timeout {
                 operation: "copy private state",
+                source: None,
+                context: crate::error::context!("ManagedInstance::backup_state", Receive),
             });
         }
         Ok(())
@@ -280,20 +330,58 @@ impl Drop for CancelOnDrop {
     }
 }
 async fn worker<T: Send + 'static>(
+    entry: &'static crate::ErrorLocation,
+    timeout: Duration,
+    work: impl FnOnce(&Control) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    crate::error::request_scope(
+        entry,
+        run_copy(timeout, move |control| {
+            super::blocking_work(entry, || work(control))()
+        }),
+    )
+    .await
+}
+
+async fn run_copy<T: Send + 'static>(
     timeout: Duration,
     work: impl FnOnce(&Control) -> Result<T> + Send + 'static,
 ) -> Result<T> {
     let deadline = deadline(timeout)?;
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel = CancelOnDrop(cancel.clone());
-    let (send, receive) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("verysync-sidecar-state-copy".into())
-        .spawn(move || {
-            let _ = send.send(work(&Control { cancel, deadline }));
-        })
-        .map_err(|e| io_error("create private state-copy worker", e))?;
-    receive
+    // Race admission against expiry exactly once. The pool stops waiting at
+    // the deadline, but an admitted worker still owns the final write report.
+    let claimed = Arc::new(AtomicBool::new(false));
+    let admission = claimed.clone();
+    let (sender, completion) = tokio::sync::oneshot::channel();
+    let pool_result = worker_pool::run(deadline.into(), move || {
+        if !admission.swap(true, Ordering::AcqRel) {
+            let result = work(&Control { cancel, deadline });
+            // Dropping the caller cancels work at the next control check.
+            let _ = sender.send(result);
+        }
+    })
+    .await;
+    match pool_result {
+        Ok(()) => {}
+        Err(WorkerError::Timeout) if claimed.swap(true, Ordering::AcqRel) => {}
+        Err(WorkerError::Timeout) => {
+            return Err(Error::Timeout {
+                operation: "copy private state",
+                source: None,
+                context: crate::error::context!("ManagedInstance::backup_state", Receive),
+            })
+        }
+        Err(WorkerError::Spawn(source)) => {
+            return Err(io_error("create private state-copy worker", source))
+        }
+        Err(WorkerError::Closed) => return Err(rejected("state-copy worker pool is closed")),
+        Err(WorkerError::WorkerLost) => {
+            return Err(rejected("state-copy worker ended without a result"))
+        }
+    }
+    completion
         .await
         .map_err(|_| rejected("state-copy worker ended without a result"))?
 }
@@ -362,7 +450,11 @@ fn relative(path: &Path) -> Result<()> {
             let device = ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str())
                 || ["COM", "LPT"].iter().any(|prefix| {
                     stem.strip_prefix(prefix).is_some_and(|s| {
-                        ["1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"].contains(&s)
+                        [
+                            "1", "2", "3", "4", "5", "6", "7", "8", "9", "\u{b9}", "\u{b2}",
+                            "\u{b3}",
+                        ]
+                        .contains(&s)
                     })
                 });
             if device || text.contains(':') || text.ends_with(['.', ' ']) {
@@ -389,13 +481,14 @@ fn validate(manifest: &Manifest) -> Result<()> {
             "snapshot format or native target is not supported",
         ));
     }
-    let mut names = BTreeSet::new();
-    let mut dirs = BTreeSet::new();
-    let mut files = BTreeSet::new();
+    let mut names = BTreeMap::new();
     let mut total = 0u64;
     for entry in &manifest.entries {
         relative(&entry.path)?;
-        if !names.insert(entry.path.clone()) {
+        if names
+            .insert(entry.path.as_path(), entry.directory)
+            .is_some()
+        {
             return Err(rejected("snapshot has duplicate entry names"));
         }
         if entry.directory {
@@ -406,7 +499,6 @@ fn validate(manifest: &Manifest) -> Result<()> {
             {
                 return Err(rejected("snapshot directory metadata is invalid"));
             }
-            dirs.insert(entry.path.clone());
         } else {
             if entry.modified.is_none() {
                 return Err(rejected("snapshot file time is missing"));
@@ -414,7 +506,6 @@ fn validate(manifest: &Manifest) -> Result<()> {
             total = total
                 .checked_add(entry.bytes)
                 .ok_or(rejected("snapshot byte count overflows"))?;
-            files.insert(entry.path.clone());
         }
     }
     for entry in &manifest.entries {
@@ -424,7 +515,7 @@ fn validate(manifest: &Manifest) -> Result<()> {
             .skip(1)
             .filter(|p| !p.as_os_str().is_empty())
         {
-            if !dirs.contains(parent) {
+            if names.get(parent) != Some(&true) {
                 return Err(rejected("snapshot parent directory is missing"));
             }
         }
@@ -440,7 +531,7 @@ fn validate(manifest: &Manifest) -> Result<()> {
         "cert.pem",
         "setting.dat",
     ] {
-        if !files.contains(Path::new(name)) {
+        if names.get(Path::new(name)) != Some(&false) {
             return Err(rejected("snapshot lacks required state resources"));
         }
     }
@@ -455,6 +546,80 @@ fn validate(manifest: &Manifest) -> Result<()> {
     }
     Ok(())
 }
+struct ManifestStream<T> {
+    inner: T,
+    hash: Sha256,
+    bytes: u64,
+}
+
+impl<T> ManifestStream<T> {
+    fn new(inner: T) -> Self {
+        Self {
+            inner,
+            hash: Sha256::new(),
+            bytes: 0,
+        }
+    }
+
+    fn digest(self) -> Result<[u8; 32]> {
+        if self.bytes > MAX_MANIFEST {
+            return Err(rejected("snapshot manifest exceeds its bound"));
+        }
+        Ok(self.hash.finalize().into())
+    }
+}
+
+impl<T: Read> Read for ManifestStream<T> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let limit = buffer.len().min((MAX_MANIFEST + 1 - self.bytes) as usize);
+        let count = self.inner.read(&mut buffer[..limit])?;
+        self.hash.update(&buffer[..count]);
+        self.bytes += count as u64;
+        Ok(count)
+    }
+}
+
+impl<T: Write> Write for ManifestStream<T> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if buffer.len() as u64 > MAX_MANIFEST - self.bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "snapshot manifest exceeds its bound",
+            ));
+        }
+        let count = self.inner.write(buffer)?;
+        self.hash.update(&buffer[..count]);
+        self.bytes += count as u64;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn write_manifest(root: &Path, manifest: &Manifest) -> Result<[u8; 32]> {
+    let file = native::create_private(&root.join(MANIFEST))
+        .map_err(|e| io_error("create snapshot manifest", e))?;
+    let mut output = ManifestStream::new(&file);
+    {
+        let mut writer = BufWriter::new(&mut output);
+        serde_json::to_writer(&mut writer, manifest).map_err(|error| {
+            if error.is_io() {
+                io_error("write snapshot manifest", error.into())
+            } else {
+                rejected("snapshot metadata cannot be encoded")
+            }
+        })?;
+        writer
+            .flush()
+            .map_err(|e| io_error("flush snapshot manifest", e))?;
+    }
+    file.sync_all()
+        .map_err(|e| io_error("persist snapshot manifest", e))?;
+    output.digest()
+}
+
 fn read_manifest(
     directory: &Path,
     expected: Option<[u8; 32]>,
@@ -465,21 +630,32 @@ fn read_manifest(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(io_error("inspect snapshot completion", e)),
     }
-    let mut bytes = Vec::new();
-    native::open_private(&root.join(MANIFEST), true)
-        .map_err(|e| io_error("open snapshot manifest", e))?
-        .take(MAX_MANIFEST + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| io_error("read snapshot manifest", e))?;
-    if bytes.len() as u64 > MAX_MANIFEST {
-        return Err(rejected("snapshot manifest exceeds its bound"));
+    let mut file = native::open_private(&root.join(MANIFEST), true)
+        .map_err(|e| io_error("open snapshot manifest", e))?;
+    // Verify the pin before parsing and hash the parsed stream independently
+    // on the same handle so a change between passes cannot enter restoration.
+    if let Some(pin) = expected {
+        let mut input = ManifestStream::new(&mut file);
+        io::copy(&mut input, &mut io::sink()).map_err(|e| io_error("read snapshot manifest", e))?;
+        if input.digest()? != pin {
+            return Err(rejected("snapshot manifest SHA-256 differs"));
+        }
+        file.rewind()
+            .map_err(|e| io_error("rewind snapshot manifest", e))?;
     }
-    let sha: [u8; 32] = Sha256::digest(&bytes).into();
-    if expected.is_some_and(|e| e != sha) {
+    let mut input = ManifestStream::new(file);
+    let decoded = serde_json::from_reader(BufReader::new(&mut input));
+    let manifest = decoded.map_err(|error| {
+        if error.is_io() {
+            io_error("read snapshot manifest", error.into())
+        } else {
+            rejected("snapshot manifest is malformed")
+        }
+    })?;
+    let sha = input.digest()?;
+    if expected.is_some_and(|pin| pin != sha) {
         return Err(rejected("snapshot manifest SHA-256 differs"));
     }
-    let manifest =
-        serde_json::from_slice(&bytes).map_err(|_| rejected("snapshot manifest is malformed"))?;
     validate(&manifest)?;
     Ok((root, manifest, sha))
 }
@@ -625,30 +801,60 @@ fn capture(
         total_bytes: 0,
         entries: Vec::new(),
     };
-    let mut encoded_size = 0usize;
+    let mut budget = TraversalBudget::new(options.max_entries);
     collect(
         &source,
         &data,
         Path::new(""),
         &options,
         &mut manifest,
-        &mut encoded_size,
+        &mut budget,
         control,
     )?;
     validate(&manifest)?;
     control.check()?;
-    let bytes = serde_json::to_vec(&manifest)
-        .map_err(|_| rejected("snapshot metadata cannot be encoded"))?;
-    if bytes.len() as u64 > MAX_MANIFEST {
-        return Err(rejected("snapshot manifest exceeds its bound"));
-    }
-    write_private(&root.join(MANIFEST), &bytes)?;
+    let sha = write_manifest(&root, &manifest)?;
+    control.check()?;
     fs::remove_file(root.join(INCOMPLETE)).map_err(|e| io_error("complete private snapshot", e))?;
-    let sha = Sha256::digest(&bytes).into();
     Ok(StateBackup {
         directory: root,
         info: manifest.info(sha),
     })
+}
+
+// Charge names before queuing them, including siblings still waiting in
+// ancestor frames. The entry allowance covers both queued and visited names.
+struct TraversalBudget {
+    remaining: usize,
+    pending_bytes: usize,
+    encoded_size: usize,
+}
+
+impl TraversalBudget {
+    fn new(remaining: usize) -> Self {
+        Self {
+            remaining,
+            pending_bytes: 0,
+            encoded_size: 0,
+        }
+    }
+
+    fn enqueue(&mut self, name: &std::ffi::OsStr) -> Result<()> {
+        self.remaining = self
+            .remaining
+            .checked_sub(1)
+            .ok_or(rejected("state snapshot entry bound exceeded"))?;
+        self.pending_bytes = self
+            .pending_bytes
+            .checked_add(name.as_encoded_bytes().len())
+            .filter(|bytes| *bytes <= MAX_BACKUP_PENDING_NAME_BYTES)
+            .ok_or(rejected("pending state-copy names exceed their byte bound"))?;
+        Ok(())
+    }
+
+    fn dequeue(&mut self, name: &std::ffi::OsStr) {
+        self.pending_bytes -= name.as_encoded_bytes().len();
+    }
 }
 
 fn collect(
@@ -657,7 +863,7 @@ fn collect(
     path: &Path,
     options: &StateBackupOptions,
     manifest: &mut Manifest,
-    encoded_size: &mut usize,
+    budget: &mut TraversalBudget,
     control: &Control,
 ) -> Result<()> {
     control.check()?;
@@ -667,6 +873,7 @@ fn collect(
     {
         control.check()?;
         let item = item.map_err(|e| io_error("read offline state entry", e))?;
+        let name = item.file_name();
         if path.as_os_str().is_empty()
             && [
                 state::LEASE,
@@ -676,22 +883,18 @@ fn collect(
                 "tmp",
             ]
             .iter()
-            .any(|name| item.file_name() == *name)
+            .any(|excluded| name == *excluded)
         {
             continue;
         }
-        if children.len() + manifest.entries.len() >= options.max_entries {
-            return Err(rejected("state snapshot entry bound exceeded"));
-        }
-        children.push(item);
+        budget.enqueue(&name)?;
+        children.push(name);
     }
-    children.sort_by_key(|item| item.file_name());
-    for child in children {
+    children.sort_unstable();
+    for name in children {
         control.check()?;
-        if manifest.entries.len() >= options.max_entries {
-            return Err(rejected("state snapshot entry bound exceeded"));
-        }
-        let path = path.join(child.file_name());
+        budget.dequeue(&name);
+        let path = path.join(name);
         relative(&path)?;
         let meta = fs::symlink_metadata(source.join(&path))
             .map_err(|e| io_error("inspect offline state entry", e))?;
@@ -727,10 +930,11 @@ fn collect(
             .map_err(|_| rejected("snapshot entry cannot be encoded"))?
             .len()
             + 128;
-        *encoded_size = encoded_size
+        budget.encoded_size = budget
+            .encoded_size
             .checked_add(cost)
             .ok_or(rejected("snapshot metadata size overflows"))?;
-        if *encoded_size as u64 > MAX_MANIFEST - 1024 * 1024 {
+        if budget.encoded_size as u64 > MAX_MANIFEST - 1024 * 1024 {
             return Err(rejected("snapshot manifest exceeds its bound"));
         }
         if entry.directory {
@@ -743,7 +947,7 @@ fn collect(
                 &path,
                 options,
                 manifest,
-                encoded_size,
+                budget,
                 control,
             )?;
         } else {
@@ -769,8 +973,18 @@ fn restore(
     control.check()?;
     let _source_lease = retention::borrow_snapshot(source)?;
     let (source, manifest, _) = read_manifest(source, Some(expected))?;
+    restore_manifest(&source, &manifest, destination, control)
+}
+
+fn restore_manifest(
+    source: &Path,
+    manifest: &Manifest,
+    destination: &Path,
+    control: &Control,
+) -> Result<PathBuf> {
+    control.check()?;
     let content = private_root(&source.join("data"))?;
-    let destination = new_root(destination, &source)?;
+    let destination = new_root(destination, source)?;
     let lease = retention::register(&destination, retention::CopyRole::Restore)?;
     write_private(
         &destination.join(state::RESTORE_INCOMPLETE),
@@ -807,12 +1021,7 @@ fn restore(
     if identity(&destination)? != manifest.device {
         return Err(rejected("restored identity differs from the snapshot"));
     }
-    let marker_entry = manifest
-        .entries
-        .iter()
-        .find(|e| e.path == Path::new(state::MARKER))
-        .unwrap();
-    let marker_path = source_path(&content, &marker_entry.path)?;
+    let marker_path = source_path(&content, Path::new(state::MARKER))?;
     let mut marker = Vec::new();
     native::open_snapshot_input(&marker_path)
         .map_err(|e| io_error("open snapshot admission marker", e))?
@@ -822,17 +1031,212 @@ fn restore(
     if marker != state::FORMAT {
         return Err(rejected("snapshot admission marker content differs"));
     }
+    complete_restore(&destination, control)?;
+    drop(lease);
+    Ok(destination)
+}
+
+fn complete_restore(destination: &Path, control: &Control) -> Result<()> {
     control.check()?;
     write_private(&destination.join(state::MARKER), state::FORMAT)?;
     fs::remove_file(destination.join(state::RESTORE_INCOMPLETE))
-        .map_err(|e| io_error("complete restored state admission", e))?;
-    drop(lease);
-    Ok(destination)
+        .map_err(|e| io_error("complete restored state admission", e))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_names_share_the_limit_across_recursion_frames() -> Result<()> {
+        let mut budget = TraversalBudget::new(MAX_ENTRIES);
+        let text = "a".repeat(256);
+        let name = std::ffi::OsStr::new(&text);
+        for _ in 0..65536 {
+            budget.enqueue(name)?;
+        }
+        assert_eq!(budget.pending_bytes, 16 * 1024 * 1024);
+        assert!(matches!(
+            budget.enqueue(std::ffi::OsStr::new("x")),
+            Err(Error::InvalidArtifact { .. })
+        ));
+        budget.dequeue(name);
+        budget.enqueue(name)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pooled_worker_rejects_expired_deadline_before_work() {
+        let started = Arc::new(AtomicBool::new(false));
+        let flag = started.clone();
+        let outcome = worker(
+            &const { crate::ErrorLocation::new("ManagedInstance::backup_state", None) },
+            Duration::from_nanos(1),
+            move |_| {
+                flag.store(true, Ordering::Release);
+                Ok(())
+            },
+        )
+        .await;
+        assert!(matches!(outcome, Err(Error::Timeout { .. })));
+        assert!(!started.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn queued_copy_expires_without_writing() -> Result<()> {
+        // Saturate a separate process so parallel tests can still use their pool.
+        const CHILD: &str = "VERYSYNC_TEST_QUEUED_COPY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        } else {
+            let temporary = tempfile::tempdir().unwrap();
+            let marker = temporary.path().join("unexpected");
+            let target = marker.clone();
+            let timeout = Duration::from_secs(5);
+            let (entered, mut started) = tokio::sync::mpsc::channel(16);
+            let mut tasks = Vec::new();
+            let mut releases = Vec::new();
+            for _ in 0..16 {
+                let signal = entered.clone();
+                let (release, wait) = std::sync::mpsc::channel();
+                releases.push(release);
+                tasks.push(tokio::spawn(worker(
+                    &const { crate::ErrorLocation::new("ManagedInstance::backup_state", None) },
+                    timeout,
+                    move |_| {
+                        signal.blocking_send(()).unwrap();
+                        wait.recv_timeout(timeout).unwrap();
+                        Ok(())
+                    },
+                )));
+            }
+            drop(entered);
+            for _ in 0..16 {
+                assert_eq!(started.recv().await, Some(()));
+            }
+            let result = worker(
+                &const { crate::ErrorLocation::new("ManagedInstance::backup_state", None) },
+                Duration::from_millis(20),
+                move |_| write_private(&target, b"unexpected"),
+            )
+            .await;
+            for release in releases {
+                release.send(()).unwrap();
+            }
+            for task in tasks {
+                task.await.unwrap()?;
+            }
+            assert!(matches!(result, Err(Error::Timeout { .. })));
+            assert!(!marker.exists());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_worker_cancels_final_restore_admission() -> Result<()> {
+        let temporary = tempfile::tempdir().unwrap();
+        let destination = temporary.path().join("restore");
+        native::create_directory(&destination).unwrap();
+        write_private(&destination.join(state::RESTORE_INCOMPLETE), b"incomplete")?;
+        let target = destination.clone();
+        let (ready, entered) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let (finished, outcome) = tokio::sync::oneshot::channel();
+        let timeout = Duration::from_secs(5);
+        let task = tokio::spawn(worker(
+            &const { crate::ErrorLocation::new("ManagedInstance::backup_state", None) },
+            timeout,
+            move |control| {
+                ready.send(()).unwrap();
+                wait.recv_timeout(timeout).unwrap();
+                finished.send(complete_restore(&target, control)).unwrap();
+                Ok(())
+            },
+        ));
+        entered.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        assert!(matches!(
+            outcome.await.unwrap(),
+            Err(Error::InvalidArtifact {
+                reason: "state copy was cancelled",
+                ..
+            })
+        ));
+        assert!(destination.join(state::RESTORE_INCOMPLETE).exists());
+        assert!(!destination.join(state::MARKER).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_malformed_manifest_reports_parse_error_before_partial_digest() -> Result<()> {
+        let (_temp, root, _) = fixture();
+        let bytes = vec![b'!'; 65536];
+        write_private(&root.join(MANIFEST), &bytes)?;
+        let pin = Sha256::digest(&bytes).into();
+        assert!(matches!(
+            read_manifest(&root, Some(pin)),
+            Err(Error::InvalidArtifact {
+                reason: "snapshot manifest is malformed",
+                ..
+            })
+        ));
+        assert!(matches!(
+            read_manifest(&root, Some([0; 32])),
+            Err(Error::InvalidArtifact {
+                reason: "snapshot manifest SHA-256 differs",
+                source: None,
+                kind: crate::ArtifactKind::Backup,
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn streamed_manifest_matches_wire_bytes_and_pinned_restore() -> Result<()> {
+        let (temp, root, manifest) = fixture();
+        let digest = write_manifest(&root, &manifest)?;
+        let encoded = serde_json::to_vec(&manifest).unwrap();
+        assert_eq!(digest, <[u8; 32]>::from(Sha256::digest(&encoded)));
+        let timeout = Duration::from_secs(5);
+        let backup = StateBackup::open(
+            crate::LocalAbsolutePath::parse(&root)?,
+            digest,
+            crate::NonZeroTimeout::new(timeout)?,
+        )
+        .await?;
+        let verified = backup
+            .verify_recovery(
+                crate::LocalAbsolutePath::parse(temp.path().join("verified"))?,
+                crate::NonZeroTimeout::new(timeout)?,
+            )
+            .await?;
+        assert_eq!(verified.verified_files(), (6, manifest.total_bytes));
+        fs::OpenOptions::new()
+            .write(true)
+            .open(root.join(MANIFEST))
+            .unwrap()
+            .set_len(MAX_MANIFEST + 1)
+            .unwrap();
+        assert!(matches!(
+            StateBackup::open(
+                crate::LocalAbsolutePath::parse(&root)?,
+                digest,
+                crate::NonZeroTimeout::new(timeout)?
+            )
+            .await,
+            Err(Error::InvalidArtifact { .. })
+        ));
+        Ok(())
+    }
 
     fn fixture() -> (tempfile::TempDir, PathBuf, Manifest) {
         let temp = tempfile::tempdir().unwrap();
@@ -878,6 +1282,18 @@ mod tests {
             },
         )
     }
+    #[test]
+    fn snapshot_debug_omits_manifest_and_program_digests() {
+        let (_temp, directory, mut manifest) = fixture();
+        manifest.program_sha256 = [171; 32];
+        let backup = StateBackup {
+            directory,
+            info: manifest.info([171; 32]),
+        };
+        crate::managed::assert_digest_redacted(backup.info());
+        crate::managed::assert_digest_redacted(&backup);
+    }
+
     fn commit(root: &Path, manifest: &Manifest) -> [u8; 32] {
         let bytes = serde_json::to_vec(manifest).unwrap();
         // Only this test-owned manifest is rewritten to synthesize hostile input.
@@ -913,9 +1329,13 @@ mod tests {
         for path in paths {
             let (temp, root, mut manifest) = fixture();
             let sha = commit(&root, &manifest);
-            StateBackup::open(&root, sha, Duration::from_secs(5))
-                .await
-                .unwrap();
+            StateBackup::open(
+                crate::LocalAbsolutePath::parse(&root).unwrap(),
+                sha,
+                crate::NonZeroTimeout::from_secs(5).unwrap(),
+            )
+            .await
+            .unwrap();
             fs::write(temp.path().join("outside-sentinel"), b"retain outside data").unwrap();
             manifest.entries.push(Entry {
                 path: path.into(),
@@ -927,8 +1347,13 @@ mod tests {
             });
             let sha = commit(&root, &manifest);
             assert!(matches!(
-                StateBackup::open(&root, sha, Duration::from_secs(5)).await,
-                Err(Error::StateBackupRejected { .. })
+                StateBackup::open(
+                    crate::LocalAbsolutePath::parse(&root).unwrap(),
+                    sha,
+                    crate::NonZeroTimeout::from_secs(5).unwrap()
+                )
+                .await,
+                Err(Error::InvalidArtifact { .. })
             ));
             assert_eq!(
                 fs::read(temp.path().join("outside-sentinel")).unwrap(),
@@ -965,12 +1390,19 @@ mod tests {
         });
         manifest.total_bytes += bytes.len() as u64;
         let sha = commit(&root, &manifest);
-        let backup = StateBackup::open(&root, sha, Duration::from_secs(5))
-            .await
-            .unwrap();
+        let backup = StateBackup::open(
+            crate::LocalAbsolutePath::parse(&root).unwrap(),
+            sha,
+            crate::NonZeroTimeout::from_secs(5).unwrap(),
+        )
+        .await
+        .unwrap();
         let output = temp.path().join("restore");
         assert!(backup
-            .restore_to(&output, Duration::from_secs(5))
+            .restore_to(
+                crate::LocalAbsolutePath::parse(&output).unwrap(),
+                crate::NonZeroTimeout::from_secs(5).unwrap()
+            )
             .await
             .is_err());
         assert!(!output.join("linked").join("secret").exists());
@@ -978,4 +1410,41 @@ mod tests {
         assert!(output.join(state::RESTORE_INCOMPLETE).is_file());
         assert_eq!(fs::read(outside.join("secret")).unwrap(), bytes);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn invalid_copy_counts_are_input_errors_before_io() -> Result<()> {
+    let root = tempfile::tempdir().unwrap();
+    let path = crate::LocalAbsolutePath::new(root.path().join("missing"))?;
+    let check = |error: Error, entry: &str, parameter: &str| {
+        assert!(matches!(
+            error,
+            Error::InvalidInput {
+                issue: crate::InputIssue::OutOfRange,
+                ..
+            }
+        ));
+        assert_eq!(error.stage(), crate::ErrorStage::Validate);
+        assert_eq!(error.location().entry(), entry);
+        assert_eq!(error.location().parameter(), Some(parameter));
+    };
+    for count in [0, MAX_ENTRIES + 1] {
+        check(
+            StateBackupOptions::new(path.clone())?
+                .max_entries(count)
+                .unwrap_err(),
+            "StateBackupOptions::max_entries",
+            "entries",
+        );
+    }
+    for count in [0, 1025] {
+        check(
+            crate::managed::InventoryLimit::new(count).unwrap_err(),
+            "InventoryLimit::new",
+            "limit",
+        );
+    }
+    assert!(!path.as_path().exists());
+    Ok(())
 }

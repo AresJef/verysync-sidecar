@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc, Arc, Mutex,
+    Arc, Mutex,
 };
 use std::time::{Duration, UNIX_EPOCH};
 use verysync_sidecar::{
@@ -53,22 +53,21 @@ impl Input {
         if let Some(pem) = &self.ca_pem {
             transport = transport.trusted_certificates_pem(pem.as_bytes())?;
         }
-        ConnectOptions::new(endpoint, ApiKey::new(&self.api_key)?)
+        Ok(ConnectOptions::new(endpoint, ApiKey::new(&self.api_key)?)
             .expected_device_id(self.expected_device_id.clone())
             .transport(transport)
-            .request_timeout(Duration::from_millis(self.timeout_ms.unwrap_or(10_000)))
+            .request_timeout(verysync_sidecar::NonZeroTimeout::new(
+                Duration::from_millis(self.timeout_ms.unwrap_or(10_000)),
+            )?))
     }
 
-    fn patch(&self) -> verysync_sidecar::Result<GuiListenerPatch> {
+    fn patch(&self) -> Result<GuiListenerPatch, &'static str> {
         if self.peer_id.is_some() || self.disconnect_timeout_ms.is_some() {
-            return Err(Error::InvalidConfiguration {
-                reason: "use the remove-device command for device removal settings",
-            });
+            return Err("invalid_input");
         }
-        let bind = self.bind.as_deref().ok_or(Error::InvalidConfiguration {
-            reason: "submit requires a native listener bind authority",
-        })?;
-        let mut patch = GuiListenerPatch::default().address(GuiListenAddress::tcp(bind)?);
+        let bind = self.bind.as_deref().ok_or("invalid_input")?;
+        let mut patch = GuiListenerPatch::default()
+            .address(GuiListenAddress::tcp(bind).map_err(|e| error_label(&e))?);
         if let Some(use_tls) = self.use_tls {
             patch = patch.use_tls(use_tls);
         }
@@ -184,27 +183,28 @@ impl Journal {
             && Arc::clone(self).save(receipt.clone(), false).await.is_ok()
     }
 
-    fn finish_event_log(&self) -> Option<&'static str> {
-        let events = self.events.as_ref()?.lock().ok()?;
-        if events.entries.is_empty() {
-            return None;
-        }
-        let events = events.encode();
+    async fn finish_event_log(&self) -> Option<&'static str> {
+        let bytes = {
+            let Ok(events) = self.events.as_ref()?.lock() else {
+                return Some("unavailable");
+            };
+            if events.entries.is_empty() {
+                return None;
+            }
+            events.encode()
+        };
         let directory = self.directory.clone();
-        let (ready, written) = mpsc::sync_channel(1);
-        if std::thread::Builder::new()
-            .spawn(move || {
-                let _ = ready.send(store_file(&directory, EVENT_LOG, &events, false).is_ok());
-            })
-            .is_err()
-        {
-            return Some("unavailable");
-        }
-        Some(match written.recv_timeout(EVENT_WAIT) {
-            Ok(true) => "written",
-            Ok(false) | Err(mpsc::RecvTimeoutError::Disconnected) => "unavailable",
-            Err(mpsc::RecvTimeoutError::Timeout) => "pending",
-        })
+        // Dropping the set cancels queued work. The runtime owns any blocking
+        // write already in progress and gets a bounded shutdown window.
+        let mut writer = tokio::task::JoinSet::new();
+        writer.spawn_blocking(move || store_file(&directory, EVENT_LOG, &bytes, false));
+        Some(
+            match tokio::time::timeout(EVENT_WAIT, writer.join_next()).await {
+                Ok(Some(Ok(Ok(())))) => "written",
+                Ok(_) => "unavailable",
+                Err(_) => "pending",
+            },
+        )
     }
 }
 
@@ -305,12 +305,14 @@ fn submission_report(command: &'static str, receipt: &ControlOperationReceipt) -
 
 fn error_label(error: &Error) -> &'static str {
     match error {
-        Error::IdentityMismatch { .. } | Error::InvalidIdentity { .. } => "identity_mismatch",
+        Error::IdentityMismatch { .. } => "identity_mismatch",
         Error::Authentication { .. } | Error::AccessDenied { .. } => "authentication",
         Error::IncompatibleVersion { .. } => "incompatible_version",
-        Error::InvalidConfiguration { .. } | Error::InvalidEndpoint { .. } => "invalid_input",
+        Error::InvalidInput { .. } => "invalid_input",
         Error::UnsupportedTransport { .. } => "unsupported_transport",
-        Error::LocalIo { .. } => "receipt_storage",
+        Error::LocalIo { .. } | Error::CallbackFailed { .. } | Error::CallbackPanicked { .. } => {
+            "receipt_storage"
+        }
         Error::TlsCertificateRejected { .. } => "tls_certificate_rejected",
         Error::Timeout { .. } | Error::Transport { .. } => "transport",
         Error::MutationOutcomeUnknown { .. } => "mutation_outcome_unknown",
@@ -325,11 +327,14 @@ fn failure(report: &mut Value, label: &'static str, message: impl Into<String>) 
 
 fn complete_response_status(error: &Error) -> Option<u16> {
     match error {
-        Error::Authentication { status } => Some(*status),
-        Error::AccessDenied { response }
-        | Error::Http { response }
+        Error::Authentication { status, .. } => Some(*status),
+        Error::AccessDenied { response, .. }
+        | Error::Http { response, .. }
         | Error::Api { response, .. }
-        | Error::InvalidResponse { response, .. }
+        | Error::InvalidResponse {
+            response: Some(response),
+            ..
+        }
         | Error::LicenseRequired { response, .. } => Some(response.status()),
         Error::MutationOutcomeUnknown { source, .. } => complete_response_status(source),
         _ => None,
@@ -402,13 +407,15 @@ fn append_message(summary: &mut Value, extra: &str) {
 
 async fn submit(directory: PathBuf, input: Input) -> (u8, Value) {
     let mut summary = json!({"command": "submit", "submission": "not_submitted"});
-    let (patch, options) = match input
-        .patch()
-        .and_then(|patch| input.options().map(|options| (patch, options)))
-    {
+    let (patch, options) = match input.patch().and_then(|patch| {
+        input
+            .options()
+            .map(|options| (patch, options))
+            .map_err(|e| error_label(&e))
+    }) {
         Ok(request) => request,
         Err(error) => {
-            failure(&mut summary, error_label(&error), "No listener change was sent. Check the endpoint, bind address, and trust settings.");
+            failure(&mut summary, error, "No listener change was sent. Check the endpoint, bind address, and trust settings.");
             return (1, summary);
         }
     };
@@ -436,13 +443,15 @@ async fn submit(directory: PathBuf, input: Input) -> (u8, Value) {
         .admin()
         .execute_gui_listener_change(
             operation,
-            Some(&mut move |receipt| Box::pin(Arc::clone(&checkpoints).checkpoint(receipt))),
+            Some(verysync_sidecar::operation::CheckpointSink::new(
+                move |receipt| Box::pin(Arc::clone(&checkpoints).checkpoint(receipt)),
+            )),
         )
         .await;
     let result_saved = journal.save_result(&report.receipt).await;
     let mut summary = submission_report("submit", &report.receipt);
     summary["final_receipt_saved"] = json!(result_saved);
-    if let Some(event_log) = journal.finish_event_log() {
+    if let Some(event_log) = journal.finish_event_log().await {
         summary["event_log"] = json!(event_log);
     }
     match report.receipt.submission() {
@@ -617,13 +626,15 @@ async fn remove_device(directory: PathBuf, input: Input) -> (u8, Value) {
         .devices()
         .execute_removal(
             operation,
-            Some(&mut move |receipt| Box::pin(Arc::clone(&checkpoints).checkpoint(receipt))),
+            Some(verysync_sidecar::operation::CheckpointSink::new(
+                move |receipt| Box::pin(Arc::clone(&checkpoints).checkpoint(receipt)),
+            )),
         )
         .await;
     let saved = journal.save_result(&report.receipt).await;
     let mut summary = submission_report("remove-device", &report.receipt);
     summary["final_receipt_saved"] = json!(saved);
-    if let Some(event_log) = journal.finish_event_log() {
+    if let Some(event_log) = journal.finish_event_log().await {
         summary["event_log"] = json!(event_log);
     }
     if let ControlSubmission::Acknowledged { status } = report.receipt.submission() {
@@ -775,8 +786,7 @@ async fn observe_device(directory: &Path, input: Input) -> (u8, Value) {
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next();
     if mode.as_deref().and_then(|mode| mode.to_str()) == Some("--help") {
@@ -818,13 +828,25 @@ async fn main() -> ExitCode {
         );
         return ExitCode::FAILURE;
     };
-    let (code, summary) = match mode {
-        "submit" => submit(directory, input).await,
-        "observe" => observe(&directory, input).await,
-        "remove-device" => remove_device(directory, input).await,
-        _ => observe_device(&directory, input).await,
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("The recovery runtime could not start: {error}");
+            return ExitCode::FAILURE;
+        }
     };
+    let (code, summary) = runtime.block_on(async {
+        match mode {
+            "submit" => submit(directory, input).await,
+            "observe" => observe(&directory, input).await,
+            "remove-device" => remove_device(directory, input).await,
+            _ => observe_device(&directory, input).await,
+        }
+    });
     let _ = writeln!(io::stdout().lock(), "{summary}");
+    if summary.get("event_log").and_then(Value::as_str) == Some("pending") {
+        runtime.shutdown_timeout(EVENT_WAIT);
+    }
     ExitCode::from(code)
 }
 

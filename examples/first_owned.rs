@@ -29,7 +29,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err(USAGE.into());
     }
     let endpoint = ManagementEndpoint::http(url.to_str().ok_or("Use a UTF-8 loopback URL.")?)?;
-    let options = ManagedOptions::new(LocalProgram::new(program)?, state, endpoint)?;
+    let options = ManagedOptions::new(
+        LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(program)?),
+        verysync_sidecar::LocalAbsolutePath::parse(state)?,
+        verysync_sidecar::managed::ManagedBindTarget::LoopbackHttp {
+            endpoint: verysync_sidecar::managed::LoopbackEndpoint::new(endpoint)?,
+            local_api: verysync_sidecar::managed::HttpLocalApiPolicy::Preserve,
+        },
+    )?;
     let mut instance = ManagedInstance::start(options)
         .await
         .map_err(verysync_sidecar::Error::from)?;
@@ -38,7 +45,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         instance.process_id()
     );
     let report = instance
-        .shutdown(OperationOptions::new(Duration::from_secs(30)))
+        .shutdown(OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30))?,
+        ))
         .await?;
     println!("{report}");
     let Some(exit) = report.confirmed_exit() else {

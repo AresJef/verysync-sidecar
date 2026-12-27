@@ -44,19 +44,28 @@ fn require(value: bool, message: &'static str) -> TestResult {
 fn program(path: &Path) -> TestResult<LocalProgram> {
     let expected = std::env::var("VERYSYNC_TEST_BINARY_SHA256")?;
     let digest = fixture_env::decode_sha256(&expected)?;
-    Ok(LocalProgram::new(path)?.expected_sha256(digest))
+    Ok(
+        LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(path)?)
+            .expected_sha256(digest),
+    )
 }
 
 fn settings(binary: &Path, state: &Path) -> TestResult<ManagedOptions> {
     #[cfg(unix)]
-    let endpoint = ManagementEndpoint::unix_socket(state.join("gui.sock"))?;
+    let endpoint = ManagementEndpoint::unix_socket(
+        verysync_sidecar::LocalAbsolutePath::parse(state.join("gui.sock")).unwrap(),
+    )?;
     #[cfg(windows)]
     let endpoint = {
         let listener = crate::test_net::bind_loopback_excluding_default()?;
         ManagementEndpoint::http(&format!("http://{}/", listener.local_addr()?))?
     };
-    Ok(ManagedOptions::new(program(binary)?, state, endpoint)?
-        .startup_timeout(Duration::from_secs(25))?)
+    Ok(ManagedOptions::new(
+        program(binary)?,
+        verysync_sidecar::LocalAbsolutePath::parse(state).unwrap(),
+        crate::test_net::managed_bind_target(state, &endpoint)?,
+    )?
+    .startup_timeout(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(25)).unwrap()))
 }
 
 fn identity_files(state: &Path) -> TestResult<Vec<Vec<u8>>> {
@@ -236,7 +245,9 @@ async fn run_test_host() -> TestResult {
         std::process::exit(23);
     }
     if input.trim() == "force" {
-        let exit = instance.force_stop(Duration::from_secs(10)).await?;
+        let exit = instance
+            .force_stop(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap())
+            .await?;
         require(
             exit.tree_stopped && exit.forced,
             "persistent explicit force did not observe tree exit",
@@ -760,7 +771,7 @@ async fn exercise(mode: &'static str) -> TestResult {
     }
     canary
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
@@ -936,7 +947,7 @@ async fn persistent_exercise(mode: &'static str) -> TestResult {
             let mut retry=ManagedInstance::start(settings(&binary,&state)?).await?;
             require(Some(retry.client().instance().device_id.as_str())==ready["identity"].as_str(),"retry after persistent force changed identity")?;
             require(identity_files(&state)?==identity,"persistent force retry changed identity files")?;
-            let exit=retry.shutdown(verysync_sidecar::OperationOptions::new(Duration::from_secs(10))).await.and_then(crate::lifecycle::confirmed_exit)?;
+            let exit=retry.shutdown(verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap())).await.and_then(crate::lifecycle::confirmed_exit)?;
             require(exit.tree_stopped&&!exit.forced,"retry after force did not normally exit")?;
             processes_gone(&binary).await?;
             println!("public persistent force evidence: {}",json!({"actual_ready_core_observed":true,"explicit_force_selected":true,
@@ -952,15 +963,15 @@ async fn persistent_exercise(mode: &'static str) -> TestResult {
         let config_sha=Sha256::digest(std::fs::read(state.join("setting.dat"))?);
         let sample=Sha256::digest(std::fs::read(state.join("retained.bin"))?);
         #[cfg(unix)]
-        let endpoint=ManagementEndpoint::unix_socket(state.join("gui.sock"))?;
+        let endpoint=ManagementEndpoint::unix_socket(verysync_sidecar::LocalAbsolutePath::parse(state.join("gui.sock")).unwrap())?;
         #[cfg(windows)]
         let endpoint=ManagementEndpoint::http(ready["management_http"].as_str().ok_or("persistent HTTP address missing")?)?;
-        let retained=ManagedOptions::new(program(&binary)?,&state,endpoint.clone())?;
+        let retained=ManagedOptions::new(program(&binary)?,verysync_sidecar::LocalAbsolutePath::parse(&state).unwrap(),crate::test_net::managed_bind_target(&state, &endpoint)?)?;
         // A nonexistent program proves reconnection never executes or inspects it.
-        let read_only=ManagedOptions::new(LocalProgram::new(root.join("not-executed"))?,&state,endpoint)?;
+        let read_only=ManagedOptions::new(LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(root.join("not-executed"))?),verysync_sidecar::LocalAbsolutePath::parse(&state).unwrap(),crate::test_net::managed_bind_target(&state, &endpoint)?)?;
         let listener=crate::test_net::bind_loopback_excluding_default()?;
-        let wrong=ManagedOptions::new(LocalProgram::new(root.join("not-executed"))?,&state,ManagementEndpoint::http(&format!("http://{}/",listener.local_addr()?))?)?;
-        require(matches!(wrong.connect_existing().await,Err(verysync_sidecar::Error::InvalidConfiguration{..})),"wrong saved endpoint was not rejected before connection")?;
+        let wrong=ManagedOptions::new(LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(root.join("not-executed"))?),verysync_sidecar::LocalAbsolutePath::parse(&state).unwrap(),verysync_sidecar::managed::ManagedBindTarget::LoopbackHttp {endpoint:verysync_sidecar::managed::LoopbackEndpoint::new(ManagementEndpoint::http(&format!("http://{}/",listener.local_addr()?))?).unwrap(),local_api:verysync_sidecar::managed::HttpLocalApiPolicy::Preserve})?;
+        require(matches!(wrong.connect_existing().await,Err(verysync_sidecar::Error::InvalidInput { .. })),"wrong saved endpoint was not rejected before connection")?;
         listener.set_nonblocking(true)?;
         require(matches!(listener.accept(),Err(error) if error.kind()==std::io::ErrorKind::WouldBlock),"wrong endpoint received a credential-bearing request")?;
         drop(listener);
@@ -974,7 +985,7 @@ async fn persistent_exercise(mode: &'static str) -> TestResult {
         require(identity_files(&state)?==identity&&Sha256::digest(std::fs::read(state.join("retained.bin"))?)==sample,"persistent identity or sample changed")?;
         let request=match connected.admin().request_shutdown().await {
             Ok(())=>"acknowledged",
-            Err(verysync_sidecar::Error::MutationOutcomeUnknown{..})=>"uncertain_response",
+            Err(verysync_sidecar::Error::MutationOutcomeUnknown { .. })=>"uncertain_response",
             Err(error)=>return Err(error.into()),
         };
         processes_gone(&binary).await?;
@@ -983,7 +994,7 @@ async fn persistent_exercise(mode: &'static str) -> TestResult {
         require(canary.client().system_status().await?.device_id==canary_id,"persistent lifecycle affected another instance")?;
         let mut retry=ManagedInstance::start(retained).await?;
         require(Some(retry.client().instance().device_id.as_str())==ready["identity"].as_str(),"explicit owned retry changed identity")?;
-        let exit=retry.shutdown(verysync_sidecar::OperationOptions::new(Duration::from_secs(10))).await.and_then(crate::lifecycle::confirmed_exit)?;
+        let exit=retry.shutdown(verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap())).await.and_then(crate::lifecycle::confirmed_exit)?;
         require(exit.tree_stopped&&!exit.forced&&exit.code==Some(0),"explicit owned retry did not normally end")?;
         processes_gone(&binary).await?;
         println!("public persistent core evidence: {}",json!({"case":mode,"actual_core_observed":true,"actual_caller_exit_observed":true,
@@ -1011,7 +1022,7 @@ async fn persistent_exercise(mode: &'static str) -> TestResult {
     }
     canary
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;

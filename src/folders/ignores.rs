@@ -12,17 +12,37 @@ pub struct IgnorePatterns(Vec<String>);
 impl IgnorePatterns {
     /// Retain at most 4096 lines and 256 KiB of UTF-8 content. Empty is an
     /// explicit replacement with no patterns, distinct from restoring defaults.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if an entry cannot be represented as one ignore line. Returns
+    /// `LimitExceeded` when input exceeds its size budget.
     pub fn new(patterns: Vec<String>) -> Result<Self> {
-        let bytes = patterns
-            .iter()
-            .try_fold(0usize, |n, s| n.checked_add(s.len()));
-        if patterns.len() > 4096
-            || bytes.is_none_or(|n| n > 262_144)
-            || patterns.iter().any(|s| s.contains(['\0', '\r', '\n']))
-        {
-            return Err(Error::InvalidConfiguration {
-                reason: "ignore patterns exceed SDK bounds or contain embedded line terminators",
+        let context = || crate::error::context!("IgnorePatterns::new", Validate, Some("patterns"));
+        if patterns.len() > 4096 {
+            return Err(Error::LimitExceeded {
+                resource: crate::LimitResource::InputItems,
+                limit: 4096,
+                context: context(),
             });
+        }
+        let mut bytes = 0usize;
+        for line in &patterns {
+            bytes = bytes.saturating_add(line.len());
+            if bytes > 262_144 {
+                return Err(Error::LimitExceeded {
+                    resource: crate::LimitResource::InputBytes,
+                    limit: 262_144,
+                    context: context(),
+                });
+            }
+            if line.contains(['\0', '\r', '\n']) {
+                return Err(Error::InvalidInput {
+                    reason: "ignore pattern contains an embedded line terminator or NUL",
+                    issue: crate::InputIssue::Format,
+                    context: context(),
+                });
+            }
         }
         Ok(Self(patterns))
     }
@@ -136,7 +156,7 @@ pub struct IgnoreWorkflowReport {
     /// Transport evidence for the optional change.
     pub write: crate::ManagementWriteEvidence,
     /// Original response or failure. An empty value means no change was needed.
-    pub original: crate::Result<Option<crate::ResponseDiagnostic>>,
+    pub original: crate::Result<Option<crate::ResponseReceipt>>,
     /// Current folder rules or the current template, when available.
     pub current: Option<IgnoreReadback>,
     /// Whether the specific ordered rules or accepted native defaults match.

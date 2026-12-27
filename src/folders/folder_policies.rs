@@ -123,13 +123,22 @@ pub struct ExtendedAttributeRule {
 }
 impl ExtendedAttributeRule {
     /// Retain a nonempty bounded native pattern and its explicit permit flag.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for empty patterns or controls and `LimitExceeded` above 4,096
+    /// bytes.
     pub fn new(pattern: impl Into<String>, permit: bool) -> Result<Self> {
         let value = Self {
             pattern: pattern.into(),
             permit,
             extra: BTreeMap::new(),
         };
-        value.validate()?;
+        value.validate(crate::error::context!(
+            "ExtendedAttributeRule::new",
+            Validate,
+            Some("pattern")
+        ))?;
         Ok(value)
     }
     /// Explicitly inspect the exact target pattern.
@@ -140,13 +149,18 @@ impl ExtendedAttributeRule {
     pub fn permits(&self) -> bool {
         self.permit
     }
-    fn validate(&self) -> Result<()> {
-        if self.pattern.is_empty()
-            || self.pattern.len() > 4096
-            || self.pattern.chars().any(char::is_control)
-        {
-            return Err(invalid(
-                "extended-attribute pattern exceeds its text bounds",
+    fn validate(&self, context: crate::ErrorContext) -> Result<()> {
+        if self.pattern.len() > 4096 {
+            return Err(Error::LimitExceeded {
+                resource: crate::LimitResource::InputBytes,
+                limit: 4096,
+                context,
+            });
+        }
+        if self.pattern.is_empty() || self.pattern.chars().any(char::is_control) {
+            return Err(Error::invalid_input(
+                "attribute patterns must be nonempty and free of control characters",
+                context,
             ));
         }
         Ok(())
@@ -174,6 +188,11 @@ pub struct ExtendedAttributeFilter {
 impl ExtendedAttributeFilter {
     /// Choose 0..=512 ordered rules and native byte-size selectors. Zero values
     /// retain native interpretation; the SDK does not reserve memory or space.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for an invalid rule or size selector and
+    /// `LimitExceeded` for more than 512 rules or a pattern over 4,096 bytes.
     pub fn new(
         entries: Vec<ExtendedAttributeRule>,
         max_single_entry_size: u32,
@@ -201,16 +220,38 @@ impl ExtendedAttributeFilter {
         self.max_total_size
     }
     pub(crate) fn validate(&self) -> Result<()> {
-        if self.entries.len() > 512
-            || self.max_single_entry_size > i32::MAX as u32
-            || self.max_total_size > i32::MAX as u32
-        {
-            return Err(invalid(
-                "extended-attribute filter exceeds its explicit bounds",
-            ));
+        let entries =
+            || crate::error::context!("ExtendedAttributeFilter::new", Validate, Some("entries"));
+        if self.entries.len() > 512 {
+            return Err(Error::LimitExceeded {
+                resource: crate::LimitResource::InputItems,
+                limit: 512,
+                context: entries(),
+            });
         }
-        for rule in &self.entries {
-            rule.validate()?;
+        if self.max_single_entry_size > i32::MAX as u32 || self.max_total_size > i32::MAX as u32 {
+            return Err(Error::InvalidInput {
+                reason: "attribute size exceeds the signed native range",
+                issue: crate::InputIssue::OutOfRange,
+                context: if self.max_single_entry_size > i32::MAX as u32 {
+                    crate::error::context!(
+                        "ExtendedAttributeFilter::new",
+                        Validate,
+                        Some("max_single_entry_size")
+                    )
+                } else {
+                    crate::error::context!(
+                        "ExtendedAttributeFilter::new",
+                        Validate,
+                        Some("max_total_size")
+                    )
+                },
+            });
+        }
+        for (index, rule) in self.entries.iter().enumerate() {
+            rule.validate(entries()).map_err(|error| {
+                crate::core::validation_at(error, entries().detail(Some("pattern"), Some(index)))
+            })?;
         }
         Ok(())
     }
@@ -224,6 +265,79 @@ impl fmt::Debug for ExtendedAttributeFilter {
             .finish_non_exhaustive()
     }
 }
-fn invalid(reason: &'static str) -> Error {
-    Error::InvalidConfiguration { reason }
+impl ExtendedAttributeFilter {
+    pub(crate) fn validate_for_write(&self) -> Result<()> {
+        if !self.extra.is_empty() || self.entries.iter().any(|rule| !rule.extra.is_empty()) {
+            return Err(Error::invalid_input(
+                "unknown extended attribute fields cannot be written",
+                crate::error::context!(
+                    "FolderAdvancedPatch::validate",
+                    Validate,
+                    Some("extended_attribute_filter")
+                ),
+            ));
+        }
+        crate::internal::validate::patch_array(self.entries.len(), false)
+            .map_err(super::folder_error(crate::LimitResource::InputItems))?;
+        for rule in &self.entries {
+            crate::internal::validate::patch_text(rule.pattern())
+                .map_err(super::folder_error(crate::LimitResource::InputBytes))?;
+        }
+        self.validate()
+    }
+}
+
+#[test]
+fn attribute_limits_and_native_ranges_identify_the_rejected_argument() -> Result<()> {
+    let error = ExtendedAttributeRule::new("x".repeat(4097), true).unwrap_err();
+    assert!(matches!(
+        error,
+        Error::LimitExceeded {
+            resource: crate::LimitResource::InputBytes,
+            limit: 4096,
+            ..
+        }
+    ));
+    assert_eq!(error.location().entry(), "ExtendedAttributeRule::new");
+    assert_eq!(error.location().parameter(), Some("pattern"));
+    for pattern in ["", "a\n"] {
+        let error = ExtendedAttributeRule::new(pattern, true).unwrap_err();
+        assert!(matches!(
+            error,
+            Error::InvalidInput {
+                issue: crate::InputIssue::Format,
+                ..
+            }
+        ));
+        assert_eq!(error.location().entry(), "ExtendedAttributeRule::new");
+        assert_eq!(error.location().parameter(), Some("pattern"));
+    }
+    let rule = ExtendedAttributeRule::new("*", true)?;
+    let error = ExtendedAttributeFilter::new(vec![rule; 513], 0, 0).unwrap_err();
+    assert!(matches!(
+        error,
+        Error::LimitExceeded {
+            resource: crate::LimitResource::InputItems,
+            limit: 512,
+            ..
+        }
+    ));
+    assert_eq!(error.location().entry(), "ExtendedAttributeFilter::new");
+    assert_eq!(error.location().parameter(), Some("entries"));
+    for (single, total, argument) in [
+        (u32::MAX, 0, "max_single_entry_size"),
+        (0, u32::MAX, "max_total_size"),
+    ] {
+        let error = ExtendedAttributeFilter::new(Vec::new(), single, total).unwrap_err();
+        assert!(matches!(
+            error,
+            Error::InvalidInput {
+                issue: crate::InputIssue::OutOfRange,
+                ..
+            }
+        ));
+        assert_eq!(error.location().entry(), "ExtendedAttributeFilter::new");
+        assert_eq!(error.location().parameter(), Some(argument));
+    }
+    Ok(())
 }

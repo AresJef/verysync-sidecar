@@ -1,6 +1,8 @@
 //! Immutable program generations with a cross-process preparation lock and atomic index.
 
+use super::transfer_staging::InventoryLimit;
 use super::{native, PROGRAM_CACHE_MARKER};
+use crate::internal::worker_pool::{self, Admission, WorkerError};
 use crate::internal::{fs_safe, hex_digest::encode_lower as hex};
 use crate::operation_options::remaining_until;
 use crate::{DownloadOptions, Error, LocalProgram, OfficialProgram, Result};
@@ -16,11 +18,12 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::oneshot;
-use url::Url;
 
-mod inventory;
-pub use inventory::{CacheGeneration, CacheGenerationRole, CacheInventory, CacheProgramReference};
+pub(crate) mod inventory;
+pub use inventory::{
+    CacheGeneration, CacheGenerationRole, CacheInventory, CacheProgramReference, CachePruneOptions,
+    CachePruneReport,
+};
 
 const RESOLVE: &str = "resolve fixed program cache";
 const GENERATION_RECORD: &str = "generation.json";
@@ -64,15 +67,64 @@ impl CachedProgram {
     }
 }
 
+/// Optional positive byte and count limits for cache admission.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct CacheQuota {
+    max_total_bytes: Option<u64>,
+    max_generations: Option<usize>,
+}
+impl CacheQuota {
+    /// Leave either limit unset to disable that constraint.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if a supplied byte or generation limit is zero.
+    pub fn new(max_total_bytes: Option<u64>, max_generations: Option<usize>) -> Result<Self> {
+        if max_total_bytes == Some(0) || max_generations == Some(0) {
+            let context = if max_total_bytes == Some(0) {
+                crate::error::context!("CacheQuota::new", Validate, Some("max_total_bytes"))
+            } else {
+                crate::error::context!("CacheQuota::new", Validate, Some("max_generations"))
+            };
+            return Err(crate::Error::InvalidInput {
+                reason: "cache quotas must be positive",
+                issue: crate::InputIssue::OutOfRange,
+                context,
+            });
+        }
+        Ok(Self {
+            max_total_bytes,
+            max_generations,
+        })
+    }
+    /// Whether at least one limit is active.
+    pub fn enabled(self) -> bool {
+        self.max_total_bytes.is_some() || self.max_generations.is_some()
+    }
+}
+
+/// Opt-in cleanup policy for cache admission.
+#[derive(Clone, Copy, Default, Debug)]
+#[non_exhaustive]
+pub enum CacheAutoCleanup {
+    /// Keep existing entries.
+    #[default]
+    Disabled,
+    /// Reclaim only eligible entries under the conservative policy.
+    Conservative,
+}
+
 /// Explicit cache root. Construction performs no filesystem, network or engine I/O.
 /// Existing nonempty unmarked caller directories are never adopted. Old immutable generations
 /// are retained, including programs used by a persistent core after its caller exits.
 #[derive(Clone)]
 pub struct ProgramCache {
     root: PathBuf,
-    source: Option<Url>,
-    fallbacks: Vec<Url>,
+    source: Option<crate::releases::DownloadSourceUrl>,
+    fallbacks: Vec<crate::releases::DownloadSourceUrl>,
     timeout: Duration,
+    quota: CacheQuota,
+    cleanup: CacheAutoCleanup,
 }
 impl std::fmt::Debug for ProgramCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -82,18 +134,44 @@ impl std::fmt::Debug for ProgramCache {
     }
 }
 impl ProgramCache {
+    /// Set the cache admission quota.
+    pub fn quota(mut self, quota: CacheQuota) -> Self {
+        self.quota = quota;
+        self
+    }
+    /// Select the opt-in cleanup policy.
+    pub fn auto_cleanup(mut self, cleanup: CacheAutoCleanup) -> Self {
+        self.cleanup = cleanup;
+        self
+    }
+
     /// Select verified fallback mirrors for permitted cache misses.
-    pub fn fallback_sources(mut self, sources: impl IntoIterator<Item = Url>) -> Result<Self> {
-        self.fallbacks = sources.into_iter().collect();
-        for url in &self.fallbacks {
-            crate::internal::http::validate_source(url)?;
-        }
+    ///
+    /// # Errors
+    ///
+    /// Returns `LimitExceeded` for more than 16 fallback sources.
+    pub fn fallback_sources(
+        mut self,
+        sources: impl IntoIterator<Item = crate::releases::DownloadSourceUrl>,
+    ) -> Result<Self> {
+        self.fallbacks = super::download::fallback_sources(
+            sources,
+            crate::error::context!("ProgramCache::fallback_sources", Validate, Some("sources")),
+        )?;
         Ok(self)
     }
 
     /// Select a new, empty private, or already library-marked absolute root.
-    pub fn new(root: impl Into<PathBuf>) -> Result<Self> {
-        let root = root.into();
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the cache root lacks a directory name or contains a forbidden
+    /// component.
+    pub fn new(root: crate::LocalAbsolutePath) -> Result<Self> {
+        #[cfg(unix)]
+        let root = native::directory_leaf(root.as_path()).to_owned();
+        #[cfg(windows)]
+        let root = root.into_path_buf();
         if !root.is_absolute()
             || root.file_name().is_none()
             || root
@@ -101,73 +179,115 @@ impl ProgramCache {
                 .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
             || root.as_os_str().as_encoded_bytes().contains(&0)
         {
-            return Err(rejected(
-                "cache root must be an absolute native directory without dot components or NUL",
-            ));
+            return Err(Error::InvalidInput {
+                reason:
+                    "cache root must be an absolute native directory without dot components or NUL",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!("ProgramCache::new", Validate, Some("root")),
+            });
         }
         Ok(Self {
             root,
             source: None,
             fallbacks: Vec::new(),
             timeout: Duration::from_secs(300),
+            quota: CacheQuota::default(),
+            cleanup: CacheAutoCleanup::default(),
         })
     }
     /// Bound lock waiting, validation, optional transfer and index commit together.
-    pub fn timeout(mut self, timeout: Duration) -> Result<Self> {
-        if timeout.is_zero() || Instant::now().checked_add(timeout).is_none() {
-            return Err(rejected("cache deadline must be finite and nonzero"));
-        }
-        self.timeout = timeout;
-        Ok(self)
+    pub fn timeout(mut self, timeout: crate::NonZeroTimeout) -> Self {
+        self.timeout = timeout.as_duration();
+        self
     }
     /// Explicit mirror for the selected asset, retaining its fixed archive SHA/size.
     /// Uses the same HTTPS/literal-loopback and credential restrictions as preparation.
-    pub fn source_url(mut self, source: Url) -> Result<Self> {
-        crate::internal::http::validate_source(&source)?;
+    pub fn source_url(mut self, source: crate::releases::DownloadSourceUrl) -> Self {
         self.source = Some(source);
-        Ok(self)
+        self
     }
     /// Resolve and rehash an exact fixed asset; no latest-version fallback or engine execution.
     /// Cancelling this future requests cleanup; a commit racing cancellation can leave
     /// a complete verified cache entry, which a later offline resolve can reconcile.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CacheMiss` when offline and no matching entry exists. Verification, quota and
+    /// filesystem failures also prevent resolution.
     pub async fn resolve(
         &self,
         asset: OfficialProgram,
         policy: CachePolicy,
     ) -> Result<CachedProgram> {
-        tokio::runtime::Handle::try_current()
-            .map_err(|_| rejected("cache resolution requires Tokio I/O and timers"))?;
-        let deadline = Instant::now()
-            .checked_add(self.timeout)
-            .ok_or_else(|| rejected("invalid cache deadline"))?;
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let _cancel = Cancel(cancelled.clone());
-        let cache = self.clone();
-        tokio::time::timeout(self.timeout, async move {
-            let lookup_asset = asset.clone();
-            let lookup_cancel = cancelled.clone();
-            let lookup =
-                owner(move || lookup(&cache.root, &lookup_asset, policy, lookup_cancel, deadline))
-                    .await?;
-            let lease = match lookup {
-                Lookup::Hit(program) => return Ok(*program),
-                Lookup::Prepare(lease) => lease,
-            };
-            check(&cancelled, deadline)?;
-            let generation = format!("generation-{}", random_id()?);
-            let destination = lease.directory.join(&generation);
-            let mut options = DownloadOptions::new(asset.clone(), &destination)?
+        const ENTRY: crate::ErrorLocation =
+            crate::ErrorLocation::new("ProgramCache::resolve", None);
+        crate::error::request_scope(&ENTRY, async move {
+            crate::error::require_runtime(crate::error::context!(
+                "ProgramCache::resolve",
+                Preflight
+            ))?;
+            let deadline = Instant::now()
+                .checked_add(self.timeout)
+                .ok_or_else(|| rejected("invalid cache deadline"))?;
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let _cancel = Cancel(cancelled.clone());
+            let cache = self.clone();
+            tokio::time::timeout(self.timeout, async move {
+                let lookup_asset = asset.clone();
+                let lookup_cancel = cancelled.clone();
+                let lookup = worker_pool::admit(deadline.into(), move || {
+                    let attempt = super::blocking_work(&ENTRY, || {
+                        lookup(
+                            &cache,
+                            &lookup_asset,
+                            policy,
+                            lookup_cancel.clone(),
+                            deadline,
+                        )
+                    });
+                    Ok(match attempt() {
+                        Ok(Lookup::Busy) => Admission::BusyLock,
+                        result => Admission::Acquired(result),
+                    })
+                })
+                .await
+                .map_err(worker_error)?
+                .map_err(|e| io("admit cache lookup", e))??;
+                let lease = match lookup {
+                    Lookup::Busy => return Err(rejected("cache admission was interrupted")),
+                    Lookup::Hit(program) => return Ok(*program),
+                    Lookup::Prepare(lease) => lease,
+                };
+                check(&cancelled, deadline)?;
+                let generation = format!("generation-{}", random_id()?);
+                let destination = lease.directory.join(format!("preparing-{}", random_id()?));
+                let mut options = DownloadOptions::new(
+                    asset.clone(),
+                    crate::LocalAbsolutePath::new(destination)?,
+                )?
                 .fallback_sources(self.fallbacks.clone())?
                 .cache_lease(lease.clone());
-            if let Some(source) = &self.source {
-                options = options.source_url(source.clone())?;
-            }
-            let remaining = remaining_until(deadline.into(), RESOLVE)?;
-            let prepared = options.timeout(remaining)?.prepare().await?;
-            owner(move || commit(lease, generation, prepared, &cancelled, deadline)).await
+                if let Some(source) = &self.source {
+                    options = options.source_url(source.clone());
+                }
+                let remaining = remaining_until(deadline.into(), RESOLVE)?;
+                let prepared = options
+                    .timeout(crate::NonZeroTimeout::new(remaining)?)
+                    .prepare_at(&ENTRY)
+                    .await?;
+                owner(&ENTRY, deadline, move || {
+                    commit(lease, generation, prepared, &cancelled, deadline)
+                })
+                .await
+            })
+            .await
+            .map_err(|_| Error::Timeout {
+                operation: RESOLVE,
+                source: None,
+                context: crate::error::context!("ProgramCache::resolve", Receive),
+            })?
         })
         .await
-        .map_err(|_| Error::Timeout { operation: RESOLVE })?
     }
 }
 
@@ -180,12 +300,15 @@ impl Drop for Cancel {
 
 pub(super) struct CacheLease {
     _lock: fs_safe::LockedFile,
+    _root_lock: Option<fs_safe::LockedFile>,
+    quota: CacheQuota,
     directory: PathBuf,
     index: PathBuf,
     _root_handle: File,
     _directory_handle: File,
 }
 enum Lookup {
+    Busy,
     Hit(Box<CachedProgram>),
     Prepare(Arc<CacheLease>),
 }
@@ -270,23 +393,34 @@ impl Selection {
 }
 
 fn lookup(
-    root: &Path,
+    cache: &ProgramCache,
     asset: &OfficialProgram,
     policy: CachePolicy,
     cancelled: Arc<AtomicBool>,
     deadline: Instant,
 ) -> Result<Lookup> {
     check(&cancelled, deadline)?;
+    let root = &cache.root;
     let marker = root.join(PROGRAM_CACHE_MARKER);
     let created = match fs::symlink_metadata(root) {
         Ok(metadata) => {
-            if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                return Err(rejected("cache root is not a regular directory"));
+            #[cfg(windows)]
+            let linked = {
+                use std::os::windows::fs::MetadataExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            };
+            #[cfg(unix)]
+            let linked = metadata.is_symlink();
+            if !metadata.is_dir() || linked {
+                return Err(root_safety(crate::SafetyRule::UnsafePath));
             }
             false
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && policy == CachePolicy::Offline => {
-            return Err(Error::CacheMiss)
+            return Err(Error::CacheMiss {
+                context: crate::error::context!("ProgramCache::resolve", Preflight),
+            })
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             match native::create_directory(root) {
@@ -297,18 +431,34 @@ fn lookup(
         }
         Err(e) => return Err(io("inspect cache root", e)),
     };
-    let root_handle = native::retain_private_directory(root)
-        .map_err(|_| rejected("cache root must be private and belong to the current user"))?;
-    if !marker.exists() {
+    let root_handle = native::retain_private_directory(root).map_err(|e| {
+        let denied = e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error().is_none();
+        let cause = io("verify private cache root", e);
+        if denied {
+            root_safety(crate::SafetyRule::Permissions).secondary(Some(cause))
+        } else {
+            cause
+        }
+    })?;
+    if !marker
+        .try_exists()
+        .map_err(|e| io("inspect cache marker", e))?
+    {
         if policy == CachePolicy::Offline {
-            return Err(Error::CacheMiss);
+            return Err(Error::CacheMiss {
+                context: crate::error::context!("ProgramCache::resolve", Preflight),
+            });
         }
         if !created
             && fs::read_dir(root)
                 .map_err(|e| io("inspect unmarked cache admission", e))?
                 .next()
+                .transpose()
+                .map_err(|e| io("inspect cache admission entry", e))?
                 .is_some()
-            && !marker.exists()
+            && !marker
+                .try_exists()
+                .map_err(|e| io("inspect cache marker", e))?
         {
             return Err(rejected("nonempty caller directory is not a library cache"));
         }
@@ -320,14 +470,45 @@ fn lookup(
             Err(e) => return Err(io("mark private cache root", e)),
         }
     }
-    let directory_handle = native::retain_private_directory(&marker)
-        .map_err(|_| rejected("cache marker must be a private regular directory"))?;
-    let key = Selection::new(asset).key(2).expect("complete selection");
+    let directory_handle = native::retain_private_directory(&marker).map_err(|e| {
+        access_error(
+            e,
+            "cache marker must be a private regular directory",
+            rejected,
+        )
+    })?;
+    if policy == CachePolicy::DownloadMissing
+        && !marker
+            .join("root.lock")
+            .try_exists()
+            .map_err(|e| io("inspect cache root lock", e))?
+    {
+        inventory::verify_indexes(&marker, &cancelled, deadline)?;
+    }
+    let controlled =
+        cache.quota.enabled() || matches!(cache.cleanup, CacheAutoCleanup::Conservative);
+    let root_lock = match lock_slot(&marker.join("root.lock"), policy, !controlled) {
+        Ok(Some(lock)) => Some(lock),
+        Ok(None) => return Ok(Lookup::Busy),
+        Err(Error::CacheMiss { .. }) if policy == CachePolicy::Offline => None,
+        Err(error) => return Err(error),
+    };
+    let key = Selection::new(asset)
+        .key(2)
+        .ok_or_else(|| rejected("incomplete cache selection"))?;
     let index = marker.join(format!("{key}.json"));
     let lock = marker.join(format!("{key}.lock"));
-    let file = match lock_slot(&lock, policy, &cancelled, deadline) {
-        Ok(file) => file,
-        Err(Error::CacheMiss) => {
+    if policy == CachePolicy::DownloadMissing
+        && !lock
+            .try_exists()
+            .map_err(|e| io("inspect cache slot lock", e))?
+    {
+        inventory::verify_indexes(&marker, &cancelled, deadline)?;
+    }
+    let file = match lock_slot(&lock, policy, false) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Ok(Lookup::Busy),
+        Err(Error::CacheMiss { .. }) => {
             match fs::symlink_metadata(&index) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
                 Err(e) => return Err(io("inspect cache slot", e)),
@@ -339,6 +520,8 @@ fn lookup(
     };
     let lease = Arc::new(CacheLease {
         _lock: file,
+        _root_lock: root_lock,
+        quota: cache.quota,
         directory: marker,
         index,
         _root_handle: root_handle,
@@ -353,13 +536,14 @@ fn lookup(
         deadline,
     ) {
         Ok(program) => return Ok(Lookup::Hit(Box::new(program))),
-        Err(Error::CacheMiss) => legacy_hit(&lease.directory, asset, &cancelled, deadline),
+        Err(Error::CacheMiss { .. }) => legacy_hit(&lease.directory, asset, &cancelled, deadline),
         Err(error) => Err(error),
     };
     match result {
-        Err(Error::CacheMiss | Error::CacheCorrupt { .. })
+        Err(Error::CacheMiss { .. } | Error::InvalidArtifact { .. })
             if policy == CachePolicy::DownloadMissing =>
         {
+            inventory::admit(cache, asset, &cancelled, deadline)?;
             Ok(Lookup::Prepare(lease))
         }
         other => other,
@@ -368,25 +552,38 @@ fn lookup(
 fn lock_slot(
     lock: &Path,
     policy: CachePolicy,
-    cancelled: &AtomicBool,
-    deadline: Instant,
-) -> Result<fs_safe::LockedFile> {
+    shared: bool,
+) -> Result<Option<fs_safe::LockedFile>> {
     let file = native::open_private(lock, policy == CachePolicy::Offline).map_err(|e| {
         if policy == CachePolicy::Offline && e.kind() == std::io::ErrorKind::NotFound {
-            Error::CacheMiss
+            Error::CacheMiss {
+                context: crate::error::context!("ProgramCache::resolve", Preflight),
+            }
         } else {
             io("open cache preparation lock", e)
         }
     })?;
-    loop {
-        check(cancelled, deadline)?;
-        match fs_safe::try_lock_exclusive(&file) {
-            Ok(()) => break,
-            Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
-            Err(e) => return Err(io("lock cache preparation", e.into())),
-        }
+    lock_file(file, shared)
+}
+
+fn lock_file(file: fs::File, shared: bool) -> Result<Option<fs_safe::LockedFile>> {
+    if native::observed_file_stamp(&file)
+        .map_err(|e| io("inspect cache lock", e))?
+        .links
+        != 1
+    {
+        return Err(rejected("cache lock has extra links"));
     }
-    Ok(fs_safe::LockedFile::from_locked(file))
+    let result = if shared {
+        fs_safe::LockedFile::shared(file)
+    } else {
+        fs_safe::LockedFile::exclusive(file)
+    };
+    match result {
+        Ok(guard) => Ok(Some(guard)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(e)) => Err(io("lock cache preparation", e)),
+    }
 }
 
 fn legacy_hit(
@@ -402,15 +599,19 @@ fn legacy_hit(
             .count()
             != 1
     {
-        return Err(Error::CacheMiss);
+        return Err(Error::CacheMiss {
+            context: crate::error::context!("ProgramCache::resolve", Preflight),
+        });
     }
     let key = hex(&asset.archive_sha256());
-    let _lock = lock_slot(
+    let Some(_lock) = lock_slot(
         &directory.join(format!("{key}.lock")),
         CachePolicy::Offline,
-        cancelled,
-        deadline,
-    )?;
+        false,
+    )?
+    else {
+        return Ok(Lookup::Busy);
+    };
     let program = read_index(
         directory,
         &directory.join(format!("{key}.json")),
@@ -431,18 +632,28 @@ fn read_index(
 ) -> Result<CachedProgram> {
     let file = match native::open_private(path, true) {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Error::CacheMiss),
-        Err(_) => return Err(corrupt("index is not a private regular file")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Error::CacheMiss {
+                context: crate::error::context!("ProgramCache::resolve", Preflight),
+            })
+        }
+        Err(e) => {
+            return Err(access_error(
+                e,
+                "index is not a private regular file",
+                corrupt,
+            ))
+        }
     };
     let mut bytes = Vec::new();
     file.take(16 * 1024 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| corrupt("cannot read index"))?;
+        .map_err(|e| io("cannot read index", e))?;
     if bytes.len() > 16 * 1024 {
         return Err(corrupt("index exceeds its size bound"));
     }
-    let index: Index =
-        serde_json::from_slice(&bytes).map_err(|_| corrupt("invalid index schema"))?;
+    let index: Index = serde_json::from_slice(&bytes)
+        .map_err(|source| corruption_with_source("invalid index schema", source))?;
     let expected = if schema == 1 {
         Selection::legacy(asset)
     } else {
@@ -461,13 +672,13 @@ fn read_index(
     }
     let directory = directory.join(&index.generation);
     let _directory = native::retain_private_directory(&directory)
-        .map_err(|_| corrupt("generation directory is not private and regular"))?;
+        .map_err(|e| generation_error(e, "generation directory is not private and regular"))?;
     let path = directory.join(asset.executable_name());
     let mut file = native::open_private(&path, true)
-        .map_err(|_| corrupt("cached executable is not private and regular"))?;
+        .map_err(|e| generation_error(e, "cached executable is not private and regular"))?;
     let metadata = file
         .metadata()
-        .map_err(|_| corrupt("cannot inspect cached executable"))?;
+        .map_err(|e| io("cannot inspect cached executable", e))?;
     if metadata.len() != index.executable_bytes {
         return Err(corrupt("cached executable length changed"));
     }
@@ -484,7 +695,7 @@ fn read_index(
         check(cancelled, deadline)?;
         let n = file
             .read(&mut buffer)
-            .map_err(|_| corrupt("cannot read cached executable"))?;
+            .map_err(|e| io("cannot read cached executable", e))?;
         if n == 0 {
             break;
         }
@@ -494,7 +705,8 @@ fn read_index(
         return Err(corrupt("cached executable SHA-256 changed"));
     }
     Ok(CachedProgram {
-        program: LocalProgram::new(path)?.expected_sha256(index.executable_sha256),
+        program: LocalProgram::new(crate::LocalAbsolutePath::parse(path)?)
+            .expected_sha256(index.executable_sha256),
         asset: asset.clone(),
         status: CacheStatus::VerifiedHit,
     })
@@ -518,19 +730,48 @@ fn commit(
         executable_bytes: bytes,
         executable_sha256: prepared.executable_sha256(),
     };
-    let data =
-        serde_json::to_vec(&index).map_err(|_| corrupt("cannot serialize fixed cache index"))?;
+    let data = serde_json::to_vec(&index).map_err(|source| crate::Error::EncodingFailed {
+        source: crate::OpaqueError::new(source, crate::ErrorCategory::LocalSystem),
+        context: crate::error::context!("ProgramCache::resolve", Persist),
+    })?;
     // Keep provenance when the current index moves to a later generation.
     // The prepared generation remains disposable if either write fails.
     prepared
         .persist_cache_provenance(GENERATION_RECORD, &data)
         .map_err(|e| io("persist immutable cache provenance", e))?;
+    inventory::check_commit(
+        &lease,
+        prepared
+            .program()
+            .path()
+            .parent()
+            .ok_or_else(|| rejected("missing preparation directory"))?,
+        bytes,
+        data.len() as u64,
+        cancelled,
+        deadline,
+    )?;
+    check(cancelled, deadline)?;
+    prepared
+        .bind_generation(&lease.directory.join(&index.generation))
+        .map_err(|e| io("publish cache generation directory", e))?;
     let index_stage = fs_safe::PrivateStage::write(&lease.index, &data)
         .map_err(|e| io("stage complete cache index", e))?;
     check(cancelled, deadline)?;
-    prepared
-        .replace_in_cache_parent(index_stage, &lease.index)
-        .map_err(|e| io("commit complete cache index", e))?;
+    let staged = index_stage
+        .reopen()
+        .and_then(|f| native::observed_file_stamp(&f))
+        .map_err(|e| io("identify staged cache index", e))?;
+    if let Err(error) = prepared.replace_in_cache_parent(index_stage, &lease.index) {
+        // Restoring a Windows pin can fail after successful index replacement.
+        // Preserve the generation whenever publication cannot be excluded.
+        match fs_safe::open_private(&lease.index).and_then(|f| native::observed_file_stamp(&f)) {
+            Ok(current) if current.identity != staged.identity => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            _ => prepared.retain_in_cache(),
+        }
+        return Err(io("commit complete cache index", error));
+    }
     // Retain the generation without an intervening cancellation point.
     prepared.retain_in_cache();
     Ok(CachedProgram {
@@ -544,38 +785,114 @@ fn valid_generation(name: &str) -> bool {
         .is_some_and(|suffix| suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 fn random_id() -> Result<String> {
-    fs_safe::nonce().map_err(|_| rejected("native randomness unavailable"))
+    fs_safe::nonce().map_err(|e| io("create cache identifier", e))
 }
+fn generation_error(source: std::io::Error, operation: &'static str) -> Error {
+    if source.kind() == std::io::ErrorKind::NotFound {
+        corruption_with_source(
+            "the indexed generation directory or executable is missing",
+            source,
+        )
+    } else {
+        access_error(source, operation, corrupt)
+    }
+}
+
+fn access_error(
+    source: std::io::Error,
+    reason: &'static str,
+    invalid: fn(&'static str) -> Error,
+) -> Error {
+    if source.raw_os_error().is_some() {
+        io(reason, source)
+    } else {
+        match invalid(reason) {
+            Error::InvalidArtifact { .. } => corruption_with_source(reason, source),
+            other => other.secondary(Some(io(reason, source))),
+        }
+    }
+}
+fn corruption_with_source(
+    reason: &'static str,
+    source: impl std::error::Error + Send + Sync + 'static,
+) -> Error {
+    Error::InvalidArtifact {
+        reason,
+        kind: crate::ArtifactKind::Cache,
+        source: Some(crate::OpaqueError::new(
+            source,
+            crate::ErrorCategory::LocalSystem,
+        )),
+        context: crate::error::context!("ProgramCache::resolve", Verify),
+    }
+}
+fn root_safety(rule: crate::SafetyRule) -> Error {
+    Error::SafetyRejected {
+        rule,
+        context: crate::error::context!("ProgramCache::resolve", Preflight),
+    }
+}
+
 fn rejected(reason: &'static str) -> Error {
-    Error::CacheRejected { reason }
+    Error::PreconditionFailed {
+        reason,
+        condition: crate::Precondition::CacheState,
+        context: crate::error::context!("ProgramCache::resolve", Preflight),
+    }
 }
 fn corrupt(reason: &'static str) -> Error {
-    Error::CacheCorrupt { reason }
+    Error::InvalidArtifact {
+        reason,
+        source: None,
+        kind: crate::ArtifactKind::Cache,
+        context: crate::error::context!("ProgramCache::resolve", Verify),
+    }
 }
 fn io(operation: &'static str, source: std::io::Error) -> Error {
-    Error::LocalIo { operation, source }
+    Error::local_io(
+        operation,
+        source,
+        crate::error::context!("ProgramCache::resolve", Persist),
+    )
 }
 fn check(cancelled: &AtomicBool, deadline: Instant) -> Result<()> {
     if cancelled.load(Ordering::Acquire) {
-        return Err(rejected("cache resolution was cancelled"));
+        return Err(Error::Cancelled {
+            operation: RESOLVE,
+            context: crate::error::context!("ProgramCache::resolve", Persist),
+        });
     }
     if Instant::now() >= deadline {
-        return Err(Error::Timeout { operation: RESOLVE });
+        return Err(Error::Timeout {
+            operation: RESOLVE,
+            source: None,
+            context: crate::error::context!("ProgramCache::resolve", Receive),
+        });
     }
     Ok(())
 }
+fn worker_error(error: WorkerError) -> Error {
+    match error {
+        WorkerError::Timeout => Error::Timeout {
+            operation: RESOLVE,
+            source: None,
+            context: crate::error::context!("ProgramCache::resolve", Receive),
+        },
+        WorkerError::Spawn(e) => io("start cache file owner", e),
+        WorkerError::Closed | WorkerError::WorkerLost => Error::TaskFailed {
+            source: None,
+            context: crate::error::context!("ProgramCache::resolve", Persist),
+        },
+    }
+}
 async fn owner<T: Send + 'static>(
+    entry: &'static crate::ErrorLocation,
+    deadline: Instant,
     operation: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    let (tx, rx) = oneshot::channel();
-    std::thread::Builder::new()
-        .name("verysync-cache".into())
-        .spawn(move || {
-            let _ = tx.send(operation());
-        })
-        .map_err(|e| io("start cache file owner", e))?;
-    rx.await
-        .map_err(|_| rejected("cache owner ended without a result"))?
+    worker_pool::run(deadline.into(), super::blocking_work(entry, operation))
+        .await
+        .map_err(worker_error)?
 }
 
 #[cfg(all(test, windows))]
@@ -598,7 +915,7 @@ fn windows_system_creates_and_reopens_the_real_cache_lease() -> Result<()> {
         .ok_or_else(|| rejected("the native Windows test asset is unavailable"))?;
     for _ in 0..2 {
         let result = lookup(
-            &root,
+            &ProgramCache::new(crate::LocalAbsolutePath::parse(&root).unwrap())?,
             &asset,
             CachePolicy::DownloadMissing,
             Arc::new(AtomicBool::new(false)),
@@ -628,6 +945,29 @@ pub(super) mod selection_tests {
     use std::io::Write;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    fn cache_failure<T>(err: Error) -> T {
+        let code = err.io_error().map(|e| (e.kind(), e.raw_os_error()));
+        if let Error::LocalIo { operation, .. } = err {
+            panic!("{operation} {code:?}");
+        }
+        panic!("{:?} {code:?}", err.category());
+    }
+
+    fn variant(
+        spec: &PinnedProgramSpec,
+        url: crate::releases::DownloadSourceUrl,
+        bytes: u64,
+    ) -> PinnedProgramSpec {
+        PinnedProgramSpec::new(
+            spec.version().clone(),
+            spec.target(),
+            url,
+            bytes,
+            spec.archive_sha256().to_owned(),
+            spec.format(),
+            spec.executable_name().into(),
+        )
+    }
     fn two_member_archive(input: &Path) -> (Vec<u8>, PinnedProgramSpec) {
         let mut writer = rawzip::ZipArchiveWriter::new(File::create(input).unwrap());
         for marker in ['A', 'B'] {
@@ -649,20 +989,19 @@ pub(super) mod selection_tests {
         }
         writer.finish().unwrap();
         let bytes = fs::read(input).unwrap();
-        let spec = PinnedProgramSpec {
-            version: "v2.33.2".into(),
-            target: ProgramTarget::new(
+        let spec = PinnedProgramSpec::new(
+            crate::PinnedVersion::new("v2.33.2").unwrap(),
+            ProgramTarget::new(
                 ProgramOs::Linux,
                 ProgramArchitecture::Amd64,
                 BuildVariant::Standard,
             ),
-            url: "https://example.invalid/A.zip".parse().unwrap(),
-            archive_bytes: bytes.len() as u64,
-            archive_sha256: hex(&Sha256::digest(&bytes)),
-            format: ArchiveFormat::Zip,
-            executable_name: "verysync".into(),
-            binary_sha256: None,
-        };
+            "https://example.invalid/A.zip".parse().unwrap(),
+            bytes.len() as u64,
+            hex(&Sha256::digest(&bytes)),
+            ArchiveFormat::Zip,
+            "verysync".into(),
+        );
         (bytes, spec)
     }
 
@@ -692,16 +1031,21 @@ pub(super) mod selection_tests {
             let temp = tempfile::tempdir().unwrap();
             let (bytes, mut spec) = two_member_archive(&temp.path().join("input"));
             let a = OfficialProgram::from_pinned_manifest(spec.clone()).unwrap();
-            spec.url = "https://example.invalid/B.zip".parse().unwrap();
+            spec = variant(
+                &spec,
+                "https://example.invalid/B.zip".parse().unwrap(),
+                spec.archive_bytes(),
+            );
             let b = OfficialProgram::from_pinned_manifest(spec).unwrap();
             let listener = crate::internal::test_net::bind_loopback_excluding_default_async()
                 .await
                 .unwrap();
             let source = format!("http://{}/archive", listener.local_addr().unwrap());
-            let cache = ProgramCache::new(temp.path().join("cache"))
-                .unwrap()
-                .source_url(source.parse().unwrap())
-                .unwrap();
+            let cache = ProgramCache::new(
+                crate::LocalAbsolutePath::parse(temp.path().join("cache")).unwrap(),
+            )
+            .unwrap()
+            .source_url(source.parse().unwrap());
 
             // The worker signals readiness only after pinning the generation and parent.
             // Withhold B's response until A has committed under those independent pins.
@@ -715,14 +1059,17 @@ pub(super) mod selection_tests {
                 () = async { respond(request(&listener).await, &bytes).await } => (),
                 result = &mut first => panic!("A ended before its response: {result:?}"),
             }
-            assert_eq!(first.await.unwrap().status(), CacheStatus::Downloaded);
+            assert_eq!(
+                first.await.unwrap_or_else(cache_failure).status(),
+                CacheStatus::Downloaded
+            );
             if cancel {
                 drop(pending);
                 drop(paused);
                 // Reacquiring the slot waits for the cancelled worker to release its lease.
                 assert!(matches!(
                     cache.resolve(b, CachePolicy::Offline).await,
-                    Err(Error::CacheMiss)
+                    Err(Error::CacheMiss { .. })
                 ));
             } else {
                 respond(paused, &bytes).await;
@@ -739,16 +1086,23 @@ pub(super) mod selection_tests {
                     .status()
                     .unwrap()
                     .success());
-                let redirected = ProgramCache::new(&junction).unwrap();
+                let redirected =
+                    ProgramCache::new(crate::LocalAbsolutePath::parse(&junction).unwrap()).unwrap();
                 assert!(matches!(
                     redirected.resolve(a.clone(), CachePolicy::Offline).await,
-                    Err(Error::CacheRejected { .. })
+                    Err(Error::SafetyRejected {
+                        rule: crate::SafetyRule::UnsafePath,
+                        ..
+                    })
                 ));
                 fs::remove_dir(junction).unwrap();
             }
             let hit = cache.resolve(a, CachePolicy::Offline).await.unwrap();
             assert_eq!(fs::read(hit.program().path()).unwrap()[63], b'A');
-            let inventory = cache.inventory(Vec::new(), 32).await.unwrap();
+            let inventory = cache
+                .inventory(Vec::new(), crate::managed::InventoryLimit::new(32).unwrap())
+                .await
+                .unwrap();
             assert_eq!(inventory.generations.len(), if cancel { 1 } else { 2 });
         }
     }
@@ -759,26 +1113,33 @@ pub(super) mod selection_tests {
         let input = temp.path().join("input");
         let (bytes, mut spec) = two_member_archive(&input);
         let a = OfficialProgram::from_pinned_manifest(spec.clone()).unwrap();
-        spec.url = "https://example.invalid/B.zip".parse().unwrap();
+        spec = variant(
+            &spec,
+            "https://example.invalid/B.zip".parse().unwrap(),
+            spec.archive_bytes(),
+        );
         let b = OfficialProgram::from_pinned_manifest(spec.clone()).unwrap();
-        let direct =
-            DownloadOptions::from_local_archive(b.clone(), input, temp.path().join("direct"))
-                .unwrap()
-                .prepare()
-                .await
-                .unwrap();
+        let direct = crate::managed::LocalArchiveOptions::new(
+            b.clone(),
+            crate::LocalAbsolutePath::parse(input).unwrap(),
+            crate::LocalAbsolutePath::parse(temp.path().join("direct")).unwrap(),
+        )
+        .unwrap()
+        .prepare()
+        .await
+        .unwrap();
         assert_eq!(fs::read(direct.program().path()).unwrap()[63], b'B');
         let listener = crate::internal::test_net::bind_loopback_excluding_default_async()
             .await
             .unwrap();
-        let cache = ProgramCache::new(temp.path().join("cache"))
-            .unwrap()
-            .source_url(
-                format!("http://{}/archive", listener.local_addr().unwrap())
-                    .parse()
-                    .unwrap(),
-            )
-            .unwrap();
+        let cache =
+            ProgramCache::new(crate::LocalAbsolutePath::parse(temp.path().join("cache")).unwrap())
+                .unwrap()
+                .source_url(
+                    format!("http://{}/archive", listener.local_addr().unwrap())
+                        .parse()
+                        .unwrap(),
+                );
         let server = tokio::spawn(async move {
             for _ in 0..2 {
                 respond(request(&listener).await, &bytes).await;
@@ -787,33 +1148,39 @@ pub(super) mod selection_tests {
         for (asset, marker) in [(&a, b'A'), (&b, b'B')] {
             assert!(matches!(
                 cache.resolve(asset.clone(), CachePolicy::Offline).await,
-                Err(Error::CacheMiss)
+                Err(Error::CacheMiss { .. })
             ));
             let hit = cache
                 .resolve(asset.clone(), CachePolicy::DownloadMissing)
                 .await
-                .unwrap();
+                .unwrap_or_else(cache_failure);
             assert_eq!(hit.status(), CacheStatus::Downloaded);
             assert_eq!(fs::read(hit.program().path()).unwrap()[63], marker);
         }
         server.await.unwrap();
-        spec.url = "https://mirror-2.invalid/other/prefix/A.zip"
-            .parse()
-            .unwrap();
+        spec = variant(
+            &spec,
+            "https://mirror-2.invalid/other/prefix/A.zip"
+                .parse()
+                .unwrap(),
+            spec.archive_bytes(),
+        );
         let mirror = OfficialProgram::from_pinned_manifest(spec.clone()).unwrap();
         for (asset, marker) in [(a, b'A'), (b, b'B'), (mirror, b'A')] {
             let hit = cache.resolve(asset, CachePolicy::Offline).await.unwrap();
             assert_eq!(hit.status(), CacheStatus::VerifiedHit);
             assert_eq!(fs::read(hit.program().path()).unwrap()[63], marker);
         }
-        let inventory = cache.inventory(Vec::new(), 32).await.unwrap();
+        let inventory = cache
+            .inventory(Vec::new(), crate::managed::InventoryLimit::new(32).unwrap())
+            .await
+            .unwrap();
         assert_eq!(inventory.generations.len(), 2);
         assert!(inventory
             .generations
             .iter()
             .all(|generation| generation.role == CacheGenerationRole::Current));
-        let mut short = spec.clone();
-        short.archive_bytes = 1;
+        let short = variant(&spec, spec.url().clone(), 1);
         assert!(matches!(
             cache
                 .resolve(
@@ -821,9 +1188,9 @@ pub(super) mod selection_tests {
                     CachePolicy::Offline
                 )
                 .await,
-            Err(Error::CacheMiss)
+            Err(Error::CacheMiss { .. })
         ));
-        spec.binary_sha256 = Some("00".repeat(32));
+        spec = spec.with_binary_sha256("00".repeat(32));
         assert!(matches!(
             cache
                 .resolve(
@@ -831,8 +1198,273 @@ pub(super) mod selection_tests {
                     CachePolicy::Offline
                 )
                 .await,
-            Err(Error::CacheCorrupt { .. })
+            Err(Error::InvalidArtifact { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn missing_indexed_members_require_one_download_and_a_new_generation() {
+        let temp = tempfile::tempdir().unwrap();
+        let (bytes, spec) = two_member_archive(&temp.path().join("input"));
+        let asset = OfficialProgram::from_pinned_manifest(spec).unwrap();
+        let listener = crate::internal::test_net::bind_loopback_excluding_default_async()
+            .await
+            .unwrap();
+        let cache =
+            ProgramCache::new(crate::LocalAbsolutePath::parse(temp.path().join("cache")).unwrap())
+                .unwrap()
+                .source_url(
+                    format!("http://{}/archive", listener.local_addr().unwrap())
+                        .parse()
+                        .unwrap(),
+                );
+        let download = || async {
+            let (hit, ()) = tokio::try_join!(
+                cache.resolve(asset.clone(), CachePolicy::DownloadMissing),
+                async {
+                    respond(request(&listener).await, &bytes).await;
+                    Ok(())
+                }
+            )
+            .unwrap_or_else(cache_failure);
+            assert_eq!(hit.status(), CacheStatus::Downloaded);
+            hit.program().path().to_owned()
+        };
+        let mut current = download().await;
+        for remove_directory in [false, true] {
+            let old = current.parent().unwrap();
+            if remove_directory {
+                fs::remove_dir_all(old).unwrap();
+            } else {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&current, fs::Permissions::from_mode(0o000)).unwrap();
+                    // Privileged test runners can bypass mode bits. Force a native open error there too.
+                    let expected = match File::open(&current) {
+                        Err(error) => {
+                            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+                            libc::EACCES
+                        }
+                        Ok(_) => {
+                            fs::remove_file(&current).unwrap();
+                            std::os::unix::fs::symlink(&current, &current).unwrap();
+                            libc::ELOOP
+                        }
+                    };
+                    for policy in [CachePolicy::Offline, CachePolicy::DownloadMissing] {
+                        assert!(matches!(
+                            cache.resolve(asset.clone(), policy).await,
+                            Err(Error::LocalIo { source, .. }) if source.raw_os_error() == Some(expected)
+                        ));
+                    }
+                }
+                fs::remove_file(&current).unwrap();
+            }
+            let provenance = old.join(GENERATION_RECORD);
+            let original = (!remove_directory).then(|| fs::read(&provenance).unwrap());
+            assert!(matches!(
+                cache.resolve(asset.clone(), CachePolicy::Offline).await,
+                Err(Error::InvalidArtifact { .. })
+            ));
+            let invalid = cache.root.join(PROGRAM_CACHE_MARKER).join("invalid.json");
+            native::create_private(&invalid).unwrap();
+            assert!(
+                !cache
+                    .inventory(vec![], crate::managed::InventoryLimit::new(32).unwrap())
+                    .await
+                    .unwrap()
+                    .indexes_complete
+            );
+            assert!(matches!(
+                cache
+                    .resolve(asset.clone(), CachePolicy::DownloadMissing)
+                    .await,
+                Err(Error::LimitExceeded {
+                    resource: crate::LimitResource::InventoryEntries,
+                    ..
+                })
+            ));
+            fs::remove_file(invalid).unwrap();
+            let next = download().await;
+            assert_ne!(next.parent().unwrap(), old);
+            assert!(!current.exists());
+            if let Some(original) = original {
+                assert_eq!(fs::read(provenance).unwrap(), original);
+            } else {
+                assert!(!old.exists());
+            }
+            let hit = cache
+                .resolve(asset.clone(), CachePolicy::Offline)
+                .await
+                .unwrap();
+            assert_eq!(hit.status(), CacheStatus::VerifiedHit);
+            assert_eq!(hit.program().path(), next);
+            current = next;
+        }
+    }
+
+    #[tokio::test]
+    async fn seventeen_contenders_release_all_pool_permits_before_commit() {
+        let temp = tempfile::tempdir().unwrap();
+        let (bytes, spec) = two_member_archive(&temp.path().join("input"));
+        let asset = OfficialProgram::from_pinned_manifest(spec).unwrap();
+        let listener = crate::internal::test_net::bind_loopback_excluding_default_async()
+            .await
+            .unwrap();
+        let url: crate::releases::DownloadSourceUrl =
+            format!("http://{}/archive", listener.local_addr().unwrap())
+                .parse()
+                .unwrap();
+        let cache =
+            ProgramCache::new(crate::LocalAbsolutePath::parse(temp.path().join("cache")).unwrap())
+                .unwrap()
+                .timeout(crate::NonZeroTimeout::from_secs(8).unwrap())
+                .source_url(url.clone());
+        assert!(cache
+            .clone()
+            .fallback_sources(vec![url.clone(); 17])
+            .is_err());
+        assert!(DownloadOptions::new(
+            asset.clone(),
+            crate::LocalAbsolutePath::parse(temp.path().join("direct")).unwrap()
+        )
+        .unwrap()
+        .fallback_sources(vec![url; 17])
+        .is_err());
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..18 {
+            let cache = cache.clone();
+            let asset = asset.clone();
+            tasks.spawn(async move { cache.resolve(asset, CachePolicy::DownloadMissing).await });
+        }
+        let stream = request(&listener).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        respond(stream, &bytes).await;
+        let mut hits = 0;
+        while let Some(result) = tasks.join_next().await {
+            hits += usize::from(
+                result.unwrap().unwrap_or_else(cache_failure).status() == CacheStatus::VerifiedHit,
+            );
+        }
+        assert_eq!(hits, 17);
+    }
+
+    #[tokio::test]
+    async fn cache_quota_cleanup_and_prune_require_complete_attribution() {
+        use inventory::CachePruneOptions;
+        let temp = tempfile::tempdir().unwrap();
+        let (bytes, spec) = two_member_archive(&temp.path().join("input"));
+        let asset = OfficialProgram::from_pinned_manifest(spec).unwrap();
+        let listener = crate::internal::test_net::bind_loopback_excluding_default_async()
+            .await
+            .unwrap();
+        let cache =
+            ProgramCache::new(crate::LocalAbsolutePath::parse(temp.path().join("cache")).unwrap())
+                .unwrap()
+                .source_url(
+                    format!("http://{}/archive", listener.local_addr().unwrap())
+                        .parse()
+                        .unwrap(),
+                );
+        let limited = cache.clone().quota(CacheQuota::new(Some(1), None).unwrap());
+        assert!(matches!(
+            limited
+                .resolve(asset.clone(), CachePolicy::DownloadMissing)
+                .await,
+            Err(Error::LimitExceeded {
+                resource: crate::LimitResource::CacheBytes,
+                limit: 1,
+                ..
+            })
+        ));
+        let marker = cache.root.join(PROGRAM_CACHE_MARKER);
+        let residue = marker.join(format!("preparing-{}", random_id().unwrap()));
+        native::create_directory(&residue).unwrap();
+        native::create_private(&residue.join("archive.part")).unwrap();
+        let invalid = marker.join("invalid.json");
+        native::create_private(&invalid).unwrap();
+        let cleanup = cache.clone().auto_cleanup(CacheAutoCleanup::Conservative);
+        assert!(
+            !cleanup
+                .inventory(vec![], crate::managed::InventoryLimit::new(32).unwrap())
+                .await
+                .unwrap()
+                .indexes_complete
+        );
+        assert!(cleanup
+            .resolve(asset.clone(), CachePolicy::DownloadMissing)
+            .await
+            .is_err());
+        assert!(residue.exists());
+        let options =
+            CachePruneOptions::new(true, InventoryLimit::new(3).unwrap(), vec![]).unwrap();
+        assert!(matches!(
+            cache.prune_retained(options).await,
+            Err(Error::LimitExceeded {
+                resource: crate::LimitResource::InventoryEntries,
+                limit: 3,
+                ..
+            })
+        ));
+        assert!(residue.exists());
+        fs::remove_file(invalid).unwrap();
+        let serve = async { respond(request(&listener).await, &bytes).await };
+        let (program, ()) = tokio::join!(
+            cleanup.resolve(asset.clone(), CachePolicy::DownloadMissing),
+            serve
+        );
+        let program = program.unwrap_or_else(cache_failure);
+        assert!(!residue.exists());
+        assert!(CachePruneOptions::new(false, InventoryLimit::default(), vec![]).is_err());
+        let index = marker.join(format!("{}.json", Selection::new(&asset).key(2).unwrap()));
+        fs::remove_file(index).unwrap();
+        let one = cache.clone().quota(CacheQuota::new(None, Some(1)).unwrap());
+        assert!(matches!(
+            one.resolve(asset, CachePolicy::DownloadMissing).await,
+            Err(Error::LimitExceeded {
+                resource: crate::LimitResource::InventoryEntries,
+                limit: 1,
+                ..
+            })
+        ));
+        for (references, count) in [
+            (vec![CacheProgramReference::rollback(&program)], 0),
+            (vec![], 1),
+        ] {
+            let options =
+                CachePruneOptions::new(true, InventoryLimit::default(), references).unwrap();
+            assert_eq!(
+                cache.prune_retained(options).await.unwrap().removed(),
+                count
+            );
+        }
+        assert!(!program.program().path().exists());
+    }
+
+    #[tokio::test]
+    async fn caller_data_is_never_adopted_as_a_cache() -> Result<()> {
+        let temp = tempfile::tempdir().expect("caller directory fixture");
+        let root = native::private_test_directory(temp.path());
+        let sample = root.join("retain");
+        fs::write(&sample, b"synthetic caller data").expect("create caller file");
+        let cache = ProgramCache::new(crate::LocalAbsolutePath::parse(&root)?)?;
+        let result = cache
+            .resolve(
+                crate::official_programs()?.remove(0),
+                CachePolicy::DownloadMissing,
+            )
+            .await;
+        assert!(matches!(result, Err(Error::PreconditionFailed { .. })));
+        assert_eq!(
+            fs::read(sample).expect("read caller file"),
+            b"synthetic caller data"
+        );
+        assert_eq!(
+            fs::read_dir(root).expect("list caller directory").count(),
+            1
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -861,7 +1493,7 @@ pub(super) mod selection_tests {
             .unwrap()
             .write_all(index.to_string().as_bytes())
             .unwrap();
-        let cache = ProgramCache::new(root).unwrap();
+        let cache = ProgramCache::new(crate::LocalAbsolutePath::parse(root).unwrap()).unwrap();
         assert_eq!(
             cache
                 .resolve(asset.clone(), CachePolicy::Offline)
@@ -870,27 +1502,26 @@ pub(super) mod selection_tests {
                 .status(),
             CacheStatus::VerifiedHit
         );
-        let custom = OfficialProgram::from_pinned_manifest(PinnedProgramSpec {
-            version: asset.version().as_str().into(),
-            target: asset.target(),
-            url: asset.download_url().clone(),
-            archive_bytes: asset.archive_bytes(),
-            archive_sha256: key,
-            format: asset.archive_format(),
-            executable_name: asset.executable_name().into(),
-            binary_sha256: None,
-        })
+        let custom = OfficialProgram::from_pinned_manifest(PinnedProgramSpec::new(
+            asset.version().clone(),
+            asset.target(),
+            asset.download_url().as_str().parse().unwrap(),
+            asset.archive_bytes(),
+            key,
+            asset.archive_format(),
+            asset.executable_name().into(),
+        ))
         .unwrap();
         assert!(matches!(
             cache.resolve(custom, CachePolicy::Offline).await,
-            Err(Error::CacheMiss)
+            Err(Error::CacheMiss { .. })
         ));
         let slot = Selection::new(&asset).key(2).unwrap();
         native::create_private(&marker.join(format!("{slot}.lock"))).unwrap();
         native::create_private(&marker.join(format!("{slot}.json"))).unwrap();
         assert!(matches!(
             cache.resolve(asset, CachePolicy::Offline).await,
-            Err(Error::CacheCorrupt { .. })
+            Err(Error::InvalidArtifact { .. })
         ));
     }
 }
@@ -901,13 +1532,66 @@ fn expired_cache_budget_is_distinct_from_zero_download_input() {
     let expired = Instant::now();
     assert!(matches!(
         remaining_until(expired.into(), RESOLVE),
-        Err(Error::Timeout { operation: RESOLVE })
+        Err(Error::Timeout {
+            operation: RESOLVE,
+            ..
+        })
     ));
-    let root = tempfile::tempdir().unwrap();
-    let asset = crate::official_programs().unwrap().remove(0);
-    let options = DownloadOptions::new(asset, root.path().join("program")).unwrap();
     assert!(matches!(
-        options.timeout(Duration::ZERO),
-        Err(Error::DownloadRejected { .. })
+        crate::NonZeroTimeout::new(Duration::ZERO),
+        Err(Error::InvalidInput { .. })
     ));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn missing_cache_and_archive_errors_identify_the_public_operation() -> Result<()> {
+    let root = tempfile::tempdir().unwrap();
+    let missing = crate::LocalAbsolutePath::new(root.path().join("missing"))?;
+    let cache = ProgramCache::new(missing.clone())?;
+    let asset = crate::releases::official_programs()?.remove(0);
+    let options = CachePruneOptions::new(true, InventoryLimit::default(), vec![])?;
+    let output = crate::LocalAbsolutePath::new(root.path().join("output"))?;
+    let local = crate::LocalArchiveOptions::new(asset.clone(), missing.clone(), output.clone())?;
+    let download = DownloadOptions::new(
+        asset.clone(),
+        crate::LocalAbsolutePath::new(missing.as_path().join("output"))?,
+    )?;
+    for (error, entry) in [
+        (
+            cache
+                .inventory(vec![], InventoryLimit::default())
+                .await
+                .unwrap_err(),
+            "ProgramCache::inventory",
+        ),
+        (
+            cache.prune_retained(options).await.unwrap_err(),
+            "ProgramCache::prune_retained",
+        ),
+        (
+            local.prepare().await.unwrap_err(),
+            "LocalArchiveOptions::prepare",
+        ),
+        (
+            download.prepare().await.unwrap_err(),
+            "DownloadOptions::prepare",
+        ),
+    ] {
+        assert!(matches!(error, Error::LocalIo { .. }), "{error:?}");
+        assert_eq!(error.location().entry(), entry);
+        assert_eq!(error.location().parameter(), None);
+        assert_eq!(error.stage(), crate::ErrorStage::Persist);
+        assert!(std::error::Error::source(&error).is_some());
+    }
+    let miss = cache
+        .resolve(asset, CachePolicy::Offline)
+        .await
+        .unwrap_err();
+    assert!(matches!(miss, Error::CacheMiss { .. }));
+    assert_eq!(miss.location().entry(), "ProgramCache::resolve");
+    assert_eq!(miss.location().parameter(), None);
+    assert!(!missing.as_path().exists());
+    assert!(!output.as_path().exists());
+    Ok(())
 }

@@ -39,7 +39,7 @@ fn redact(text: &str, settings: &rmpv::Value) -> String {
     let mut masked = text.to_owned();
     for field in ["3", "4", "6"] {
         if let Some(secret) = settings["4"][field].as_str().filter(|s| !s.is_empty()) {
-            masked = masked.replace(secret, "[redacted]");
+            masked = masked.replace(secret, "[REDACTED]");
         }
     }
     let mut words = Vec::new();
@@ -48,9 +48,9 @@ fn redact(text: &str, settings: &rmpv::Value) -> String {
             "license" | "License" | "required" | "expired" | "invalid" | "Pro" | "error"
             | "failed" | "startup" | "shutdown" | "denied" | "feature" | "access" | "3000"
             | "3001" => word,
-            _ => "[redacted]",
+            _ => "[REDACTED]",
         };
-        if safe != "[redacted]" || words.last() != Some(&safe) {
+        if safe != "[REDACTED]" || words.last() != Some(&safe) {
             words.push(safe);
         }
     }
@@ -99,14 +99,17 @@ pub fn summary(state: &Path, persistent: bool, body: &[u8], code: i64) -> io::Re
 pub fn stage_detail(state: &Path, omit_log: bool, context: &str, error: &Error) -> String {
     let length = match error {
         Error::LicenseRequired { response, .. }
-        | Error::Http { response }
+        | Error::Http { response, .. }
         | Error::Api { response, .. }
-        | Error::InvalidResponse { response, .. }
-        | Error::AccessDenied { response } => Some(response.body_bytes().len()),
+        | Error::InvalidResponse {
+            response: Some(response),
+            ..
+        }
+        | Error::AccessDenied { response, .. } => Some(response.body_bytes().len()),
         _ => None,
     };
     let mut output = format!("{context} body_len={length:?}");
-    if let Error::LicenseRequired { code, response } = error {
+    if let Error::LicenseRequired { code, response, .. } = error {
         let summary = summary(state, omit_log, response.body_bytes(), *code)
             .unwrap_or_else(|e| format!("private diagnostic unavailable kind={:?}", e.kind()));
         output.push(' ');

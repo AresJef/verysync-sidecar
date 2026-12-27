@@ -216,12 +216,11 @@ remain pending; no general database repair or licensed feature is implied.
 
 ```rust,no_run
 # async fn counts(core: &mut verysync_sidecar::ManagedInstance, folder: verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-use std::time::Duration;
 use verysync_sidecar::{managed::DatabaseCommand, managed::DatabaseCommandOutcome};
 
 // The caller has already confirmed this owned generation is stopped.
 let result = core.run_database_command(
-    DatabaseCommand::Counts(folder), Duration::from_secs(10),
+    DatabaseCommand::Counts(folder), verysync_sidecar::NonZeroTimeout::from_secs(10)?,
 ).await?;
 if result.outcome == DatabaseCommandOutcome::Success {
     if let Some(rows) = result.counts {

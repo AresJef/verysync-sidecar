@@ -32,8 +32,8 @@ fn require_private_fixture() -> TestResult<PathBuf> {
 }
 fn denied(result: verysync_sidecar::Result<GuiSession>) {
     assert!(
-        matches!(&result, Err(Error::AccessDenied {response}) if response.status()==403)
-            || matches!(&result, Err(Error::Authentication { status: 401 }))
+        matches!(&result, Err(Error::AccessDenied { response, .. }) if response.status()==403)
+            || matches!(&result, Err(Error::Authentication { status: 401, .. }))
     );
 }
 
@@ -57,22 +57,30 @@ async fn positive(root: &Path, peer: &LdapService, host: &str) -> TestResult {
             .change_preferences(
                 verysync_sidecar::admin::PreferenceChange::Ldap(
                     &LdapPatch::default()
-                        .address(localhost.clone())
+                        .address(
+                            verysync_sidecar::admin::HostPort::parse(&localhost.clone()).unwrap(),
+                        )
                         .bind_dn("uid=%s,dc=example,dc=test")
                         .transport(LdapTransport::Tls)
                         .insecure_skip_verify(false)
                         .search_base_dn("")
                         .search_filter(""),
                 ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                ),
             )
             .await?,
     );
-    core.set_gui_auth_mode(&GuiAuthMode::Ldap, Duration::from_secs(10))
-        .await?;
+    core.set_gui_auth_mode(
+        &GuiAuthMode::Ldap,
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+    )
+    .await?;
     let login = GuiLoginOptions::new(core.client().endpoint().clone(), peer.credentials.clone())
         .expected_device_id(id.clone())
-        .request_timeout(Duration::from_secs(5))?;
+        .request_timeout(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(5)).unwrap());
     let session = GuiSession::login(login.clone()).await?;
     assert_eq!(session.system_status().await?.device_id, id);
     denied(
@@ -82,7 +90,9 @@ async fn positive(root: &Path, peer: &LdapService, host: &str) -> TestResult {
                 GuiCredentials::new("ldap-test-user", "wrong-synthetic-password")?,
             )
             .expected_device_id(id.clone())
-            .request_timeout(Duration::from_secs(5))?,
+            .request_timeout(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(5)).unwrap(),
+            ),
         )
         .await
         .map_err(verysync_sidecar::Error::from),
@@ -92,22 +102,31 @@ async fn positive(root: &Path, peer: &LdapService, host: &str) -> TestResult {
         .iter()
         .filter(|row| row["operation"] == "bindRequest")
         .count();
-    core.set_gui_auth_mode(&GuiAuthMode::Static, Duration::from_secs(10))
-        .await?;
+    core.set_gui_auth_mode(
+        &GuiAuthMode::Static,
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+    )
+    .await?;
     crate::preferences::assert_completed(
         &core
             .client()
             .admin()
             .change_preferences(
-                verysync_sidecar::admin::PreferenceChange::Ldap(
-                    &LdapPatch::default().address(peer.address.clone()),
+                verysync_sidecar::admin::PreferenceChange::Ldap(&LdapPatch::default().address(
+                    verysync_sidecar::admin::HostPort::parse(&peer.address.clone()).unwrap(),
+                )),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
                 ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
             )
             .await?,
     );
-    core.set_gui_auth_mode(&GuiAuthMode::Ldap, Duration::from_secs(10))
-        .await?;
+    core.set_gui_auth_mode(
+        &GuiAuthMode::Ldap,
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+    )
+    .await?;
     denied(
         GuiSession::login(login.clone())
             .await
@@ -124,22 +143,32 @@ async fn positive(root: &Path, peer: &LdapService, host: &str) -> TestResult {
     assert!(wrong_host
         .iter()
         .any(|row| row["operation"] == "tlsHandshakeRejected"));
-    core.set_gui_auth_mode(&GuiAuthMode::Static, Duration::from_secs(10))
-        .await?;
+    core.set_gui_auth_mode(
+        &GuiAuthMode::Static,
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+    )
+    .await?;
     crate::preferences::assert_completed(
         &core
             .client()
             .admin()
             .change_preferences(
                 verysync_sidecar::admin::PreferenceChange::Ldap(
-                    &LdapPatch::default().address(localhost),
+                    &LdapPatch::default()
+                        .address(verysync_sidecar::admin::HostPort::parse(&localhost).unwrap()),
                 ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                ),
             )
             .await?,
     );
-    core.set_gui_auth_mode(&GuiAuthMode::Ldap, Duration::from_secs(10))
-        .await?;
+    core.set_gui_auth_mode(
+        &GuiAuthMode::Ldap,
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+    )
+    .await?;
     crate::lifecycle::restart(&mut core).await?;
     assert!(
         !core
@@ -186,28 +215,36 @@ async fn refusal(
             .change_preferences(
                 verysync_sidecar::admin::PreferenceChange::Ldap(
                     &LdapPatch::default()
-                        .address(tls_host)
+                        .address(verysync_sidecar::admin::HostPort::parse(&tls_host).unwrap())
                         .bind_dn("uid=%s,dc=example,dc=test")
                         .transport(LdapTransport::Tls)
                         .insecure_skip_verify(false)
                         .search_base_dn("")
                         .search_filter(""),
                 ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                ),
             )
             .await?;
         crate::preferences::assert_completed(&selected_tls);
         let strict_tls = core.client().admin().ldap_configuration().await?;
         assert!(!strict_tls.insecure_skip_verify && strict_tls.transport == LdapTransport::Tls);
-        core.set_gui_auth_mode(&GuiAuthMode::Ldap, Duration::from_secs(10))
-            .await?;
+        core.set_gui_auth_mode(
+            &GuiAuthMode::Ldap,
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+        )
+        .await?;
         let control = GuiSession::login(
             GuiLoginOptions::new(
                 core.client().endpoint().clone(),
                 tls_peer.credentials.clone(),
             )
             .expected_device_id(id.clone())
-            .request_timeout(Duration::from_secs(5))?,
+            .request_timeout(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(5)).unwrap(),
+            ),
         )
         .await?;
         assert_eq!(control.system_status().await?.device_id, id);
@@ -218,8 +255,11 @@ async fn refusal(
             .any(|r| r["operation"] == "bindRequest"
                 && r["encrypted"] == true
                 && r["result_code"] == 0));
-        core.set_gui_auth_mode(&GuiAuthMode::Static, Duration::from_secs(10))
-            .await?;
+        core.set_gui_auth_mode(
+            &GuiAuthMode::Static,
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+        )
+        .await?;
     }
     let host = peer.address.replacen("127.0.0.1:", host, 1);
     crate::preferences::assert_completed(
@@ -230,20 +270,28 @@ async fn refusal(
                 verysync_sidecar::admin::PreferenceChange::Ldap(
                     &LdapPatch::default()
                         .bind_dn("uid=%s,dc=example,dc=test")
-                        .address(host)
+                        .address(verysync_sidecar::admin::HostPort::parse(&host).unwrap())
                         .transport(transport.clone())
                         .insecure_skip_verify(false),
                 ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                ),
             )
             .await?,
     );
-    core.set_gui_auth_mode(&GuiAuthMode::Ldap, Duration::from_secs(10))
-        .await?;
+    core.set_gui_auth_mode(
+        &GuiAuthMode::Ldap,
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+    )
+    .await?;
     let result = GuiSession::login(
         GuiLoginOptions::new(core.client().endpoint().clone(), peer.credentials.clone())
             .expected_device_id(id.clone())
-            .request_timeout(Duration::from_secs(5))?,
+            .request_timeout(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(5)).unwrap(),
+            ),
     )
     .await
     .map_err(verysync_sidecar::Error::from);

@@ -11,7 +11,7 @@ pub use crate::events::EventFilter;
 pub use crate::events::EventGap;
 pub use crate::events::EventGapReason;
 pub use crate::events::EventKind;
-pub use crate::events::EventOptions;
+pub(crate) use crate::events::EventOptions;
 pub use crate::events::EventSource;
 pub use crate::events::EventStreamItem;
 pub use crate::events::EventSubscription;
@@ -54,6 +54,13 @@ pub use crate::local_sync::StorageEndpoint;
 pub use crate::local_sync::StorageEntry;
 pub use crate::local_sync::StorageProbe;
 pub use crate::local_sync::StorageProtocol;
+pub use crate::local_sync::{
+    EventBuffer, EventByteBudget, EventStreamPolicy, LocalSyncEventWait, LocalSyncWatchPolicy,
+    ManagementEventSource, OffsetPage, ScheduleTimezone,
+};
+pub use crate::local_sync::{
+    NativeTimeoutOverride, SftpPrivateKey, StorageBackend, StorageRemoteUri, StorageTarget,
+};
 pub use crate::local_sync_events::LocalSyncEvent;
 pub use crate::local_sync_events::LocalSyncEventBatch;
 pub use crate::local_sync_events::LocalSyncEventCancellation;
@@ -98,6 +105,8 @@ pub use crate::sync_observation::NeedPage;
 pub use crate::sync_observation::SyncFile;
 pub use crate::sync_observation::SyncFileKind;
 pub use crate::sync_observation::SyncFilePage;
+
+crate::internal::redact::private_debug!(SyncClient<'_>, LocalSyncClient<'_>);
 
 /// Borrowed sync operations sharing the connection and mutation lock.
 #[derive(Clone, Copy)]

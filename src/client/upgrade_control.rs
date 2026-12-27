@@ -92,7 +92,6 @@ impl Client {
                     .await
             })
             .await
-            .map_err(super::control_identity::recovery_read_error)
     }
 
     pub(super) async fn check_kernel_upgrade_inner(
@@ -118,14 +117,23 @@ impl Client {
             .await
             .map_err(classify_release_unavailable)?;
         let value: KernelUpgradeCheck =
-            serde_json::from_slice(&body).map_err(|_| Error::InvalidResponse {
+            serde_json::from_slice(&body).map_err(|source| Error::InvalidResponse {
                 operation,
-                response: ResponseDiagnostic::new(status, body.clone()),
+                response: Some(ResponseDiagnostic::new(status, &body)),
+                issue: crate::ResponseIssue::Decode,
+                source: Some(crate::OpaqueError::new(
+                    source,
+                    crate::ErrorCategory::Transport,
+                )),
+                context: crate::error::context!("UpgradesClient::query_provider", Receive),
             })?;
         if value.running.is_empty() || value.latest.is_empty() {
             return Err(Error::InvalidResponse {
                 operation,
-                response: ResponseDiagnostic::new(status, body),
+                response: Some(ResponseDiagnostic::new(status, body)),
+                issue: crate::ResponseIssue::Decode,
+                source: None,
+                context: crate::error::context!("UpgradesClient::query_provider", Receive),
             });
         }
         Ok(value)
@@ -184,22 +192,34 @@ impl Client {
         program: &OfficialProgram,
     ) -> Result<File> {
         if program.archive_bytes() > 128 * 1024 * 1024 {
-            return Err(Error::ProgramRejected {
+            return Err(Error::InvalidArtifact {
                 reason: "archive exceeds the kernel upload bound",
+                source: None,
+                kind: crate::ArtifactKind::Executable,
+                context: crate::error::context!("UpgradesClient::upload_archive", Verify),
             });
         }
         if !path.is_absolute() {
-            return Err(Error::InvalidPath {
+            return Err(Error::InvalidInput {
                 reason: "upgrade archive must be an absolute local path",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!("UpgradesClient::upload_archive", Validate),
             });
         }
         let expected_len = program.archive_bytes();
         let expected_sha = program.archive_sha256();
-        tokio::task::spawn_blocking(move || prepare_archive(&path, expected_len, expected_sha))
-            .await
-            .map_err(|_| Error::ManagedFailure {
-                reason: "archive verification worker did not complete",
-            })?
+        tokio::task::spawn_blocking(crate::managed::blocking_work(
+            &const { crate::ErrorLocation::new("UpgradesClient::upload_archive", None) },
+            move || prepare_archive(&path, expected_len, expected_sha),
+        ))
+        .await
+        .map_err(|source| Error::TaskFailed {
+            source: Some(crate::OpaqueError::new(
+                source,
+                crate::ErrorCategory::LocalSystem,
+            )),
+            context: crate::error::context!("UpgradesClient::upload_archive", Dispatch),
+        })?
     }
 
     pub(crate) async fn lock_for_kernel_upgrade(&self) -> tokio::sync::MutexGuard<'_, ()> {
@@ -309,11 +329,21 @@ impl Client {
         let deadline = tokio::time::Instant::from_std(attempt.deadline);
         let result = match tokio::time::timeout_at(deadline, run(attempt.progress.clone())).await {
             Ok(result) => result,
-            Err(_) => Err(mutation_error(
-                operation,
-                !action.is_query() && matches!(attempt.dispatch(), UpgradeDispatch::Http { .. }),
-                Error::Timeout { operation },
-            )),
+            Err(_) => {
+                let error = Error::Timeout {
+                    operation,
+                    source: None,
+                    context: crate::error::context!("UpgradesClient::query_provider_once", Receive),
+                };
+                match attempt.dispatch() {
+                    UpgradeDispatch::Http { status, complete } => Err(mutation_error(
+                        operation,
+                        !action.is_query(),
+                        error.observed(status, complete),
+                    )),
+                    _ => Err(error),
+                }
+            }
         };
         attempt.finish(result, |_| {
             if action.is_query() {
@@ -333,82 +363,127 @@ impl crate::managed::UpgradesClient<'_> {
     /// Each attempt checks the selected version and device before querying the
     /// release provider. The query does not install a release.
     /// **Compatibility only.** The v2.33.2 hardcoded feed can serve plaintext HTTP assets and lacks Windows ARM64 packages. No automatic fallback.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the deadline cannot be established. Provider failures remain in
+    /// `Ok(report)`.
     pub async fn query_provider(self, options: OperationOptions) -> Result<UpgradeQueryReport> {
-        let context = options.start()?;
-        let result = self
-            .0
-            .query_kernel_upgrade_in(&context, context.deadline)
-            .await;
-        context.phase(OperationPhase::Finished);
-        result
+        crate::error::at_entry!("UpgradesClient::query_provider", async move {
+            let context = options.start()?;
+            let result = self
+                .0
+                .query_kernel_upgrade_in(&context, context.deadline)
+                .await;
+            context.phase(OperationPhase::Finished);
+            result
+        })
+        .await
     }
 
     /// Check once within a caller-supplied deadline and return the query receipt.
     /// A provider answer does not authorize or initiate an installation.
     /// **Compatibility only.** The v2.33.2 hardcoded feed can serve plaintext HTTP assets and lacks Windows ARM64 packages. No automatic fallback.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the upgrade attempt cannot be prepared or identified. Inspect the
+    /// returned receipt and inner result for dispatch and response failures.
     pub async fn query_provider_once(
         self,
-        timeout: Duration,
+        timeout: crate::NonZeroTimeout,
     ) -> Result<UpgradeOperationResult<KernelUpgradeCheck>> {
-        self.0
-            .upgrade_with_receipt(
-                UpgradeAction::ManagementCheck,
-                "check kernel upgrade",
-                timeout,
-                |progress| self.0.check_kernel_upgrade_inner(Some(progress)),
-            )
-            .await
+        crate::error::at_entry!("UpgradesClient::query_provider_once", async move {
+            self.0
+                .upgrade_with_receipt(
+                    UpgradeAction::ManagementCheck,
+                    "check kernel upgrade",
+                    timeout.as_duration(),
+                    |progress| self.0.check_kernel_upgrade_inner(Some(progress)),
+                )
+                .await
+        })
+        .await
     }
 
     /// Make one provider-selected installation request with a total deadline.
     /// Keep the receipt when no complete acknowledgement reaches the caller.
     /// **Compatibility only.** The v2.33.2 hardcoded feed can serve plaintext HTTP assets and lacks Windows ARM64 packages. No automatic fallback.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the upgrade attempt cannot be prepared or identified. Inspect the
+    /// returned receipt and inner result for dispatch and response failures.
+    /// Distinguish preflight failures and explicit refusals in the inner result from
+    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after possible submission.
     pub async fn request_provider_upgrade(
         self,
-        timeout: Duration,
+        timeout: crate::NonZeroTimeout,
     ) -> Result<UpgradeOperationResult<()>> {
-        self.0
-            .upgrade_with_receipt(
-                UpgradeAction::ManagementProvider,
-                "request server-selected upgrade",
-                timeout,
-                |progress| self.0.request_server_selected_upgrade_inner(Some(progress)),
-            )
-            .await
+        crate::error::at_entry!("UpgradesClient::request_provider_upgrade", async move {
+            self.0
+                .upgrade_with_receipt(
+                    UpgradeAction::ManagementProvider,
+                    "request server-selected upgrade",
+                    timeout.as_duration(),
+                    |progress| self.0.request_server_selected_upgrade_inner(Some(progress)),
+                )
+                .await
+        })
+        .await
     }
 
     /// Verify and upload a fixed archive within a total deadline and return
     /// the receipt. The acknowledgement alone does not establish installation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the upgrade attempt cannot be prepared or identified. Inspect the
+    /// returned receipt and inner result for dispatch and response failures.
+    /// Distinguish preflight failures and explicit refusals in the inner result from
+    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after possible submission.
     pub async fn upload_archive(
         self,
-        archive: impl Into<PathBuf>,
+        archive: crate::LocalAbsolutePath,
         program: &OfficialProgram,
-        timeout: Duration,
+        timeout: crate::NonZeroTimeout,
     ) -> Result<UpgradeOperationResult<()>> {
-        let attempt = UpgradeAttempt::new(
-            UpgradeAction::ManagementArchive,
-            self.0.instance().device_id.clone(),
-            timeout,
-        )?;
-        Ok(self
-            .0
-            .upload_kernel_upgrade_attempt(archive.into(), program, attempt)
-            .await)
+        crate::error::at_entry!("UpgradesClient::upload_archive", async move {
+            let attempt = UpgradeAttempt::new(
+                UpgradeAction::ManagementArchive,
+                self.0.instance().device_id.clone(),
+                timeout.as_duration(),
+            )?;
+            Ok(self
+                .0
+                .upload_kernel_upgrade_attempt(archive.into_path_buf(), program, attempt)
+                .await)
+        })
+        .await
     }
 }
 
 pub(super) fn classify_release_unavailable(error: Error) -> Error {
     match error {
-        Error::Http { response } if crate::upgrades::is_missing_release(&response) => {
-            Error::UpgradeReleaseUnavailable { response }
+        Error::Http { response, .. } if crate::upgrades::is_missing_release(&response) => {
+            Error::UpgradeReleaseUnavailable {
+                response,
+                context: crate::error::context!("UpgradesClient::upload_archive", Receive),
+            }
         }
-        Error::MutationOutcomeUnknown { operation, source } => match *source {
-            Error::Http { response } if crate::upgrades::is_missing_release(&response) => {
-                Error::UpgradeReleaseUnavailable { response }
+        Error::MutationOutcomeUnknown {
+            operation, source, ..
+        } => match *source {
+            Error::Http { response, .. } if crate::upgrades::is_missing_release(&response) => {
+                Error::UpgradeReleaseUnavailable {
+                    response,
+                    context: crate::error::context!("UpgradesClient::upload_archive", Receive),
+                }
             }
             source => Error::MutationOutcomeUnknown {
                 operation,
                 source: Box::new(source),
+                context: crate::error::context!("UpgradesClient::upload_archive", Dispatch),
             },
         },
         other => other,
@@ -421,23 +496,32 @@ fn acknowledge(operation: &'static str, status: u16, body: Vec<u8>) -> Result<()
     struct Acknowledgement {
         ok: String,
     }
-    if !serde_json::from_slice::<Acknowledgement>(&body).is_ok_and(|value| value.ok == "restarting")
+    if !super::json_object(&body)
+        || !serde_json::from_slice::<Acknowledgement>(&body)
+            .is_ok_and(|value| value.ok == "restarting")
     {
         return Err(Error::MutationOutcomeUnknown {
             operation,
             source: Box::new(Error::InvalidResponse {
                 operation,
-                response: ResponseDiagnostic::new(status, body),
+                response: Some(ResponseDiagnostic::new(status, body)),
+                issue: crate::ResponseIssue::Decode,
+                source: None,
+                context: crate::error::context!("Client::connect", Receive),
             }),
+            context: crate::error::context!("UpgradesClient::upload_archive", Dispatch),
         });
     }
     Ok(())
 }
 
 fn prepare_archive(path: &Path, len: u64, sha: [u8; 32]) -> Result<File> {
-    let io = |source| Error::LocalIo {
-        operation: "verify local upgrade archive",
-        source,
+    let io = |source| {
+        Error::local_io(
+            "verify local upgrade archive",
+            source,
+            crate::error::context!("UpgradesClient::upload_archive", Persist),
+        )
     };
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -462,21 +546,30 @@ fn prepare_archive(path: &Path, len: u64, sha: [u8; 32]) -> Result<File> {
                 & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
                 == 0;
         if !admissible {
-            return Err(Error::ProgramRejected {
+            return Err(Error::InvalidArtifact {
                 reason: "upgrade input is not a matching regular archive",
+                source: None,
+                kind: crate::ArtifactKind::Executable,
+                context: crate::error::context!("UpgradesClient::upload_archive", Verify),
             });
         }
     }
     if !admissible {
-        return Err(Error::ProgramRejected {
+        return Err(Error::InvalidArtifact {
             reason: "upgrade input is not a matching regular archive",
+            source: None,
+            kind: crate::ArtifactKind::Executable,
+            context: crate::error::context!("UpgradesClient::upload_archive", Verify),
         });
     }
     let (total, digest) =
         crate::internal::hex_digest::sha256_file_bounded(&mut file, len).map_err(io)?;
     if total != len || digest != sha {
-        return Err(Error::ProgramRejected {
+        return Err(Error::InvalidArtifact {
             reason: "upgrade archive does not match its fixed SHA-256",
+            source: None,
+            kind: crate::ArtifactKind::Executable,
+            context: crate::error::context!("UpgradesClient::upload_archive", Verify),
         });
     }
     file.rewind().map_err(io)?;

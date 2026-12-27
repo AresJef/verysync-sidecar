@@ -12,11 +12,15 @@ use crate::{
 };
 
 const SCHEMA_VERSION: u16 = 1;
-const MAX_RECEIPT_BYTES: usize = 8192;
+use crate::internal::limits::MAX_STANDARD_RECEIPT_BYTES as MAX_RECEIPT_BYTES;
 
 /// What the initiating application could establish about a write.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(
+    tag = "state",
+    rename_all = "snake_case",
+    from = "WireControlSubmission"
+)]
 #[non_exhaustive]
 pub enum ControlSubmission {
     /// The intent was created before the transport checkpoint.
@@ -33,6 +37,28 @@ pub enum ControlSubmission {
         /// The actual HTTP status of the completed acknowledgement.
         status: u16,
     },
+}
+
+// Serde ignores extra fields on internally tagged unit variants. Empty
+// struct variants enforce the same strict field checks as payload variants.
+#[derive(Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+enum WireControlSubmission {
+    Prepared {},
+    NotSubmitted {},
+    PossiblySubmitted {},
+    Acknowledged { status: u16 },
+}
+
+impl From<WireControlSubmission> for ControlSubmission {
+    fn from(value: WireControlSubmission) -> Self {
+        match value {
+            WireControlSubmission::Prepared {} => Self::Prepared,
+            WireControlSubmission::NotSubmitted {} => Self::NotSubmitted,
+            WireControlSubmission::PossiblySubmitted {} => Self::PossiblySubmitted,
+            WireControlSubmission::Acknowledged { status } => Self::Acknowledged { status },
+        }
+    }
 }
 
 /// The named control action recorded by a receipt.
@@ -60,7 +86,7 @@ pub struct DeviceRemovalProgress {
 }
 
 /// A redacted event that can be sent to the caller's own logging facility.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Eq, PartialEq, Serialize)]
 pub struct ControlOperationEvent {
     /// Local correlation ID. It is not a native task ID or deduplication key.
     pub operation_id: String,
@@ -78,6 +104,7 @@ pub struct ControlOperationEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device_removal: Option<DeviceRemovalProgress>,
 }
+crate::internal::redact::private_debug!(ControlOperationEvent);
 
 /// A single-use prepared action. It can be executed only with its original
 /// management endpoint and matching device identity and engine version.
@@ -118,20 +145,12 @@ impl<T> ControlOperationResult<T> {
         &self,
         original_error: Option<&Error>,
     ) -> (crate::OperationDispatch, crate::OperationReply) {
-        use crate::{operation_summary::operation_cause, OperationDispatch, OperationReply};
+        use crate::{OperationDispatch, OperationReply};
         let submission = self.receipt.submission();
         let status = self.receipt.response_status();
         let complete = matches!(submission, ControlSubmission::Acknowledged { .. })
             || original_error.is_some_and(|source| {
-                let received = match operation_cause(source) {
-                    Error::Authentication { status } => Some(*status),
-                    Error::AccessDenied { response }
-                    | Error::LicenseRequired { response, .. }
-                    | Error::Http { response }
-                    | Error::Api { response, .. } => Some(response.status()),
-                    _ => None,
-                };
-                received.is_some() && received == status
+                matches!(source.reply(),Some(OperationReply::HttpComplete{status:Some(received)}) if Some(received)==status)
             });
         let dispatch = match submission {
             ControlSubmission::Prepared | ControlSubmission::NotSubmitted => {
@@ -288,30 +307,63 @@ impl ControlOperationReceipt {
     }
 
     /// Encode a versioned receipt for the caller's private storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EncodingFailed` if serialization fails or `LimitExceeded` if the encoded data
+    /// exceeds its byte budget.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let bytes = serde_json::to_vec(&self.0).map_err(|_| invalid_receipt())?;
+        let bytes = serde_json::to_vec(&self.0).map_err(|source| crate::Error::EncodingFailed {
+            source: crate::OpaqueError::new(source, crate::ErrorCategory::LocalSystem),
+            context: crate::error::context!("ControlOperationReceipt::encode", Persist),
+        })?;
         if bytes.len() > MAX_RECEIPT_BYTES {
-            return Err(invalid_receipt());
+            return Err(Error::LimitExceeded {
+                resource: crate::LimitResource::ReceiptBytes,
+                limit: MAX_RECEIPT_BYTES,
+                context: crate::error::context!("ControlOperationReceipt::encode", Persist),
+            });
         }
         Ok(bytes)
     }
 
     /// Reopen a receipt after enforcing the version, size and field contracts.
     /// This does not open an endpoint or authorize a control request.
+    ///
+    /// # Errors
+    ///
+    /// Returns `LimitExceeded` for oversized input or `InvalidInput` if the receipt is malformed,
+    /// unsupported or internally inconsistent.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > MAX_RECEIPT_BYTES
-            || bytes
-                .iter()
-                .copied()
-                .find(|byte| !byte.is_ascii_whitespace())
-                != Some(b'{')
+        if bytes.len() > MAX_RECEIPT_BYTES {
+            return Err(Error::LimitExceeded {
+                resource: crate::LimitResource::ReceiptBytes,
+                limit: MAX_RECEIPT_BYTES,
+                context: crate::error::context!(
+                    "ControlOperationReceipt::decode",
+                    Validate,
+                    Some("bytes")
+                ),
+            });
+        }
+        if bytes
+            .iter()
+            .copied()
+            .find(|byte| !byte.is_ascii_whitespace())
+            != Some(b'{')
         {
             return Err(invalid_receipt());
         }
         let data: ReceiptData = serde_json::from_slice(bytes).map_err(|_| invalid_receipt())?;
         if data.schema_version != SCHEMA_VERSION {
-            return Err(Error::InvalidConfiguration {
+            return Err(Error::InvalidInput {
                 reason: "control operation receipt uses an unsupported version",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!(
+                    "ControlOperationReceipt::decode",
+                    Validate,
+                    Some("bytes")
+                ),
             });
         }
         let id_is_valid = data.operation_id.len() == 32
@@ -326,7 +378,16 @@ impl ControlOperationReceipt {
         let receipt = Self(data);
         match &receipt.0.intent {
             ControlIntent::GuiListenerChange { .. } => {
-                receipt.gui_listener_patch()?;
+                receipt.gui_listener_patch().map_err(|error| {
+                    crate::core::validation_at(
+                        error,
+                        crate::error::context!(
+                            "ControlOperationReceipt::decode",
+                            Validate,
+                            Some("bytes")
+                        ),
+                    )
+                })?;
             }
             ControlIntent::DeviceRemoval {
                 peer,
@@ -384,14 +445,15 @@ impl ControlOperationReceipt {
         version: &str,
         peer: DeviceId,
         disconnect_timeout: Option<Duration>,
+        mode_context: crate::ErrorContext,
     ) -> Result<Self> {
         if device_id == peer {
-            return Err(Error::LocalDeviceProtected);
+            return Err(Error::LocalDeviceProtected {
+                context: crate::error::context!("DevicesClient::prepare_removal", Preflight),
+            });
         }
         if disconnect_timeout.is_some_and(|timeout| timeout.is_zero()) {
-            return Err(Error::InvalidConfiguration {
-                reason: "device disconnect/removal deadline must be positive and representable",
-            });
+            return Err(invalid_removal_deadline(mode_context));
         }
         Self::new(
             device_id,
@@ -410,8 +472,20 @@ impl ControlOperationReceipt {
 
     fn new(device_id: DeviceId, version: &str, intent: ControlIntent) -> Result<Self> {
         let mut bytes = [0u8; 16];
-        getrandom::fill(&mut bytes).map_err(|_| Error::InvalidConfiguration {
-            reason: "the control operation ID could not be generated",
+        getrandom::fill(&mut bytes).map_err(|source| Error::RuntimeUnavailable {
+            kind: crate::RuntimeUnavailableKind::Entropy,
+            source: Some(crate::OpaqueError::new(
+                source,
+                crate::ErrorCategory::LocalSystem,
+            )),
+            context: match &intent {
+                ControlIntent::GuiListenerChange { .. } => {
+                    crate::error::context!("AdminClient::prepare_gui_listener_change", Preflight)
+                }
+                ControlIntent::DeviceRemoval { .. } => {
+                    crate::error::context!("DevicesClient::prepare_removal", Preflight)
+                }
+            },
         })?;
         let receipt = Self(ReceiptData {
             schema_version: SCHEMA_VERSION,
@@ -506,8 +580,123 @@ fn valid_response_status(submission: ControlSubmission, status: Option<u16>) -> 
     }
 }
 
-fn invalid_receipt() -> Error {
-    Error::InvalidConfiguration {
-        reason: "the control operation receipt is damaged or contains unsupported fields",
+pub(crate) fn invalid_removal_deadline(context: crate::ErrorContext) -> Error {
+    Error::InvalidInput {
+        reason: "device disconnect/removal deadline must be positive and representable",
+        issue: crate::InputIssue::OutOfRange,
+        context,
     }
+}
+
+fn invalid_receipt() -> Error {
+    Error::InvalidInput {
+        reason: "the control operation receipt is damaged or contains unsupported fields",
+        issue: crate::InputIssue::Format,
+        context: crate::error::context!("ControlOperationReceipt::decode", Validate, Some("bytes")),
+    }
+}
+
+#[test]
+fn receipt_limits_precede_decoding_and_cover_encoding() -> Result<()> {
+    let error = ControlOperationReceipt::decode(&vec![0; 8193]).unwrap_err();
+    assert_eq!(error.location().parameter(), Some("bytes"));
+    assert!(matches!(
+        error,
+        Error::LimitExceeded {
+            resource: crate::LimitResource::ReceiptBytes,
+            limit: 8192,
+            ..
+        }
+    ));
+    let mut receipt = ControlOperationReceipt::for_device_removal(
+        DeviceId::parse(&["AAAAAAA"; 8].join("-"))?,
+        "v2.33.2",
+        DeviceId::parse(&["BBBBBBB"; 8].join("-"))?,
+        None,
+        crate::error::context!("DevicesClient::prepare_removal", Validate, Some("mode")),
+    )?;
+    let mut wire: serde_json::Value = serde_json::from_slice(&receipt.encode()?).unwrap();
+    wire["unknown"] = true.into();
+    assert!(ControlOperationReceipt::decode(&serde_json::to_vec(&wire).unwrap()).is_err());
+    receipt.0.operation_id = "a".repeat(8192);
+    let error = receipt.encode().unwrap_err();
+    assert_eq!(error.location().entry(), "ControlOperationReceipt::encode");
+    assert!(matches!(
+        error,
+        Error::LimitExceeded {
+            resource: crate::LimitResource::ReceiptBytes,
+            limit: 8192,
+            ..
+        }
+    ));
+    Ok(())
+}
+
+#[test]
+fn receipt_decode_checks_submission_fields_and_attributes_listener_errors() -> Result<()> {
+    use serde_json::{json, Value};
+
+    fn assert_invalid(wire: &Value) {
+        let error =
+            ControlOperationReceipt::decode(&serde_json::to_vec(wire).unwrap()).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert_eq!(error.location().entry(), "ControlOperationReceipt::decode");
+        assert_eq!(error.location().parameter(), Some("bytes"));
+    }
+
+    let device = DeviceId::parse(&["AAAAAAA"; 8].join("-"))?;
+    let gui = ControlOperationReceipt::for_gui_listener(
+        device.clone(),
+        "v2.33.2",
+        &GuiListenerPatch::default().enabled(true),
+        PathStyle::Unix,
+    )?;
+    let removal = ControlOperationReceipt::for_device_removal(
+        device,
+        "v2.33.2",
+        DeviceId::parse(&["BBBBBBB"; 8].join("-"))?,
+        Some(Duration::from_secs(10)),
+        crate::error::context!("DevicesClient::prepare_removal", Validate, Some("mode")),
+    )?;
+    let mut gui_wire = serde_json::to_value(&gui.0).unwrap();
+    for fields in [json!({}), json!({"address":"bad"})] {
+        gui_wire["intent"]["fields"] = fields;
+        assert_invalid(&gui_wire);
+    }
+
+    for (receipt, submission, response) in [
+        (gui, "/submission", "/response_status"),
+        (
+            removal,
+            "/intent/progress/pause_request",
+            "/intent/progress/pause_response_status",
+        ),
+    ] {
+        let bytes = receipt.encode()?;
+        assert_eq!(ControlOperationReceipt::decode(&bytes)?.encode()?, bytes);
+        let mut wire: Value = serde_json::from_slice(&bytes).unwrap();
+        for invalid in [
+            json!({"state":"prepared","status":200}),
+            json!({"state":"not_submitted","extra":1}),
+            json!({"state":"possibly_submitted","status":200}),
+        ] {
+            *wire.pointer_mut(submission).unwrap() = invalid;
+            assert_invalid(&wire);
+        }
+        *wire.pointer_mut(response).unwrap() = 200.into();
+        *wire.pointer_mut(submission).unwrap() = json!({"state":"acknowledged","status":200});
+        let reopened = ControlOperationReceipt::decode(&serde_json::to_vec(&wire).unwrap())?;
+        assert_eq!(serde_json::to_value(&reopened.0).unwrap(), wire);
+        for invalid in [
+            json!({"state":"acknowledged"}),
+            json!({"state":"acknowledged","status":"200"}),
+            json!({"state":"acknowledged","status":200,"extra":1}),
+            json!({"state":"accepted","status":200}),
+            json!({"state":"rejected","status":200}),
+        ] {
+            *wire.pointer_mut(submission).unwrap() = invalid;
+            assert_invalid(&wire);
+        }
+    }
+    Ok(())
 }

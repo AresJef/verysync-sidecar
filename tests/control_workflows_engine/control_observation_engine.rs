@@ -12,8 +12,8 @@ use std::time::Duration;
 use verysync_sidecar::{
     folders::CreateFolderOptions, managed::ManagedExitObservationOutcome,
     operation::FolderObservationPosition, operation::FolderObservationRefresh,
-    sync::EventGapReason, sync::EventOptions, sync::EventStreamItem, Client, DeviceId, FolderId,
-    ManagedInstance, TargetPath,
+    sync::EventGapReason, sync::EventStreamItem, sync::EventStreamPolicy, Client, DeviceId,
+    FolderId, ManagedInstance, TargetPath,
 };
 
 const SHORT: Duration = Duration::from_millis(80);
@@ -33,9 +33,9 @@ async fn open(folder_root: &Path) -> TestResult<ManagedInstance> {
     Ok(ManagedInstance::start(managed_fixture::options(&folder_root.join("state"))?).await?)
 }
 
-fn events() -> verysync_sidecar::Result<EventOptions> {
-    EventOptions::default()
-        .poll_interval(SHORT)?
+fn events() -> verysync_sidecar::Result<EventStreamPolicy> {
+    EventStreamPolicy::default()
+        .poll_interval(verysync_sidecar::NonZeroTimeout::new(SHORT).unwrap())?
         .queue_capacity(2)
 }
 
@@ -78,7 +78,7 @@ async fn native_observation_resumes_a_folder_and_confirms_the_exact_later_exit()
         .folders()
         .create(&CreateFolderOptions::new(
             watched.clone(),
-            TargetPath::local(folder.clone()),
+            TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(folder.clone()).unwrap()),
         ))
         .await?;
     collected_files(&client, &watched).await?;
@@ -97,7 +97,7 @@ async fn native_observation_resumes_a_folder_and_confirms_the_exact_later_exit()
         .resume_observation(restore, events()?)
         .await?;
     let resumed = continued
-        .next_within(WAIT)
+        .next_within(verysync_sidecar::NonZeroTimeout::new(WAIT).unwrap())
         .await?
         .ok_or("resume ended early")?;
     assert!(matches!(
@@ -131,7 +131,9 @@ async fn native_observation_resumes_a_folder_and_confirms_the_exact_later_exit()
     continued.close().await?;
     assert_eq!(Sha256::digest(std::fs::read(&sample)?), digest);
 
-    let early = instance.observe_control_exit(&generation, SHORT).await?;
+    let early = instance
+        .observe_control_exit(&generation, verysync_sidecar::NonZeroTimeout::new(SHORT)?)
+        .await?;
     assert_eq!(early.generation, generation);
     assert!(early.waited >= SHORT);
     assert!(matches!(
@@ -144,7 +146,9 @@ async fn native_observation_resumes_a_folder_and_confirms_the_exact_later_exit()
 
     // An explicit separate command is the only shutdown request in this case.
     client.admin().request_shutdown().await?;
-    let later = instance.observe_control_exit(&generation, WAIT).await?;
+    let later = instance
+        .observe_control_exit(&generation, verysync_sidecar::NonZeroTimeout::new(WAIT)?)
+        .await?;
     assert_eq!(later.generation, early.generation);
     let ManagedExitObservationOutcome::Exited(exit) = later.outcome else {
         return Err("waiting for the same generation did not confirm exit".into());
@@ -241,10 +245,16 @@ async fn packed_observer_stops_and_resumes_in_an_independent_process() -> TestRe
     let address = format!("http://{}/", reserved.local_addr()?);
     let options = ManagedOptions::new(
         fixture.program().clone(),
-        fixture.state_directory(),
-        ManagementEndpoint::http(&address)?,
+        verysync_sidecar::LocalAbsolutePath::parse(fixture.state_directory()).unwrap(),
+        verysync_sidecar::managed::ManagedBindTarget::LoopbackHttp {
+            endpoint: verysync_sidecar::managed::LoopbackEndpoint::new(ManagementEndpoint::http(
+                &address,
+            )?)
+            .unwrap(),
+            local_api: verysync_sidecar::managed::HttpLocalApiPolicy::Preserve,
+        },
     )?
-    .startup_timeout(WAIT)?;
+    .startup_timeout(verysync_sidecar::NonZeroTimeout::new(WAIT).unwrap());
     drop(reserved);
     let mut instance = ManagedInstance::start(options).await?;
     let client = instance.client();
@@ -263,7 +273,7 @@ async fn packed_observer_stops_and_resumes_in_an_independent_process() -> TestRe
         .folders()
         .create(&CreateFolderOptions::new(
             watched.clone(),
-            TargetPath::local(folder),
+            TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(folder).unwrap()),
         ))
         .await?;
     collected_files(client, &watched).await?;
@@ -317,7 +327,9 @@ async fn packed_observer_stops_and_resumes_in_an_independent_process() -> TestRe
     assert_eq!(instance.control_generation(), generation);
     assert_eq!(std::fs::read(sample)?, SAMPLE);
     let exit = instance
-        .shutdown(verysync_sidecar::OperationOptions::new(WAIT))
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(WAIT).unwrap(),
+        ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(exit.code == Some(0) && exit.tree_stopped && exit.state_released && !exit.forced);
@@ -357,7 +369,7 @@ async fn native_folder_observation_reopens_saved_cursor_after_owned_generation_c
         .folders()
         .create(&CreateFolderOptions::new(
             watched.clone(),
-            TargetPath::local(folder),
+            TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(folder).unwrap()),
         ))
         .await?;
     collected_files(instance.client(), &watched).await?;
@@ -377,7 +389,12 @@ async fn native_folder_observation_reopens_saved_cursor_after_owned_generation_c
     // Separate native wall-clock seconds even on a fast fixture.
     tokio::time::sleep(Duration::from_millis(1100)).await;
     instance
-        .restart(None, verysync_sidecar::OperationOptions::new(WAIT))
+        .restart(
+            None,
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(WAIT).unwrap(),
+            ),
+        )
         .await?
         .transition
         .expect("authenticated restart");
@@ -398,15 +415,11 @@ async fn native_folder_observation_reopens_saved_cursor_after_owned_generation_c
         .resume_observation(position, events()?)
         .await?;
     assert_eq!(
-        reopened.position().cursor().engine_started_at.as_deref(),
+        reopened.position().cursor().engine_started_at(),
         Some(old_started_at.as_str())
     );
     assert_eq!(
-        reopened
-            .snapshot()
-            .trigger_cursor
-            .engine_started_at
-            .as_deref(),
+        reopened.snapshot().trigger_cursor.engine_started_at(),
         Some(new_started_at.as_str())
     );
     assert_eq!(
@@ -415,17 +428,20 @@ async fn native_folder_observation_reopens_saved_cursor_after_owned_generation_c
     );
     assert_eq!(reopened.snapshot().status.local_files, Some(1));
     let resume_gap = reopened
-        .next_within(WAIT)
+        .next_within(verysync_sidecar::NonZeroTimeout::new(WAIT).unwrap())
         .await?
         .ok_or("resumed observation ended before continuity gap")?;
     assert!(matches!(resume_gap.item, EventStreamItem::Gap(gap)
         if gap.reason == EventGapReason::ResumedContinuityUnverified));
     assert!(matches!(
         resume_gap.refresh,
-        FolderObservationRefresh::Failed(verysync_sidecar::Error::EventGenerationChanged)
+        FolderObservationRefresh::Failed(verysync_sidecar::Error::StateChanged {
+            kind: verysync_sidecar::operation::ChangeKind::Generation,
+            ..
+        })
     ));
     let generation_gap = reopened
-        .next_within(WAIT)
+        .next_within(verysync_sidecar::NonZeroTimeout::new(WAIT).unwrap())
         .await?
         .ok_or("resumed observation ended before native generation gap")?;
     assert!(matches!(generation_gap.item, EventStreamItem::Gap(gap)
@@ -435,14 +451,16 @@ async fn native_folder_observation_reopens_saved_cursor_after_owned_generation_c
         FolderObservationRefresh::Read
     ));
     assert_eq!(
-        reopened.position().cursor().engine_started_at.as_deref(),
+        reopened.position().cursor().engine_started_at(),
         Some(new_started_at.as_str())
     );
     assert_eq!(reopened.snapshot().status.local_files, Some(1));
     reopened.close().await?;
 
     let exit = instance
-        .shutdown(verysync_sidecar::OperationOptions::new(WAIT))
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(WAIT).unwrap(),
+        ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(exit.code == Some(0) && exit.tree_stopped && exit.state_released && !exit.forced);
@@ -485,7 +503,7 @@ async fn native_shared_snapshots_match_individual_observations_after_a_scan() ->
             .folders()
             .create(&CreateFolderOptions::new(
                 id.clone(),
-                TargetPath::local(path),
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(path).unwrap()),
             ))
             .await?;
         collected_files(&client, id).await?;
@@ -543,7 +561,9 @@ async fn native_shared_snapshots_match_individual_observations_after_a_scan() ->
     assert!(group.terminal_error().is_none());
     group.close().await?;
     let exit = instance
-        .shutdown(verysync_sidecar::OperationOptions::new(WAIT))
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(WAIT).unwrap(),
+        ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(exit.code == Some(0) && exit.tree_stopped && exit.state_released && !exit.forced);

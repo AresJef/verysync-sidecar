@@ -48,7 +48,7 @@ async fn native_business_install_timed_out_checkpoint_cannot_replace_the_final_r
     let (late_saved, confirmed_late) = tokio::sync::oneshot::channel();
     let acknowledged = Arc::new(Mutex::new(Some(late_saved)));
     let began_storage = Arc::new(AtomicBool::new(false));
-    let options = OperationOptions::new(Duration::from_secs(30)).save_upgrade_checkpoints({
+    let options = OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap()).save_upgrade_checkpoints({
         let prepared = prepared.clone();
         let finished = finished.clone();
         let began_storage = Arc::clone(&began_storage);
@@ -91,7 +91,7 @@ async fn native_business_install_timed_out_checkpoint_cannot_replace_the_final_r
             }
         }
     });
-    let result = core.install_kernel_upgrade(archive, &asset, options);
+    let result = core.install_kernel_upgrade(verysync_sidecar::LocalAbsolutePath::parse(archive).unwrap(), &asset, options);
     let report = tokio::select! {
         result = result => result?,
         end = relay.stopped() => { end?; return Err("private relay finished early".into()); }
@@ -100,9 +100,7 @@ async fn native_business_install_timed_out_checkpoint_cannot_replace_the_final_r
     assert!(began_storage.load(Ordering::SeqCst), "{report:?}");
     assert!(matches!(
         report.installation.result,
-        Err(Error::Timeout {
-            operation: "save the private upgrade checkpoint"
-        })
+        Err(Error::Timeout { operation: "save the private upgrade checkpoint", .. })
     ));
     assert_eq!(
         report.installation.receipt.outcome(),
@@ -138,7 +136,7 @@ async fn native_business_install_timed_out_checkpoint_cannot_replace_the_final_r
     assert_eq!(hash(&program)?, digest);
     let ended = core
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;

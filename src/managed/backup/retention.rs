@@ -1,7 +1,7 @@
 //! Read-only inventory of private snapshot and restore directories.
 
 use super::{
-    absolute, io_error, linked, native, read_manifest, rejected, state, worker, Control, INCOMPLETE,
+    io_error, linked, native, read_manifest, rejected, state, worker, Control, INCOMPLETE,
 };
 use crate::internal::fs_safe;
 use crate::Result;
@@ -11,7 +11,6 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 mod cleanup;
@@ -198,19 +197,26 @@ impl super::StateBackup {
     /// This copies credentials into the new directory as a regular restore does.
     /// It does not start an engine or remove either directory. If verification
     /// fails, inspect the new directory before disposing of it.
+    ///
+    /// # Errors
+    ///
+    /// Returns `LocalIo` for filesystem failures or `Timeout` if the snapshot worker exceeds its
+    /// deadline. Ownership and integrity checks must succeed.
     pub async fn verify_recovery(
         &self,
-        destination: impl Into<PathBuf>,
-        timeout: Duration,
+        destination: crate::LocalAbsolutePath,
+        timeout: crate::NonZeroTimeout,
     ) -> Result<StateCopyRecoveryWitness> {
-        let destination = destination.into();
-        absolute(&destination)?;
+        let timeout = timeout.as_duration();
+        let destination = destination.into_path_buf();
         let snapshot = self.directory.clone();
         let expected = self.info.manifest_sha256;
-        worker(timeout, move |control| {
+        const ENTRY: crate::ErrorLocation =
+            crate::ErrorLocation::new("StateBackup::verify_recovery", None);
+        worker(&ENTRY, timeout, move |control| {
             let _source_lease = borrow_snapshot(&snapshot)?;
             let (snapshot, manifest, digest) = read_manifest(&snapshot, Some(expected))?;
-            let restored = super::restore(&snapshot, digest, &destination, control)?;
+            let restored = super::restore_manifest(&snapshot, &manifest, &destination, control)?;
             let destination_lease =
                 native::open_existing_private_writable(&restored.join(state::LEASE))
                     .map_err(|error| io_error("open the restored state for verification", error))?;
@@ -292,19 +298,21 @@ pub struct StateCopyInventory {
 /// Only direct children are treated as possible copies. Per-copy byte counts stop
 /// at the SDK snapshot entry/depth bounds. Links, unknown formats, and interrupted
 /// reads stay unverified. This does not create directories or update copy metadata.
+///
+/// # Errors
+///
+/// Returns `LocalIo` for filesystem failures or `Timeout` if the snapshot worker exceeds its
+/// deadline. Ownership and integrity checks must succeed.
 pub async fn inspect_state_copies(
-    parent: impl Into<PathBuf>,
-    max_children: usize,
-    timeout: Duration,
+    parent: crate::LocalAbsolutePath,
+    max_children: crate::managed::InventoryLimit,
+    timeout: crate::NonZeroTimeout,
 ) -> Result<StateCopyInventory> {
-    let parent = parent.into();
-    absolute(&parent)?;
-    if !(1..=1024).contains(&max_children) {
-        return Err(rejected(
-            "the state-copy inventory requires a limit of 1 through 1024 children",
-        ));
-    }
-    worker(timeout, move |control| {
+    let timeout = timeout.as_duration();
+    let parent = parent.into_path_buf();
+    let max_children = max_children.get();
+    const ENTRY: crate::ErrorLocation = crate::ErrorLocation::new("inspect_state_copies", None);
+    worker(&ENTRY, timeout, move |control| {
         inventory(&parent, max_children, control)
     })
     .await
@@ -465,27 +473,37 @@ mod tests {
             &incomplete.join(INCOMPLETE),
             b"incomplete private snapshot\n",
         )?;
-        let observed = inspect_state_copies(&repository, 16, Duration::from_secs(5)).await?;
+        let observed = inspect_state_copies(
+            crate::LocalAbsolutePath::parse(&repository)?,
+            crate::managed::InventoryLimit::new(16)?,
+            crate::NonZeroTimeout::from_secs(5)?,
+        )
+        .await?;
         assert_eq!(observed.entries[0].kind, StateCopyKind::Active);
-        let mut policy = StateCopyPolicy::new();
-        policy.max_copies = Some(0);
-        policy.include_incomplete = true;
+        let policy = StateCopyPolicy::new()
+            .max_copies(0)
+            .include_incomplete(true);
         let before = preview_state_copy_cleanup(
-            &repository,
+            crate::LocalAbsolutePath::parse(&repository)?,
             policy.clone(),
             None,
-            16,
-            Duration::from_secs(5),
+            crate::managed::InventoryLimit::new(16)?,
+            crate::NonZeroTimeout::from_secs(5)?,
         )
         .await?;
         assert_eq!(before.removals().len(), 0);
         assert!(!before.limits_satisfied);
         drop(active);
-        let ready =
-            preview_state_copy_cleanup(&repository, policy, None, 16, Duration::from_secs(5))
-                .await?;
+        let ready = preview_state_copy_cleanup(
+            crate::LocalAbsolutePath::parse(&repository)?,
+            policy,
+            None,
+            crate::managed::InventoryLimit::new(16)?,
+            crate::NonZeroTimeout::from_secs(5)?,
+        )
+        .await?;
         assert_eq!(ready.removals().len(), 1);
-        let done = apply_state_copy_cleanup(ready, Duration::from_secs(5)).await?;
+        let done = apply_state_copy_cleanup(ready, crate::NonZeroTimeout::from_secs(5)?).await?;
         assert!(done.error.is_none(), "{:?}", done.error);
         assert_eq!((done.removed, done.preserved), (1, 0));
         assert!(!incomplete.exists());

@@ -3,13 +3,17 @@
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
+pub(in crate::managed) use unix::create_direct_output;
+#[cfg(unix)]
 pub(crate) use unix::*;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
+pub(in crate::managed) use windows::create_direct_output;
+#[cfg(windows)]
 pub(crate) use windows::*;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct FileIdentity {
     volume: u64,
     file: [u8; 16],
@@ -31,7 +35,6 @@ pub(crate) fn private_test_directory(root: &std::path::Path) -> std::path::PathB
     path
 }
 
-#[cfg(feature = "download")]
 mod preparation {
     #[cfg(unix)]
     use std::fs::File;
@@ -51,11 +54,17 @@ mod preparation {
     }
 
     impl Directory {
-        pub(crate) fn verify(&self) -> io::Result<()> {
+        pub(crate) fn verify_identity(&self) -> io::Result<()> {
             let current = Self::walk(&self.path)?;
             if current.identity()? != self.identity()? {
-                return Err(io::Error::other("preparation directory changed"));
+                return Err(io::Error::other("directory changed"));
             }
+            Ok(())
+        }
+
+        #[cfg(feature = "download")]
+        pub(crate) fn verify(&self) -> io::Result<()> {
+            self.verify_identity()?;
             self.check_private()
         }
     }
@@ -73,5 +82,4 @@ mod preparation {
             .ok_or_else(|| io::Error::other("expected a single file name"))
     }
 }
-#[cfg(feature = "download")]
 pub(crate) use preparation::Directory;

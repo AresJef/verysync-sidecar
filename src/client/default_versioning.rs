@@ -16,6 +16,7 @@ impl Client {
         &self,
         expected: FolderVersioningConfiguration,
     ) -> Result<FolderVersioningUpdate> {
+        expected.validate_for_target(self.folder_path_style()?)?;
         let url = self
             .connection
             .management_url("rest/config/defaults/folder", &[])?;
@@ -32,6 +33,7 @@ impl Client {
             Error::MutationOutcomeUnknown {
                 operation: "read back default versioning",
                 source: Box::new(source),
+                context: crate::error::context!("FoldersClient::default_versioning", Dispatch),
             }
         })?;
         Ok(FolderVersioningUpdate {
@@ -43,39 +45,85 @@ impl Client {
 impl crate::folders::FoldersClient<'_> {
     /// Read the versioner inherited by future folders after checking identity.
     /// Existing folders and archived bytes are not changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Transport` or `Timeout` if the request fails, `Http` for an unsuccessful HTTP
+    /// response or `InvalidResponse` if the reply cannot be decoded.
     pub async fn default_versioning(self) -> Result<FolderVersioningConfiguration> {
-        self.0.system_status().await?;
-        self.0.read_default_versioning().await
+        crate::error::at_entry!("FoldersClient::default_versioning", async move {
+            self.0.system_status().await?;
+            self.0.read_default_versioning().await
+        })
+        .await
     }
 
     /// Select a future-folder version policy, retaining archive location and
     /// unknown/inactive parameters. Existing folders remain independent. No
     /// cleanup, command, migration, restart, rollback or retry is run by the SDK.
     /// An external policy can execute its explicit command on future native archives.
+    ///
+    /// # Errors
+    ///
+    /// Preflight failures and explicit access refusals can return directly. If dispatch leaves the
+    /// outcome uncertain, keep [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// and check the affected state before retrying.
     pub async fn set_default_versioning(
         self,
         policy: FolderVersioningPolicy,
     ) -> Result<FolderVersioningUpdate> {
-        policy.validate()?;
-        let _guard = self.0.connection.mutation_lock.lock().await;
-        self.0.system_status().await?;
-        let mut expected = self.0.read_default_versioning().await?;
-        policy.apply(&mut expected)?;
-        self.0.write_default_versioning(expected).await
+        crate::error::at_entry!("FoldersClient::set_default_versioning", async move {
+            policy.validate().map_err(|error| {
+                crate::core::validation_at(
+                    error,
+                    crate::error::context!(
+                        "FoldersClient::set_default_versioning",
+                        Validate,
+                        Some("policy")
+                    ),
+                )
+            })?;
+            let _guard = self.0.connection.mutation_lock.lock().await;
+            self.0.system_status().await?;
+            let mut expected = self.0.read_default_versioning().await?;
+            policy.apply(&mut expected)?;
+            self.0.write_default_versioning(expected).await
+        })
+        .await
     }
 
     /// Select a target archive location inherited by future folders. Existing
     /// archives are not moved or deleted. The SDK does not open target paths.
+    ///
+    /// # Errors
+    ///
+    /// Preflight failures and explicit access refusals can return directly. If dispatch leaves the
+    /// outcome uncertain, keep [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// and check the affected state before retrying.
     pub async fn set_default_archive_location(
         self,
         location: &VersionArchiveLocation,
     ) -> Result<FolderVersioningUpdate> {
-        let path = location.protocol(self.0.folder_path_style()?)?;
-        let _guard = self.0.connection.mutation_lock.lock().await;
-        self.0.system_status().await?;
-        let mut expected = self.0.read_default_versioning().await?;
-        expected.filesystem_path = path.to_owned();
-        expected.filesystem_type = "basic".into();
-        self.0.write_default_versioning(expected).await
+        crate::error::at_entry!("FoldersClient::set_default_archive_location", async move {
+            let path = location
+                .protocol(self.0.folder_path_style()?)
+                .map_err(|error| {
+                    crate::core::validation_at(
+                        error,
+                        crate::error::context!(
+                            "FoldersClient::set_default_archive_location",
+                            Validate,
+                            Some("location")
+                        ),
+                    )
+                })?;
+            let _guard = self.0.connection.mutation_lock.lock().await;
+            self.0.system_status().await?;
+            let mut expected = self.0.read_default_versioning().await?;
+            expected.filesystem_path = path.to_owned();
+            expected.filesystem_type = location.filesystem_type().to_owned();
+            self.0.write_default_versioning(expected).await
+        })
+        .await
     }
 }

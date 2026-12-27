@@ -228,7 +228,8 @@ fn copy_sleep_role_program(root: &std::path::Path, state: &str) -> TestResult<Ma
         .open(&program)?
         .write_all(&original)?;
     Ok(ManagedOptions::new(
-        LocalProgram::new(program)?.expected_sha256(digest.into()),
+        LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(program)?)
+            .expected_sha256(digest.into()),
         base.state_directory(),
         base.management_endpoint().clone(),
     )?
@@ -338,7 +339,10 @@ async fn run_sleep_policy_case(root: &Path) -> TestResult {
                     verysync_sidecar::admin::PreferenceChange::Network(
                         &NetworkPatch::default().reconnection_interval_seconds(5),
                     ),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap(),
+                    ),
                 )
                 .await?,
         );
@@ -357,9 +361,7 @@ async fn run_sleep_policy_case(root: &Path) -> TestResult {
                         .addresses(addresses)
                         .compression(DeviceCompression::Never)
                         .allowed_transports(vec![DeviceTransport::Tcp])
-                        .advanced_configuration(
-                            DeviceAdvancedPatch::default().num_connections(1),
-                        )?,
+                        .advanced_configuration(DeviceAdvancedPatch::default().num_connections(1)),
                 ),
             )
             .await?;
@@ -370,10 +372,15 @@ async fn run_sleep_policy_case(root: &Path) -> TestResult {
             .change_preferences(
                 verysync_sidecar::admin::PreferenceChange::Bandwidth(
                     &BandwidthPatch::default()
-                        .max_send_kib_per_second(1024)
+                        .max_send_kib_per_second(verysync_sidecar::RateLimitKibPerSecond::Limited(
+                            std::num::NonZeroU32::new(1024).unwrap(),
+                        ))
                         .limit_in_lan(true),
                 ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                ),
             )
             .await?,
     );
@@ -391,12 +398,24 @@ async fn run_sleep_policy_case(root: &Path) -> TestResult {
     let af = a
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                rw,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     let bf = b
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(ro, TargetPath::local(&received)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                ro,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&received).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     a.client()
         .folders()
@@ -435,7 +454,12 @@ async fn run_sleep_policy_case(root: &Path) -> TestResult {
                         verysync_sidecar::admin::PreferenceChange::General(
                             &GeneralOptionsPatch::default().disable_system_sleep_on_sync(enabled),
                         ),
-                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                        verysync_sidecar::OperationOptions::new(
+                            verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(
+                                30,
+                            ))
+                            .unwrap(),
+                        ),
                     )
                     .await?,
             );

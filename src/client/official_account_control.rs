@@ -30,8 +30,10 @@ impl Client {
         use OfficialAccountState::{LoggedIn, LoggedOut, Unknown};
         use OfficialAccountWorkflowOutcome as Outcome;
         if expected_uid.is_some_and(|uid| uid <= 0) {
-            return Err(Error::InvalidIdentity {
+            return Err(Error::InvalidInput {
                 reason: "an expected official account ID must be positive",
+                issue: crate::InputIssue::OutOfRange,
+                context: crate::error::context!("AdminClient::official_account_status", Validate),
             });
         }
         let context = options.start()?;
@@ -39,9 +41,13 @@ impl Client {
             AccountRequest::Login(credentials) => (
                 reqwest::Method::POST,
                 "rest/account/login",
-                Some(serde_json::to_value(credentials).map_err(|_| {
-                    Error::InvalidConfiguration {
-                        reason: "cannot encode official account credentials",
+                Some(serde_json::to_value(credentials).map_err(|source| {
+                    crate::Error::EncodingFailed {
+                        source: crate::OpaqueError::new(source, crate::ErrorCategory::LocalSystem),
+                        context: crate::error::context!(
+                            "AdminClient::official_account_status",
+                            Preflight
+                        ),
                     }
                 })?),
                 LoggedIn,
@@ -83,19 +89,37 @@ impl Client {
                     || (state == LoggedIn
                         && (desired == LoggedIn || (expected_uid.is_some() && !exact_uid)))
                 {
-                    return Err(Error::InvalidConfiguration {
+                    return Err(Error::PreconditionFailed {
                         reason: "the current account does not match the authorized account change",
+                        condition: crate::Precondition::AccountState,
+                        context: crate::error::context!(
+                            "AdminClient::official_account_status",
+                            Preflight
+                        ),
                     });
                 }
                 if tokio::time::Instant::now() >= dispatch {
-                    return Err(Error::Timeout { operation });
+                    return Err(Error::Timeout {
+                        operation,
+                        source: None,
+                        context: crate::error::context!(
+                            "AdminClient::official_account_status",
+                            Receive
+                        ),
+                    });
                 }
                 let request = self
                     .connection
                     .authorized_request(method, url, body.as_ref());
                 let response = self
                     .connection
-                    .send_workflow_write(operation, request, &context, &mut report.write)
+                    .send_workflow_write(
+                        operation,
+                        request,
+                        &context,
+                        &mut report.write,
+                        body.as_ref(),
+                    )
                     .await?;
                 account_acknowledgement(operation, response.status, response.body).map(Some)
             })
@@ -104,8 +128,11 @@ impl Client {
             Ok(None) => report.outcome = Outcome::AlreadyMatches,
             attempted => {
                 report.original = Some(attempted.and_then(|ack| {
-                    ack.ok_or(Error::ManagedFailure {
-                        reason: "the account workflow did not retain its acknowledgement",
+                    ack.ok_or(Error::InternalInvariant {
+                        context: crate::error::context!(
+                            "AdminClient::official_account_status",
+                            Dispatch
+                        ),
                     })
                 }));
                 if report.write.response_complete
@@ -190,19 +217,28 @@ impl crate::admin::AdminClient<'_> {
     /// Read the actual official-account object and verify the handshake identity.
     /// Missing/null/malformed account data is an error, not an empty logged-out
     /// state. No cloud request, login, license refresh or GUI change is made.
+    ///
+    /// # Errors
+    ///
+    /// Returns `IdentityMismatch` if the responding device differs from the connected device.
+    /// Transport and response decoding errors also propagate.
     pub async fn official_account_status(self) -> Result<OfficialAccountStatus> {
-        let wire: AccountStatusWire = self
-            .0
-            .connection
-            .get_json("read official account status", "rest/system/status")
-            .await?;
-        if wire.device_id != self.0.instance.device_id {
-            return Err(Error::IdentityMismatch {
-                expected: self.0.instance.device_id.clone(),
-                actual: wire.device_id,
-            });
-        }
-        Ok(wire.account)
+        crate::error::at_entry!("AdminClient::official_account_status", async move {
+            let wire: AccountStatusWire = self
+                .0
+                .connection
+                .get_json("read official account status", "rest/system/status")
+                .await?;
+            if wire.device_id != self.0.instance.device_id {
+                return Err(Error::IdentityMismatch {
+                    expected: self.0.instance.device_id.clone(),
+                    actual: wire.device_id,
+                    context: crate::error::context!("AdminClient::official_account_status", Verify),
+                });
+            }
+            Ok(wire.account)
+        })
+        .await
     }
 
     /// Submit explicit official credentials once to this core. The core can
@@ -210,37 +246,62 @@ impl crate::admin::AdminClient<'_> {
     /// an account, accept terms, consume a trial or change GUI credentials.
     /// Inspect both the acknowledgement and observed state; unknown outcomes
     /// are never retried, rolled back or turned into authentication success.
+    ///
+    /// # Errors
+    ///
+    /// Preflight failures and explicit access refusals can return directly. If dispatch leaves the
+    /// outcome uncertain, keep [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// and check the affected state before retrying.
     pub async fn login_official_account(
         self,
         credentials: &OfficialAccountCredentials,
     ) -> Result<OfficialAccountChange> {
-        let body = serde_json::to_value(credentials).map_err(|_| Error::InvalidConfiguration {
-            reason: "cannot encode official account credentials",
-        })?;
-        self.0
-            .change_official_account(
-                reqwest::Method::POST,
-                "rest/account/login",
-                Some(&body),
-                OfficialAccountState::LoggedIn,
-                "log in to native official account",
-            )
-            .await
+        crate::error::at_entry!("AdminClient::login_official_account", async move {
+            let body = serde_json::to_value(credentials).map_err(|source| {
+                crate::Error::EncodingFailed {
+                    source: crate::OpaqueError::new(source, crate::ErrorCategory::LocalSystem),
+                    context: crate::error::context!(
+                        "AdminClient::login_official_account",
+                        Validate,
+                        Some("credentials")
+                    ),
+                }
+            })?;
+            self.0
+                .change_official_account(
+                    reqwest::Method::POST,
+                    "rest/account/login",
+                    Some(&body),
+                    OfficialAccountState::LoggedIn,
+                    "log in to native official account",
+                )
+                .await
+        })
+        .await
     }
 
     /// Explicitly request official-account logout once. The native GET changes
     /// account state and is serialized as a mutation. It does not log out the
     /// local GUI, rotate its API key, stop the core or revoke every cloud token.
+    ///
+    /// # Errors
+    ///
+    /// Preflight failures and explicit access refusals can return directly. If dispatch leaves the
+    /// outcome uncertain, keep [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// and check the affected state before retrying.
     pub async fn logout_official_account(self) -> Result<OfficialAccountChange> {
-        self.0
-            .change_official_account(
-                reqwest::Method::GET,
-                "rest/account/logout",
-                None,
-                OfficialAccountState::LoggedOut,
-                "log out of native official account",
-            )
-            .await
+        crate::error::at_entry!("AdminClient::logout_official_account", async move {
+            self.0
+                .change_official_account(
+                    reqwest::Method::GET,
+                    "rest/account/logout",
+                    None,
+                    OfficialAccountState::LoggedOut,
+                    "log out of native official account",
+                )
+                .await
+        })
+        .await
     }
 
     /// Sign in once and check the resulting account on the selected device.
@@ -249,28 +310,58 @@ impl crate::admin::AdminClient<'_> {
     /// if the reply is lost. A matching existing UID needs no new login.
     /// Checking the SDK's local account report does not contact the provider or
     /// confirm cloud-token revocation or entitlement.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for invalid operation setup. Check `Ok(report)` for `NotSubmitted`,
+    /// `Rejected`, `Unconfirmed` or `CurrentDiffers` before treating the change as verified.
+    /// Distinguish preflight failures and explicit refusals from a reported
+    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
     pub async fn login_official_account_and_verify(
         self,
         credentials: &OfficialAccountCredentials,
         expected_uid: Option<i64>,
         options: OperationOptions,
     ) -> Result<OfficialAccountWorkflowReport> {
-        self.0
-            .official_account_workflow(AccountRequest::Login(credentials), expected_uid, options)
-            .await
+        crate::error::at_entry!(
+            "AdminClient::login_official_account_and_verify",
+            async move {
+                self.0
+                    .official_account_workflow(
+                        AccountRequest::Login(credentials),
+                        expected_uid,
+                        options,
+                    )
+                    .await
+            }
+        )
+        .await
     }
 
     /// Sign out once, then check the selected device's current account state.
     /// An already signed-out device needs no new request. When an expected UID
     /// is supplied, the SDK refuses to sign out a different account.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for invalid operation setup. Check `Ok(report)` for `NotSubmitted`,
+    /// `Rejected`, `Unconfirmed` or `CurrentDiffers` before treating the change as verified.
+    /// Distinguish preflight failures and explicit refusals from a reported
+    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
     pub async fn logout_official_account_and_verify(
         self,
         expected_uid: Option<i64>,
         options: OperationOptions,
     ) -> Result<OfficialAccountWorkflowReport> {
-        self.0
-            .official_account_workflow(AccountRequest::Logout, expected_uid, options)
-            .await
+        crate::error::at_entry!(
+            "AdminClient::logout_official_account_and_verify",
+            async move {
+                self.0
+                    .official_account_workflow(AccountRequest::Logout, expected_uid, options)
+                    .await
+            }
+        )
+        .await
     }
 }
 
@@ -278,14 +369,20 @@ fn account_acknowledgement(
     operation: &'static str,
     status: u16,
     bytes: Vec<u8>,
-) -> Result<ResponseDiagnostic> {
+) -> Result<crate::ResponseReceipt> {
     let invalid = || {
         mutation_error(
             operation,
             true,
             Error::InvalidResponse {
                 operation,
-                response: ResponseDiagnostic::new(status, bytes.clone()),
+                response: Some(ResponseDiagnostic::new(status, &bytes)),
+                issue: crate::ResponseIssue::Decode,
+                source: None,
+                context: crate::error::context!(
+                    "AdminClient::logout_official_account_and_verify",
+                    Receive
+                ),
             },
         )
     };
@@ -305,7 +402,11 @@ fn account_acknowledgement(
         return Err(Error::OfficialAccountRejected {
             code,
             response: ResponseDiagnostic::new(status, bytes),
+            context: crate::error::context!(
+                "AdminClient::logout_official_account_and_verify",
+                Receive
+            ),
         });
     }
-    Ok(ResponseDiagnostic::new(status, bytes))
+    Ok(crate::ResponseReceipt::new(status, bytes))
 }

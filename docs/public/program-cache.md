@@ -17,7 +17,7 @@ use verysync_sidecar::{releases::BuildVariant, managed::CachePolicy, ProgramCach
 let asset = OfficialProgram::select(&PinnedVersion::new("v2.33.2")?,
     ProgramTarget::new(ProgramOs::Linux, ProgramArchitecture::Amd64,
         BuildVariant::Standard))?;
-let cache = ProgramCache::new(root)?;
+let cache = ProgramCache::new(verysync_sidecar::LocalAbsolutePath::new(root)?)?;
 let ready = cache.resolve(asset.clone(), CachePolicy::DownloadMissing).await?;
 let program = ready.program().clone();
 // A separate explicit ManagedInstance::start can use this pinned LocalProgram.
@@ -30,7 +30,7 @@ assert_eq!(offline.program().path(), program.path());
 `Offline` never downloads or initializes a missing cache. A valid hit is read
 again and checked against its exact version, target, archive identity, recorded
 inner byte length and SHA-256, native privacy and executable permissions.
-`CacheMiss` distinguishes an unavailable complete entry; `CacheCorrupt` reports
+`CacheMiss` distinguishes an unavailable complete entry; `InvalidArtifact` reports
 an invalid index or changed executable. It never treats a partial download as a
 usable program, switches to another target or chooses a newer version.
 
@@ -51,9 +51,20 @@ program exists and use a same-directory atomic file replacement.
 Every successful replacement gets a new immutable generation path. The cache
 never overwrites, deletes or repairs an old executable in place. An already
 running instance retains the same bytes and path, including persistent instances
-whose original controller has exited. There is no automatic eviction or pruning;
-old generations consume disk space until the caller explicitly removes them
-after establishing that they are unused. Cache resolution does not infer that
+whose original controller has exited. Configure `CacheQuota` to bound admitted bytes and generations.
+`CacheAutoCleanup::Disabled` is the default. Before opting into
+`CacheAutoCleanup::Conservative`, review retained generations and running
+programs with `cache.inventory(references, limit).await`. Supply an
+`InventoryLimit` and at most 256 references. More references return
+`LimitExceeded` for `LimitResource::InputItems`. A successful inventory can be
+partial. Check `complete` and `indexes_complete` before drawing conclusions
+about missing generations. Establish exclusive use before calling
+`cache.prune_retained(options).await`. If either flag is false on its own scan,
+pruning stops before removal with `LimitExceeded` for
+`LimitResource::InventoryEntries`. Both operations can return `LocalIo` for
+filesystem failures.
+
+Cache resolution does not infer that
 a program has stopped merely because a controller's lock or process disappeared.
 
 Cancellation can race a completed index commit. In that case the complete entry

@@ -43,7 +43,10 @@ async fn prepare(core: &ManagedInstance) -> TestResult {
                         .overwrite_remote_device_names_on_connect(false)
                         .disable_system_sleep_on_sync(false),
                 ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                ),
             )
             .await?,
     );
@@ -188,7 +191,13 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
     let af = a
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                rw,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     let mut pending = Vec::new();
     for index in 0..3 {
@@ -217,7 +226,7 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
                                 DeviceAdvancedPatch::default()
                                     .num_connections(1)
                                     .max_request_kib(131072),
-                            )?,
+                            ),
                     ),
                 )
                 .await?;
@@ -240,7 +249,13 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
         let folder = core
             .client()
             .folders()
-            .join(&JoinFolderOptions::new(ro, TargetPath::local(&path)).paused(true))
+            .join(
+                &JoinFolderOptions::new(
+                    ro,
+                    TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&path).unwrap()),
+                )
+                .paused(true),
+            )
             .await?
             .configuration
             .id;
@@ -291,7 +306,12 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
                     .admin()
                     .change_preferences(
                         verysync_sidecar::admin::PreferenceChange::General(&patch),
-                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                        verysync_sidecar::OperationOptions::new(
+                            verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(
+                                30,
+                            ))
+                            .unwrap(),
+                        ),
                     )
                     .await?,
             );
@@ -334,10 +354,17 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
                 .change_preferences(
                     verysync_sidecar::admin::PreferenceChange::Bandwidth(
                         &BandwidthPatch::default()
-                            .max_send_kib_per_second(512)
+                            .max_send_kib_per_second(
+                                verysync_sidecar::RateLimitKibPerSecond::Limited(
+                                    std::num::NonZeroU32::new(512).unwrap(),
+                                ),
+                            )
                             .limit_in_lan(true),
                     ),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap(),
+                    ),
                 )
                 .await?,
         );
@@ -378,7 +405,10 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
         let indexed = a
             .client()
             .sync()
-            .index_file_info(&af.configuration.id, &TargetPath::local(&name))
+            .index_file_info(
+                &af.configuration.id,
+                &TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&name).unwrap()),
+            )
             .await?;
         assert_eq!(indexed.global.size, 96 * 1024 * 1024);
         assert_eq!(indexed.global.num_blocks, 768);
@@ -437,7 +467,12 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
                             .core
                             .client()
                             .sync()
-                            .index_file_info(&receiver.folder, &TargetPath::local(&name))
+                            .index_file_info(
+                                &receiver.folder,
+                                &TargetPath::local(
+                                    verysync_sidecar::LocalAbsolutePath::parse(&name).unwrap(),
+                                ),
+                            )
                             .await?;
                         if status.global_files != Some(phase as u64 + 1)
                             || status.local_files != Some(phase as u64)
@@ -456,10 +491,10 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
             let stage = format!("hold_and_snapshot[{index}]");
             let limits = serde_json::json!({"request":10,"inspect":10});
             admission.observe(&stage, limits, async {
-                let patch = BandwidthPatch::default().max_send_kib_per_second(1).limit_in_lan(true);
+                let patch = BandwidthPatch::default().max_send_kib_per_second(verysync_sidecar::RateLimitKibPerSecond::Limited(std::num::NonZeroU32::new(1).unwrap())).limit_in_lan(true);
                 let report = a.client().admin().change_preferences(
                     verysync_sidecar::admin::PreferenceChange::Bandwidth(&patch),
-                    verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+                    verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap()),
                 ).await?;
                 let completion = report.completion();
                 report.original?;
@@ -503,10 +538,17 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
                     .change_preferences(
                         verysync_sidecar::admin::PreferenceChange::Bandwidth(
                             &BandwidthPatch::default()
-                                .max_send_kib_per_second(0)
+                                .max_send_kib_per_second(
+                                    verysync_sidecar::RateLimitKibPerSecond::Unlimited,
+                                )
                                 .limit_in_lan(true),
                         ),
-                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                        verysync_sidecar::OperationOptions::new(
+                            verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(
+                                30,
+                            ))
+                            .unwrap(),
+                        ),
                     )
                     .await?;
                 let completion = report.completion();
@@ -633,13 +675,18 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
     let started = tokio::time::Instant::now();
     let budget = Duration::from_secs(30);
     let exits = tokio::join!(
-        a.shutdown(verysync_sidecar::OperationOptions::new(budget)),
-        r0.core
-            .shutdown(verysync_sidecar::OperationOptions::new(budget)),
-        r1.core
-            .shutdown(verysync_sidecar::OperationOptions::new(budget)),
-        r2.core
-            .shutdown(verysync_sidecar::OperationOptions::new(budget)),
+        a.shutdown(verysync_sidecar::OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(budget).unwrap()
+        )),
+        r0.core.shutdown(verysync_sidecar::OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(budget).unwrap()
+        )),
+        r1.core.shutdown(verysync_sidecar::OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(budget).unwrap()
+        )),
+        r2.core.shutdown(verysync_sidecar::OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(budget).unwrap()
+        )),
     );
     let mut first_error = None;
     for (actor, result) in [

@@ -8,12 +8,13 @@ use std::path::Path;
 use std::time::Duration;
 use verysync_sidecar::{
     folders::CreateFolderOptions, folders::FolderPatch, sync::EventCursor, sync::EventGapReason,
-    sync::EventKind, sync::EventOptions, sync::EventSource, sync::EventStreamItem,
+    sync::EventKind, sync::EventSource, sync::EventStreamItem, sync::EventStreamPolicy,
     sync::EventSubscription, Client, FolderId, ManagedInstance, TargetPath,
 };
 
-fn fast() -> TestResult<EventOptions> {
-    Ok(EventOptions::default().poll_interval(Duration::from_millis(20))?)
+fn fast() -> TestResult<EventStreamPolicy> {
+    Ok(EventStreamPolicy::default()
+        .poll_interval(verysync_sidecar::NonZeroTimeout::new(Duration::from_millis(20)).unwrap())?)
 }
 async fn next(stream: &mut EventSubscription) -> TestResult<EventStreamItem> {
     Ok(tokio::time::timeout(Duration::from_secs(15), stream.next())
@@ -57,15 +58,23 @@ async fn actual_changes_unknown_events_and_backpressure_preserve_the_engine_and_
     let client = owner.client().clone();
     let identity = client.instance().device_id.clone();
     let current = client.system_status().await?;
-    let resume = EventCursor {
-        source: EventSource::Standard,
-        device_id: identity.clone(),
-        engine_started_at: current.start_time,
-        last_id: 0,
-    };
+    let resume = EventCursor::new(
+        EventSource::Standard,
+        identity.clone(),
+        current.start_time,
+        0,
+    )
+    .unwrap();
     let key = credential(&state)?;
     let mut stream = client
-        .subscribe_events(fast()?.resume_from(resume)?)
+        .sync()
+        .subscribe_events(
+            verysync_sidecar::sync::ManagementEventSource::new(
+                verysync_sidecar::sync::EventSource::Standard,
+                Some(resume),
+            )?,
+            fast()?,
+        )
         .await?;
     assert!(
         matches!(next(&mut stream).await?,EventStreamItem::Gap(g) if g.reason==EventGapReason::ResumedContinuityUnverified)
@@ -85,7 +94,15 @@ async fn actual_changes_unknown_events_and_backpressure_preserve_the_engine_and_
     let id = FolderId::parse("sidecar-event-sample")?;
     client
         .folders()
-        .create(&CreateFolderOptions::new(id.clone(), TargetPath::local(path.clone())).paused(true))
+        .create(
+            &CreateFolderOptions::new(
+                id.clone(),
+                TargetPath::local(
+                    verysync_sidecar::LocalAbsolutePath::parse(path.clone()).unwrap(),
+                ),
+            )
+            .paused(true),
+        )
         .await?;
     client.folders().set_paused(&id, false).await?;
     client.folders().set_paused(&id, true).await?;
@@ -122,7 +139,13 @@ async fn actual_changes_unknown_events_and_backpressure_preserve_the_engine_and_
     assert!(secret_payload);
     stream.close().await?;
     authenticated(&client, &identity).await?;
-    let mut slow = client.subscribe_events(fast()?.queue_capacity(2)?).await?;
+    let mut slow = client
+        .sync()
+        .subscribe_events(
+            verysync_sidecar::sync::ManagementEventSource::default(),
+            fast()?.queue_capacity(2)?,
+        )
+        .await?;
     let unconsumed = slow.cursor().clone();
     client.folders().set_paused(&id, false).await?;
     client.folders().set_paused(&id, true).await?;
@@ -143,11 +166,18 @@ async fn actual_changes_unknown_events_and_backpressure_preserve_the_engine_and_
         return Err("second queued real event missing".into());
     };
     assert!(
-        first.cursor.last_id > unconsumed.last_id && second.cursor.last_id > first.cursor.last_id
+        first.cursor.last_id() > unconsumed.last_id()
+            && second.cursor.last_id() > first.cursor.last_id()
     );
     slow.close().await?;
     authenticated(&client, &identity).await?;
-    let dropped = client.subscribe_events(fast()?).await?;
+    let dropped = client
+        .sync()
+        .subscribe_events(
+            verysync_sidecar::sync::ManagementEventSource::default(),
+            fast()?,
+        )
+        .await?;
     drop(dropped);
     authenticated(&client, &identity).await?;
     assert_eq!(
@@ -180,11 +210,22 @@ async fn real_tail_loss_future_cursor_and_restart_report_gaps_and_resume_explici
     client
         .folders()
         .create(
-            &CreateFolderOptions::new(id.clone(), TargetPath::local(state.join("gap sample")))
-                .paused(true),
+            &CreateFolderOptions::new(
+                id.clone(),
+                TargetPath::local(
+                    verysync_sidecar::LocalAbsolutePath::parse(state.join("gap sample")).unwrap(),
+                ),
+            )
+            .paused(true),
         )
         .await?;
-    let baseline = client.subscribe_events(fast()?).await?;
+    let baseline = client
+        .sync()
+        .subscribe_events(
+            verysync_sidecar::sync::ManagementEventSource::default(),
+            fast()?,
+        )
+        .await?;
     let cursor = baseline.cursor().clone();
     baseline.close().await?;
     for number in 0..4 {
@@ -194,7 +235,14 @@ async fn real_tail_loss_future_cursor_and_restart_report_gaps_and_resume_explici
             .await?;
     }
     let mut tail = client
-        .subscribe_events(fast()?.batch_limit(1)?.resume_from(cursor)?)
+        .sync()
+        .subscribe_events(
+            verysync_sidecar::sync::ManagementEventSource::new(
+                verysync_sidecar::sync::EventSource::Standard,
+                Some(cursor),
+            )?,
+            fast()?.batch_limit(1)?,
+        )
         .await?;
     // A small requested tail deliberately discards available intermediate IDs.
     let gap = tokio::time::timeout(Duration::from_secs(10), async {
@@ -207,16 +255,24 @@ async fn real_tail_loss_future_cursor_and_restart_report_gaps_and_resume_explici
         }
     })
     .await??;
-    assert!(gap.resume_from.last_id > gap.previous.last_id);
+    assert!(gap.resume_from.last_id() > gap.previous.last_id());
     tail.close().await?;
-    let future = EventCursor {
-        source: EventSource::Standard,
-        device_id: identity.clone(),
-        engine_started_at: client.system_status().await?.start_time,
-        last_id: 1_000_000,
-    };
+    let future = EventCursor::new(
+        EventSource::Standard,
+        identity.clone(),
+        client.system_status().await?.start_time,
+        1_000_000,
+    )
+    .unwrap();
     let mut ahead = client
-        .subscribe_events(fast()?.resume_from(future)?)
+        .sync()
+        .subscribe_events(
+            verysync_sidecar::sync::ManagementEventSource::new(
+                verysync_sidecar::sync::EventSource::Standard,
+                Some(future),
+            )?,
+            fast()?,
+        )
         .await?;
     assert!(
         matches!(next(&mut ahead).await?,EventStreamItem::Gap(g) if g.reason==EventGapReason::ResumedContinuityUnverified)
@@ -226,11 +282,17 @@ async fn real_tail_loss_future_cursor_and_restart_report_gaps_and_resume_explici
     );
     ahead.close().await?;
     authenticated(&client, &identity).await?;
-    let policy = fast()?
-        .reconnect_attempts(64)?
-        .reconnect_delay(Duration::from_millis(500))?;
-    let mut stream = client.subscribe_events(policy).await?;
-    let first_start = stream.cursor().engine_started_at.clone();
+    let policy = fast()?.reconnect_attempts(64)?.reconnect_delay(
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_millis(500)).unwrap(),
+    )?;
+    let mut stream = client
+        .sync()
+        .subscribe_events(
+            verysync_sidecar::sync::ManagementEventSource::default(),
+            policy,
+        )
+        .await?;
+    let first_start = stream.cursor().engine_started_at().map(str::to_owned);
     let exit = crate::lifecycle::shutdown(&mut owner).await?;
     assert!(exit.tree_stopped);
     assert!(
@@ -239,7 +301,9 @@ async fn real_tail_loss_future_cursor_and_restart_report_gaps_and_resume_explici
     owner
         .restart(
             None,
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?
         .transition
@@ -270,7 +334,7 @@ async fn real_tail_loss_future_cursor_and_restart_report_gaps_and_resume_explici
             .requested_fields_match
     );
     await_kind(&mut stream, EventKind::ConfigurationSaved).await?;
-    assert_eq!(stream.cursor().engine_started_at, new_start);
+    assert_eq!(stream.cursor().engine_started_at(), new_start.as_deref());
     stream.close().await?;
     authenticated(owner.client(), &identity).await?;
     assert_eq!(identity_hashes(&state)?, hashes);
@@ -297,16 +361,19 @@ async fn actual_disk_changes_keep_source_cursors_private_bounded_and_owned() -> 
     let identity = client.instance().device_id.clone();
     let identity_before = identity_hashes(&state)?;
     let first_interrupted = match client
+        .sync()
         .subscribe_events(
-            fast()?
-                .reconnect_attempts(0)?
-                .source(verysync_sidecar::sync::EventSource::Disk)?,
+            verysync_sidecar::sync::ManagementEventSource::new(
+                verysync_sidecar::sync::EventSource::Disk,
+                None,
+            )?,
+            fast()?.reconnect_attempts(0)?,
         )
         .await
     {
         Ok(empty) => {
-            assert_eq!(empty.cursor().source, EventSource::Disk);
-            assert_eq!(empty.cursor().last_id, 0);
+            assert_eq!(empty.cursor().source(), &EventSource::Disk);
+            assert_eq!(empty.cursor().last_id(), 0);
             empty.close().await?;
             false
         }
@@ -319,7 +386,13 @@ async fn actual_disk_changes_keep_source_cursors_private_bounded_and_owned() -> 
     let id = FolderId::parse("typed-native-disk-changes")?;
     client
         .folders()
-        .create(&CreateFolderOptions::new(id.clone(), TargetPath::local(&path)).paused(true))
+        .create(
+            &CreateFolderOptions::new(
+                id.clone(),
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&path).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     client
         .sync()
@@ -354,27 +427,31 @@ async fn actual_disk_changes_keep_source_cursors_private_bounded_and_owned() -> 
         }
     })
     .await??;
-    let cursor = EventCursor {
-        source: EventSource::Disk,
-        device_id: identity.clone(),
-        engine_started_at: client.system_status().await?.start_time,
-        last_id: 0,
-    };
+    let cursor = EventCursor::new(
+        EventSource::Disk,
+        identity.clone(),
+        client.system_status().await?.start_time,
+        0,
+    )
+    .unwrap();
     let mut stream = client
+        .sync()
         .subscribe_events(
-            fast()?
-                .resume_from(cursor)?
-                .source(verysync_sidecar::sync::EventSource::Disk)?,
+            verysync_sidecar::sync::ManagementEventSource::new(
+                verysync_sidecar::sync::EventSource::Disk,
+                Some(cursor),
+            )?,
+            fast()?,
         )
         .await?;
     assert!(
-        matches!(next(&mut stream).await?,EventStreamItem::Gap(g) if g.reason==EventGapReason::ResumedContinuityUnverified&&g.resume_from.source==EventSource::Disk)
+        matches!(next(&mut stream).await?,EventStreamItem::Gap(g) if g.reason==EventGapReason::ResumedContinuityUnverified&&g.resume_from.source()==&EventSource::Disk)
     );
     let EventStreamItem::Event(event) = next(&mut stream).await? else {
         return Err("actual disk event missing".into());
     };
     assert_eq!(event.kind, EventKind::LocalChangeDetected);
-    assert_eq!(event.cursor.source, EventSource::Disk);
+    assert_eq!(event.cursor.source(), &EventSource::Disk);
     assert_eq!(event.data()["folderID"], id.as_str());
     assert_eq!(event.data()["folder"], id.as_str());
     assert_eq!(event.data()["path"], relative);
@@ -389,10 +466,13 @@ async fn actual_disk_changes_keep_source_cursors_private_bounded_and_owned() -> 
     assert!(!format!("{event:?} {stream:?}").contains(relative));
     stream.close().await?;
     let mut stream = client
+        .sync()
         .subscribe_events(
-            fast()?
-                .queue_capacity(2)?
-                .source(verysync_sidecar::sync::EventSource::Disk)?,
+            verysync_sidecar::sync::ManagementEventSource::new(
+                verysync_sidecar::sync::EventSource::Disk,
+                None,
+            )?,
+            fast()?.queue_capacity(2)?,
         )
         .await?;
     let before = stream.cursor().clone();
@@ -415,15 +495,15 @@ async fn actual_disk_changes_keep_source_cursors_private_bounded_and_owned() -> 
     assert_eq!(stream.buffered_items(), 2);
     assert_eq!(stream.cursor(), &before);
     let mut observed = std::collections::BTreeSet::new();
-    let mut last = before.last_id;
+    let mut last = before.last_id();
     for _ in 0..2 {
         let EventStreamItem::Event(e) = next(&mut stream).await? else {
             return Err("actual queued disk change missing".into());
         };
         assert_eq!(e.kind, EventKind::LocalChangeDetected);
-        assert_eq!(e.cursor.source, EventSource::Disk);
-        assert!(e.cursor.last_id > last);
-        last = e.cursor.last_id;
+        assert_eq!(e.cursor.source(), &EventSource::Disk);
+        assert!(e.cursor.last_id() > last);
+        last = e.cursor.last_id();
         observed.insert(
             e.data()["path"]
                 .as_str()
@@ -461,13 +541,18 @@ async fn actual_event_name_filters_select_native_types_and_independent_buffers()
     use verysync_sidecar::{sync::EventFilter, Error};
     async fn prime(client: &Client, filter: EventFilter) -> TestResult<bool> {
         match client
+            .sync()
             .subscribe_events(
-                fast()?.source(verysync_sidecar::sync::EventSource::Filtered(filter))?,
+                verysync_sidecar::sync::ManagementEventSource::new(
+                    verysync_sidecar::sync::EventSource::Filtered(filter),
+                    None,
+                )?,
+                fast()?,
             )
             .await
         {
             Ok(stream) => {
-                assert_eq!(stream.cursor().last_id, 0);
+                assert_eq!(stream.cursor().last_id(), 0);
                 stream.close().await?;
                 Ok(false)
             }
@@ -476,17 +561,21 @@ async fn actual_event_name_filters_select_native_types_and_independent_buffers()
         }
     }
     async fn from_start(client: &Client, filter: EventFilter) -> TestResult<EventSubscription> {
-        let cursor = EventCursor {
-            source: EventSource::Filtered(filter.clone()),
-            device_id: client.instance().device_id.clone(),
-            engine_started_at: client.system_status().await?.start_time,
-            last_id: 0,
-        };
+        let cursor = EventCursor::new(
+            EventSource::Filtered(filter.clone()),
+            client.instance().device_id.clone(),
+            client.system_status().await?.start_time,
+            0,
+        )
+        .unwrap();
         Ok(client
+            .sync()
             .subscribe_events(
-                fast()?
-                    .resume_from(cursor)?
-                    .source(verysync_sidecar::sync::EventSource::Filtered(filter))?,
+                verysync_sidecar::sync::ManagementEventSource::new(
+                    verysync_sidecar::sync::EventSource::Filtered(filter),
+                    Some(cursor),
+                )?,
+                fast()?,
             )
             .await?)
     }
@@ -497,9 +586,9 @@ async fn actual_event_name_filters_select_native_types_and_independent_buffers()
     let identity = client.instance().device_id.clone();
     let hashes = identity_hashes(&state)?;
     let key = credential(&state)?;
-    let saved = EventFilter::new([EventKind::ConfigurationSaved])?;
-    let paused = EventFilter::new([EventKind::FolderPaused])?;
-    let union = EventFilter::new([EventKind::StateChanged, EventKind::ConfigurationSaved])?;
+    let saved = EventFilter::from_set([EventKind::ConfigurationSaved])?;
+    let paused = EventFilter::from_set([EventKind::FolderPaused])?;
+    let union = EventFilter::from_set([EventKind::StateChanged, EventKind::ConfigurationSaved])?;
     let mut interrupted = 0;
     for filter in [&saved, &paused, &union] {
         interrupted += usize::from(prime(&client, filter.clone()).await?);
@@ -510,7 +599,13 @@ async fn actual_event_name_filters_select_native_types_and_independent_buffers()
     let id = FolderId::parse("typed-native-event-name-filter")?;
     client
         .folders()
-        .create(&CreateFolderOptions::new(id.clone(), TargetPath::local(&path)).paused(true))
+        .create(
+            &CreateFolderOptions::new(
+                id.clone(),
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&path).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     client.folders().set_paused(&id, false).await?;
     client.folders().set_paused(&id, true).await?;
@@ -528,7 +623,7 @@ async fn actual_event_name_filters_select_native_types_and_independent_buffers()
             match next(&mut saved_stream).await? {
                 EventStreamItem::Event(e) => {
                     assert_eq!(e.kind, EventKind::ConfigurationSaved);
-                    assert_eq!(e.cursor.source, EventSource::Filtered(saved.clone()));
+                    assert_eq!(e.cursor.source(), &EventSource::Filtered(saved.clone()));
                     assert!(!format!("{e:?}").contains(&key));
                     selected += 1;
                 }
@@ -544,7 +639,7 @@ async fn actual_event_name_filters_select_native_types_and_independent_buffers()
             if let EventStreamItem::Event(e) = next(&mut paused_stream).await? {
                 assert_eq!(e.kind, EventKind::FolderPaused);
                 assert_eq!(e.data()["id"], id.as_str());
-                assert_eq!(e.cursor.source, EventSource::Filtered(paused.clone()));
+                assert_eq!(e.cursor.source(), &EventSource::Filtered(paused.clone()));
                 paused_seen = true;
             }
         }
@@ -555,7 +650,7 @@ async fn actual_event_name_filters_select_native_types_and_independent_buffers()
     tokio::time::timeout(Duration::from_secs(15), async {
         while !union_seen.iter().all(|v| *v) {
             if let EventStreamItem::Event(e) = next(&mut union_stream).await? {
-                assert_eq!(e.cursor.source, EventSource::Filtered(union.clone()));
+                assert_eq!(e.cursor.source(), &EventSource::Filtered(union.clone()));
                 match e.kind {
                     EventKind::ConfigurationSaved => union_seen[0] = true,
                     EventKind::StateChanged => union_seen[1] = true,
@@ -569,22 +664,25 @@ async fn actual_event_name_filters_select_native_types_and_independent_buffers()
     let saved_cursor = saved_stream.cursor().clone();
     let paused_cursor = paused_stream.cursor().clone();
     let union_cursor = union_stream.cursor().clone();
-    assert_ne!(saved_cursor.source, paused_cursor.source);
-    assert_ne!(saved_cursor.source, union_cursor.source);
+    assert_ne!(saved_cursor.source(), paused_cursor.source());
+    assert_ne!(saved_cursor.source(), union_cursor.source());
     saved_stream.close().await?;
     paused_stream.close().await?;
     union_stream.close().await?;
-    let equivalent = EventFilter::new([
+    let equivalent = EventFilter::from_set([
         EventKind::ConfigurationSaved,
         EventKind::StateChanged,
         EventKind::ConfigurationSaved,
     ])?;
     assert_eq!(equivalent, union);
     let mut resumed = client
+        .sync()
         .subscribe_events(
-            fast()?
-                .resume_from(union_cursor)?
-                .source(verysync_sidecar::sync::EventSource::Filtered(equivalent))?,
+            verysync_sidecar::sync::ManagementEventSource::new(
+                verysync_sidecar::sync::EventSource::Filtered(equivalent),
+                Some(union_cursor),
+            )?,
+            fast()?,
         )
         .await?;
     assert!(
@@ -593,13 +691,16 @@ async fn actual_event_name_filters_select_native_types_and_independent_buffers()
     resumed.close().await?;
     assert!(matches!(
         client
+            .sync()
             .subscribe_events(
+                verysync_sidecar::sync::ManagementEventSource::new(
+                    verysync_sidecar::sync::EventSource::Filtered(paused),
+                    Some(saved_cursor)
+                )?,
                 fast()?
-                    .resume_from(saved_cursor)?
-                    .source(verysync_sidecar::sync::EventSource::Filtered(paused))?
             )
             .await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     authenticated(&client, &identity).await?;
     assert!(client.folders().get(&id).await?.paused);
@@ -610,7 +711,14 @@ async fn actual_event_name_filters_select_native_types_and_independent_buffers()
     assert_eq!(identity_hashes(&state)?, hashes);
     let configuration = std::fs::read(state.join("setting.dat"))?;
     let closed = client
-        .subscribe_events(fast()?.source(verysync_sidecar::sync::EventSource::Filtered(saved))?)
+        .sync()
+        .subscribe_events(
+            verysync_sidecar::sync::ManagementEventSource::new(
+                verysync_sidecar::sync::EventSource::Filtered(saved),
+                None,
+            )?,
+            fast()?,
+        )
         .await?;
     closed.close().await?;
     assert!(

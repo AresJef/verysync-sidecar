@@ -311,6 +311,8 @@ impl fmt::Debug for CoreMetricsSnapshot {
     }
 }
 
+crate::internal::redact::private_debug!(CoreLogChange<'_>);
+
 /// A separately scoped change to the selected engine's runtime log.
 #[non_exhaustive]
 pub enum CoreLogChange<'a> {
@@ -394,7 +396,7 @@ pub struct CoreLogChangeReport {
     /// Dispatch and response evidence for the optional change.
     pub write: crate::ManagementWriteEvidence,
     /// Original result. An empty success means the state already matched.
-    pub original: crate::Result<Option<crate::ResponseDiagnostic>>,
+    pub original: crate::Result<Option<crate::ResponseReceipt>>,
     /// Current logging observation on the original engine generation.
     pub current: Option<CoreLogObservation>,
     /// Why the later logging facts could not be verified.

@@ -103,6 +103,10 @@ impl fmt::Debug for DeviceConfig {
 }
 impl DeviceConfig {
     /// Decode additional actual peer selections without another request.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the advanced configuration contains invalid native fields.
     pub fn advanced_configuration(&self) -> Result<crate::DeviceAdvancedConfig> {
         crate::DeviceAdvancedConfig::from_fields(&self.extra)
     }
@@ -162,6 +166,10 @@ impl fmt::Debug for DeviceDefaults {
 }
 impl DeviceDefaults {
     /// Decode additional actual creation selections. Missing fields stay absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the advanced configuration contains invalid native fields.
     pub fn advanced_configuration(&self) -> Result<crate::DeviceAdvancedConfig> {
         crate::DeviceAdvancedConfig::from_fields(&self.extra)
     }
@@ -195,10 +203,9 @@ pub struct DevicePatch {
 impl DevicePatch {
     /// Select additional peer fields through the same guarded mutation path.
     /// This replaces the selected advanced subpatch, without changing other fields.
-    pub fn advanced_configuration(mut self, patch: crate::DeviceAdvancedPatch) -> Result<Self> {
-        patch.validate()?;
+    pub fn advanced_configuration(mut self, patch: crate::DeviceAdvancedPatch) -> Self {
         self.advanced = Some(patch);
-        Ok(self)
+        self
     }
     /// Explicitly grant or revoke this peer's native remote-management permission.
     /// Granting it does not purchase, issue or validate a license.
@@ -208,14 +215,9 @@ impl DevicePatch {
     }
     /// Select an explicit nonzero native remote GUI port. The library never
     /// discovers a port or uses this field as a management connection address.
-    pub fn remote_gui_port(mut self, value: u16) -> Result<Self> {
-        if value == 0 {
-            return Err(Error::InvalidConfiguration {
-                reason: "remote GUI port must be nonzero",
-            });
-        }
-        self.remote_gui_port = Some(value);
-        Ok(self)
+    pub fn remote_gui_port(mut self, value: crate::NonZeroPort) -> Self {
+        self.remote_gui_port = Some(value.get());
+        self
     }
     /// Set the display name, including an explicitly empty name.
     pub fn name(mut self, name: impl Into<String>) -> Self {
@@ -244,20 +246,20 @@ impl DevicePatch {
         self.allowed_transports = Some(values);
         self
     }
-    /// Set this peer's upload limit in KiB/s; zero removes only this limiter.
-    pub fn max_send_kib_per_second(mut self, value: u32) -> Self {
-        self.max_send_kib_per_second = Some(value);
+    /// Set this peer's upload limit in KiB/s; Unlimited removes this limiter.
+    pub fn max_send_kib_per_second(mut self, value: crate::network::RateLimitKibPerSecond) -> Self {
+        self.max_send_kib_per_second = Some(value.get());
         self
     }
-    /// Set this peer's download limit in KiB/s; zero removes only this limiter.
-    pub fn max_receive_kib_per_second(mut self, value: u32) -> Self {
-        self.max_receive_kib_per_second = Some(value);
+    /// Set this peer's download limit in KiB/s; Unlimited removes this limiter.
+    pub fn max_receive_kib_per_second(
+        mut self,
+        value: crate::network::RateLimitKibPerSecond,
+    ) -> Self {
+        self.max_receive_kib_per_second = Some(value.get());
         self
     }
-    pub(crate) fn validate(&self, require_fields: bool) -> Result<()> {
-        if let Some(patch) = &self.advanced {
-            patch.validate()?;
-        }
+    fn validate_fields(&self) -> Result<()> {
         for rate in [
             self.max_send_kib_per_second,
             self.max_receive_kib_per_second,
@@ -268,25 +270,18 @@ impl DevicePatch {
             crate::scheduling::validate_rate(rate)?;
         }
 
-        if require_fields
-            && self.advanced.is_none()
-            && self.name.is_none()
-            && self.addresses.is_none()
-            && self.compression.is_none()
-            && self.paused.is_none()
-            && self.allow_tunnel.is_none()
-            && self.remote_gui_port.is_none()
-            && self.allowed_transports.is_none()
-            && self.max_send_kib_per_second.is_none()
-            && self.max_receive_kib_per_second.is_none()
-        {
-            return Err(Error::InvalidConfiguration {
+        if self.is_empty() {
+            return Err(Error::InvalidInput {
                 reason: "device patch must contain at least one field",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!("DevicePatch::validate", Validate),
             });
         }
         if matches!(self.compression, Some(DeviceCompression::Unknown(_))) {
-            return Err(Error::InvalidConfiguration {
+            return Err(Error::InvalidInput {
                 reason: "unknown device compression cannot be submitted by a typed mutation",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!("DevicePatch::validate", Validate),
             });
         }
         if self
@@ -294,8 +289,10 @@ impl DevicePatch {
             .as_ref()
             .is_some_and(|v| v.iter().any(|t| matches!(t, DeviceTransport::Unknown(_))))
         {
-            return Err(Error::InvalidConfiguration {
+            return Err(Error::InvalidInput {
                 reason: "unknown device transport cannot be submitted by a typed mutation",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!("DevicePatch::validate", Validate),
             });
         }
         if self.addresses.as_ref().is_some_and(|values| {
@@ -303,8 +300,10 @@ impl DevicePatch {
                 .iter()
                 .any(|v| v.is_empty() || v.chars().any(char::is_control))
         }) {
-            return Err(Error::InvalidConfiguration {
+            return Err(Error::InvalidInput {
                 reason: "device addresses must be nonempty values without control characters",
+                issue: crate::InputIssue::Missing,
+                context: crate::error::context!("DevicePatch::validate", Validate),
             });
         }
         Ok(())
@@ -501,6 +500,117 @@ pub use crate::device_options::DeviceAdvancedConfig;
 pub use crate::device_options::DeviceAdvancedPatch;
 pub use crate::device_options::IntroductionSource;
 
+crate::internal::redact::private_debug!(DevicesClient<'_>);
+
 /// Borrowed devices operations sharing the connection and mutation lock.
 #[derive(Clone, Copy)]
 pub struct DevicesClient<'a>(pub(crate) &'a crate::Client);
+
+impl DevicePatch {
+    /// Count selected wire fields, including explicit clears.
+    pub fn selected_field_count(&self) -> usize {
+        usize::from(self.name.is_some())
+            + usize::from(self.addresses.is_some())
+            + usize::from(self.compression.is_some())
+            + usize::from(self.paused.is_some())
+            + usize::from(self.allow_tunnel.is_some())
+            + usize::from(self.remote_gui_port.is_some())
+            + usize::from(self.allowed_transports.is_some())
+            + usize::from(self.max_send_kib_per_second.is_some())
+            + usize::from(self.max_receive_kib_per_second.is_some())
+            + self
+                .advanced
+                .as_ref()
+                .map_or(0, |patch| patch.selected_field_count())
+    }
+    /// Whether no fields were selected.
+    pub fn is_empty(&self) -> bool {
+        self.selected_field_count() == 0
+    }
+    /// Explicitly clear the selected setting.
+    pub fn clear_name(self) -> Self {
+        self.name("")
+    }
+    /// Explicitly clear the selected setting.
+    pub fn clear_addresses(self) -> Self {
+        self.addresses(Vec::new())
+    }
+    /// Explicitly clear the selected setting.
+    pub fn clear_allowed_transports(self) -> Self {
+        self.allowed_transports(Vec::new())
+    }
+    pub(crate) fn validate_selection(&self, required: bool) -> Result<()> {
+        if !required && self.is_empty() && self.advanced.is_none() {
+            return Ok(());
+        }
+        self.validate()
+    }
+    /// Validate all selected fields before submission.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for an invalid field selection or incompatible values.
+    pub fn validate(&self) -> crate::Result<()> {
+        self.validate_submission().map_err(|error| {
+            crate::core::validation_at(
+                error,
+                crate::error::context!("DevicePatch::validate", Validate),
+            )
+        })
+    }
+    fn validate_submission(&self) -> crate::Result<()> {
+        if let Some(patch) = &self.advanced {
+            patch.validate_for_write()?;
+        }
+        crate::admin::preferences::validate_patch(self)?;
+        const DIRECT: &[&str] = &[
+            "tcp", "tcp4", "tcp6", "udp", "udp4", "udp6", "quic", "quic4", "quic6",
+        ];
+        for address in self.addresses.iter().flatten() {
+            let Some((scheme, _)) = address.trim_start().split_once("://") else {
+                continue;
+            };
+            if scheme.eq_ignore_ascii_case("relay") {
+                crate::network::relay::RelayUrl::parse(address)?;
+            } else if DIRECT
+                .iter()
+                .any(|known| scheme.eq_ignore_ascii_case(known))
+            {
+                crate::internal::validate::authority(address, DIRECT)
+                    .map_err(crate::admin::preferences::validation_error)?;
+            }
+        }
+        self.validate_fields()
+    }
+}
+
+#[test]
+fn device_destinations_enforce_remote_ports_and_keep_selectors() {
+    let device = |address: &str| {
+        DevicePatch::default()
+            .addresses(vec![address.into()])
+            .validate()
+    };
+    for host in ["127.0.0.1", "[::1]"] {
+        for (port, valid) in [("0", false), ("000", false), ("22000", true)] {
+            for scheme in ["relay", "ReLaY"] {
+                let url = format!("{scheme}://{host}:{port}/");
+                assert_eq!(device(&url).is_ok(), valid);
+                assert_eq!(
+                    crate::network::RelayUrl::parse(&url)
+                        .and_then(|url| crate::network::TransportPatch::default()
+                            .relay_addresses(vec![url])
+                            .validate())
+                        .is_ok(),
+                    valid
+                );
+            }
+            for scheme in ["tcp", "TCP", "udp", "QuIc", "tcp4", "udp6"] {
+                assert_eq!(device(&format!("{scheme}://{host}:{port}")).is_ok(), valid);
+            }
+        }
+    }
+    assert!(device("dynamic").is_ok());
+    assert!(device("default").is_ok());
+    assert!(device("relay://user@host:22000/").is_err());
+}

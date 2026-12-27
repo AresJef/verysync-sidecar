@@ -30,7 +30,8 @@ async fn actual_native_target_path_completions_preserve_prefixes_selectors_and_o
     let mut owner = ManagedInstance::start(options(&root.join("core"))?).await?;
     let id = owner.client().instance().device_id.clone();
     let config = crate::setting_dat::bytes(&root.join("core"))?;
-    let prefix = TargetPath::local(paths.join("al"));
+    let prefix =
+        TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(paths.join("al")).unwrap());
     let options = TargetPathBrowseOptions::default().current(prefix);
     let observed = owner.client().admin().browse_target_paths(&options).await?;
     assert_eq!(observed.paths.len(), 2);
@@ -39,7 +40,11 @@ async fn actual_native_target_path_completions_preserve_prefixes_selectors_and_o
         .iter()
         .map(|p| {
             assert!(p.local_path().is_none());
-            assert_eq!(p.style(), TargetPath::local(&paths).style());
+            assert_eq!(
+                p.style(),
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&paths).unwrap())
+                    .style()
+            );
             p.to_protocol().map(std::path::PathBuf::from)
         })
         .collect::<verysync_sidecar::Result<_>>()?;
@@ -71,7 +76,9 @@ async fn actual_native_target_path_completions_preserve_prefixes_selectors_and_o
         .client()
         .admin()
         .browse_target_paths(
-            &TargetPathBrowseOptions::default().current(TargetPath::local(trailing)),
+            &TargetPathBrowseOptions::default().current(TargetPath::local(
+                verysync_sidecar::LocalAbsolutePath::parse(trailing).unwrap(),
+            )),
         )
         .await?;
     assert_eq!(children.paths.len(), 1);
@@ -84,7 +91,9 @@ async fn actual_native_target_path_completions_preserve_prefixes_selectors_and_o
             .client()
             .admin()
             .browse_target_paths(
-                &TargetPathBrowseOptions::default().current(TargetPath::local(current))
+                &TargetPathBrowseOptions::default().current(TargetPath::local(
+                    verysync_sidecar::LocalAbsolutePath::parse(current).unwrap()
+                ))
             )
             .await?
             .paths
@@ -147,7 +156,13 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     owner
         .client()
         .folders()
-        .create(&CreateFolderOptions::new(folder.clone(), TargetPath::local(&data)).paused(true))
+        .create(
+            &CreateFolderOptions::new(
+                folder.clone(),
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&data).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     owner
         .client()
@@ -175,7 +190,10 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     let file = owner
         .client()
         .sync()
-        .index_file_info(&folder, &TargetPath::local("root.txt"))
+        .index_file_info(
+            &folder,
+            &TargetPath::remote(verysync_sidecar::PathStyle::Unix, "root.txt").unwrap(),
+        )
         .await?;
     assert_eq!(file.global.name, "root.txt");
     assert_eq!(file.local.name, "root.txt");
@@ -186,7 +204,10 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     let detailed = owner
         .client()
         .sync()
-        .index_file_diagnostics(&folder, &TargetPath::local("root.txt"))
+        .index_file_diagnostics(
+            &folder,
+            &TargetPath::remote(verysync_sidecar::PathStyle::Unix, "root.txt").unwrap(),
+        )
         .await?;
     assert_eq!(detailed.global.name, file.global.name);
     assert_eq!(detailed.global.version, file.global.version);
@@ -196,7 +217,10 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     let absent = owner
         .client()
         .sync()
-        .index_file_diagnostics(&folder, &TargetPath::local("absent.txt"))
+        .index_file_diagnostics(
+            &folder,
+            &TargetPath::remote(verysync_sidecar::PathStyle::Unix, "absent.txt").unwrap(),
+        )
         .await?;
     for record in [&absent.global, &absent.local] {
         assert!(record.name.is_empty() && record.version.is_empty());
@@ -220,14 +244,24 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     let child = owner
         .client()
         .sync()
-        .index_file_info(&folder, &TargetPath::local(branch.join("child.txt")))
+        .index_file_info(
+            &folder,
+            &TargetPath::local(
+                verysync_sidecar::LocalAbsolutePath::parse(branch.join("child.txt")).unwrap(),
+            ),
+        )
         .await?;
     assert!(child.global.name.ends_with("child.txt"));
     assert_eq!(child.global.size, b"distinct child bytes".len() as u64);
     let detailed_child = owner
         .client()
         .sync()
-        .index_file_diagnostics(&folder, &TargetPath::local(branch.join("child.txt")))
+        .index_file_diagnostics(
+            &folder,
+            &TargetPath::local(
+                verysync_sidecar::LocalAbsolutePath::parse(branch.join("child.txt")).unwrap(),
+            ),
+        )
         .await?;
     assert_eq!(detailed_child.global.name, child.global.name);
     assert_eq!(detailed_child.global.version, child.global.version);
@@ -235,7 +269,10 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     let directory = owner
         .client()
         .sync()
-        .index_file_info(&folder, &TargetPath::local(branch))
+        .index_file_info(
+            &folder,
+            &TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(branch).unwrap()),
+        )
         .await?;
     assert_eq!(directory.global.kind, SyncFileKind::Directory);
     assert_eq!(directory.global.size, 0);
@@ -244,7 +281,10 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     let detailed_directory = owner
         .client()
         .sync()
-        .index_file_diagnostics(&folder, &TargetPath::local(branch))
+        .index_file_diagnostics(
+            &folder,
+            &TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(branch).unwrap()),
+        )
         .await?;
     assert_eq!(detailed_directory.global.kind, SyncFileKind::Directory);
     assert_eq!(detailed_directory.global.num_blocks, 0);
@@ -252,9 +292,9 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     assert!(matches!(
         owner
             .client()
-            .sync().index_file_info(&folder, &TargetPath::local("absent.txt"))
+            .sync().index_file_info(&folder, &TargetPath::remote(verysync_sidecar::PathStyle::Unix,"absent.txt").unwrap())
             .await,
-        Err(Error::Http { response }) if response.status()==404
+        Err(Error::Http { response, .. }) if response.status()==404
     ));
     std::fs::write(
         data.join("unscanned.txt"),
@@ -263,15 +303,18 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     let unscanned = owner
         .client()
         .sync()
-        .index_file_diagnostics(&folder, &TargetPath::local("unscanned.txt"))
+        .index_file_diagnostics(
+            &folder,
+            &TargetPath::remote(verysync_sidecar::PathStyle::Unix, "unscanned.txt").unwrap(),
+        )
         .await?;
     assert!(unscanned.global.name.is_empty() && unscanned.local.name.is_empty());
     assert!(matches!(
         owner
             .client()
-            .sync().index_file_info(&folder, &TargetPath::local("unscanned.txt"))
+            .sync().index_file_info(&folder, &TargetPath::remote(verysync_sidecar::PathStyle::Unix,"unscanned.txt").unwrap())
             .await,
-        Err(Error::Http { response }) if response.status()==404
+        Err(Error::Http { response, .. }) if response.status()==404
     ));
     assert_eq!(
         owner.client().folders().status(&folder).await?.local_files,
@@ -291,7 +334,10 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     let scanned = owner
         .client()
         .sync()
-        .index_file_info(&folder, &TargetPath::local("unscanned.txt"))
+        .index_file_info(
+            &folder,
+            &TargetPath::remote(verysync_sidecar::PathStyle::Unix, "unscanned.txt").unwrap(),
+        )
         .await?;
     assert_eq!(
         scanned.global.size,
@@ -300,7 +346,10 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     let scanned_diagnostics = owner
         .client()
         .sync()
-        .index_file_diagnostics(&folder, &TargetPath::local("unscanned.txt"))
+        .index_file_diagnostics(
+            &folder,
+            &TargetPath::remote(verysync_sidecar::PathStyle::Unix, "unscanned.txt").unwrap(),
+        )
         .await?;
     assert_eq!(scanned_diagnostics.global.name, "unscanned.txt");
     assert_eq!(scanned_diagnostics.global.size, scanned.global.size);
@@ -430,12 +479,24 @@ async fn incomplete_native_peer_observation(observe_download: bool) -> TestResul
     let af = a
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(rw, TargetPath::local(&origin)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                rw,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&origin).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     let bf = b
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(ro, TargetPath::local(&received)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                ro,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&received).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     crate::preferences::assert_completed(
         &b.client()
@@ -443,10 +504,17 @@ async fn incomplete_native_peer_observation(observe_download: bool) -> TestResul
             .change_preferences(
                 verysync_sidecar::admin::PreferenceChange::Bandwidth(
                     &BandwidthPatch::default()
-                        .max_receive_kib_per_second(1)
+                        .max_receive_kib_per_second(
+                            verysync_sidecar::RateLimitKibPerSecond::Limited(
+                                std::num::NonZeroU32::new(1).unwrap(),
+                            ),
+                        )
                         .limit_in_lan(true),
                 ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                ),
             )
             .await?,
     );
@@ -456,7 +524,7 @@ async fn incomplete_native_peer_observation(observe_download: bool) -> TestResul
         RequestEffect::MayModify,
     )?
     .json_body(&serde_json::json!({"antsPullerEnabled":false,"pullerSessionEnabled":false}))?;
-    assert_eq!(b.client().raw_request(&setup).await?.status(), 200);
+    assert_eq!(b.client().raw_request(setup).await?.status(), 200);
     associate(a.client(), &af.configuration.id, &bid, &ba).await?;
     associate(b.client(), &bf.configuration.id, &aid, &aa).await?;
     a.client()
@@ -472,7 +540,7 @@ async fn incomplete_native_peer_observation(observe_download: bool) -> TestResul
         .folders()
         .request_scan(&af.configuration.id)
         .await?;
-    let file = TargetPath::local("sample.bin");
+    let file = TargetPath::remote(verysync_sidecar::PathStyle::Unix, "sample.bin").unwrap();
     let info = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             match b
@@ -490,7 +558,7 @@ async fn incomplete_native_peer_observation(observe_download: bool) -> TestResul
                     return Ok::<_, Error>(info)
                 }
                 Ok(_) => {}
-                Err(Error::Http { response }) if response.status() == 404 => {}
+                Err(Error::Http { response, .. }) if response.status() == 404 => {}
                 Err(error) => return Err(error),
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -574,7 +642,7 @@ async fn incomplete_native_peer_observation(observe_download: bool) -> TestResul
                         return Ok::<_, Error>(progress)
                     }
                     Ok(_) => {}
-                    Err(Error::Http { response }) if response.status() == 500 => {}
+                    Err(Error::Http { response, .. }) if response.status() == 500 => {}
                     Err(error) => return Err(error),
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -594,9 +662,14 @@ async fn incomplete_native_peer_observation(observe_download: bool) -> TestResul
                 .admin()
                 .change_preferences(
                     verysync_sidecar::admin::PreferenceChange::Bandwidth(
-                        &BandwidthPatch::default().max_receive_kib_per_second(0),
+                        &BandwidthPatch::default().max_receive_kib_per_second(
+                            verysync_sidecar::RateLimitKibPerSecond::Unlimited,
+                        ),
                     ),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap(),
+                    ),
                 )
                 .await?,
         );
@@ -626,7 +699,7 @@ async fn incomplete_native_peer_observation(observe_download: bool) -> TestResul
             .set_paused(&bf.configuration.id, true)
             .await?;
         assert!(
-            matches!(b.client().sync().folder_download_progress(&bf.configuration.id).await,Err(Error::Http{response}) if response.status()==500)
+            matches!(b.client().sync().folder_download_progress(&bf.configuration.id).await,Err(Error::Http { response, .. }) if response.status()==500)
         );
         println!("native_folder_download_progress_actual_partial_record=true actual_total_blocks=32 actual_incomplete_receiver_before_explicit_throttle_release=true native_bytes_retained_without_file_length_assumption=true caller_separately_verified_completed_bytes=true completed_native_map_empty=true paused_native_http_500_preserved=true sdk_polling_or_transfer_side_effects_not_claimed=true");
     }
@@ -672,7 +745,7 @@ async fn incomplete_native_peer_observation(observe_download: bool) -> TestResul
         let started = std::time::Instant::now();
         let initial = owner
             .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
             ))
             .await
             .and_then(crate::lifecycle::confirmed_exit);
@@ -750,7 +823,13 @@ async fn actual_native_index_browse_keeps_depth_filters_and_index_only_observati
     owner
         .client()
         .folders()
-        .create(&CreateFolderOptions::new(folder.clone(), TargetPath::local(&data)).paused(true))
+        .create(
+            &CreateFolderOptions::new(
+                folder.clone(),
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&data).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     owner
         .client()
@@ -858,7 +937,9 @@ async fn actual_native_index_browse_keeps_depth_filters_and_index_only_observati
         .sync()
         .browse_index(
             &folder,
-            &IndexBrowseOptions::default().prefix(TargetPath::local(branch)),
+            &IndexBrowseOptions::default().prefix(TargetPath::local(
+                verysync_sidecar::LocalAbsolutePath::parse(branch).unwrap(),
+            )),
         )
         .await?;
     assert_eq!(scoped.entries.len(), 2);
@@ -872,7 +953,9 @@ async fn actual_native_index_browse_keeps_depth_filters_and_index_only_observati
         .sync()
         .browse_index(
             &folder,
-            &IndexBrowseOptions::default().prefix(TargetPath::local(&deep)),
+            &IndexBrowseOptions::default().prefix(TargetPath::local(
+                verysync_sidecar::LocalAbsolutePath::parse(&deep).unwrap(),
+            )),
         )
         .await?;
     assert_eq!(nested.entries.len(), 1);
@@ -886,7 +969,9 @@ async fn actual_native_index_browse_keeps_depth_filters_and_index_only_observati
             .sync()
             .browse_index(
                 &folder,
-                &IndexBrowseOptions::default().prefix(TargetPath::local(prefix))
+                &IndexBrowseOptions::default().prefix(TargetPath::local(
+                    verysync_sidecar::LocalAbsolutePath::parse(prefix).unwrap()
+                ))
             )
             .await?
             .entries
@@ -999,7 +1084,17 @@ async fn actual_native_random_strings_preserve_requested_lengths_and_owned_state
         (Some(16), 16),
         (Some(u16::MAX), 65535),
     ] {
-        let result = owner.client().admin().native_random_string(length).await?;
+        let result = owner
+            .client()
+            .admin()
+            .random_string(match length {
+                None => verysync_sidecar::admin::RandomStringLength::Omit,
+                Some(0) => verysync_sidecar::admin::RandomStringLength::NativeZero,
+                Some(n) => verysync_sidecar::admin::RandomStringLength::Exact(
+                    std::num::NonZeroU16::new(n).unwrap(),
+                ),
+            })
+            .await?;
         assert_eq!(result.value.len(), expected);
         assert!(result.value.bytes().all(|b| b.is_ascii_alphanumeric()));
         if expected >= 16 {
@@ -1033,7 +1128,7 @@ async fn actual_native_helpers_normalize_ids_collect_reports_and_preserve_explic
     let mut owner = ManagedInstance::start(options(&root.join("core"))?).await?;
     let identity = owner.client().instance().device_id.clone();
     for value in [
-        identity.to_string(),
+        identity.as_str().to_owned(),
         identity.as_str().to_lowercase(),
         identity.as_str().replace('-', ""),
     ] {
@@ -1082,12 +1177,12 @@ async fn actual_native_helpers_normalize_ids_collect_reports_and_preserve_explic
         let native = owner
             .client()
             .raw_request(
-                &verysync_sidecar::raw::RawRequest::new(
+                verysync_sidecar::raw::RawRequest::new(
                     verysync_sidecar::raw::RawMethod::Get,
                     ["rest", "svc", "ip", "lookup"],
                     verysync_sidecar::raw::RequestEffect::ReadOnly,
                 )?
-                .query("ip", ip.to_string()),
+                .query("ip", ip.to_string())?,
             )
             .await?;
         assert_eq!(native.status(), 200);
@@ -1116,7 +1211,7 @@ async fn actual_native_helpers_normalize_ids_collect_reports_and_preserve_explic
     ));
     let native_health = owner
         .client()
-        .raw_request(&verysync_sidecar::raw::RawRequest::new(
+        .raw_request(verysync_sidecar::raw::RawRequest::new(
             verysync_sidecar::raw::RawMethod::Get,
             ["rest", "noauth", "health"],
             verysync_sidecar::raw::RequestEffect::ReadOnly,
@@ -1129,7 +1224,7 @@ async fn actual_native_helpers_normalize_ids_collect_reports_and_preserve_explic
     assert!(migration.finished && migration.error_message.is_empty());
     let native_migration = owner
         .client()
-        .raw_request(&verysync_sidecar::raw::RawRequest::new(
+        .raw_request(verysync_sidecar::raw::RawRequest::new(
             verysync_sidecar::raw::RawMethod::Get,
             ["rest", "migrate", "progress"],
             verysync_sidecar::raw::RequestEffect::ReadOnly,
@@ -1207,7 +1302,9 @@ async fn actual_native_support_bundle_contains_valid_private_archive_and_preserv
     let state = root.join("core");
     // Collecting compressed profiles under CPU emulation can exceed the default timeout.
     let request_timeout = Duration::from_secs(30);
-    let settings = options(&state)?.management_request_timeout(request_timeout)?;
+    let settings = options(&state)?.management_request_timeout(
+        verysync_sidecar::NonZeroTimeout::new(request_timeout).unwrap(),
+    );
     let endpoint = settings.management_endpoint().clone();
     let mut owner = ManagedInstance::start(settings).await?;
     let id = owner.client().instance().device_id.clone();
@@ -1220,7 +1317,13 @@ async fn actual_native_support_bundle_contains_valid_private_archive_and_preserv
     owner
         .client()
         .folders()
-        .create(&CreateFolderOptions::new(folder, TargetPath::local(&data)).paused(true))
+        .create(
+            &CreateFolderOptions::new(
+                folder,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&data).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     let config = crate::setting_dat::bytes(&state)?;
     let before = Sha256::digest(std::fs::read(data.join("sentinel.txt"))?);
@@ -1304,12 +1407,12 @@ with zipfile.ZipFile(sys.argv[1]) as z:
     let small = Client::connect(
         ConnectOptions::new(endpoint, ApiKey::new(key)?)
             .expected_device_id(id.clone())
-            .request_timeout(request_timeout)?
-            .response_limit(4096)?,
+            .request_timeout(verysync_sidecar::NonZeroTimeout::new(request_timeout).unwrap())
+            .response_limit(verysync_sidecar::ResponseLimit::new(4096).unwrap()),
     )
     .await?;
     assert!(
-        matches!(small.admin().collect_core_support_bundle().await,Err(Error::MutationOutcomeUnknown{source,..}) if matches!(source.as_ref(),Error::ResponseTooLarge{limit:4096}))
+        matches!(small.admin().collect_core_support_bundle().await,Err(Error::MutationOutcomeUnknown { source,.. }) if matches!(source.as_ref(),Error::LimitExceeded { limit:4096, .. }))
     );
     assert_eq!(owner.client().system_status().await?.device_id, id);
     assert!(!owner.client().admin().gui_preferences().await?.debugging);
@@ -1368,11 +1471,17 @@ async fn actual_native_path_writeability_keeps_native_limit_and_owned_data() -> 
         let result = owner
             .client()
             .admin()
-            .probe_target_path_writeability(&TargetPath::local(&path), ancestors)
+            .probe_target_path_writeability(
+                &TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&path).unwrap()),
+                ancestors,
+            )
             .await?;
         assert_eq!(std::path::Path::new(result.path.to_protocol()?), path);
         assert_eq!(result.attempt, if ancestors { "true" } else { "" });
-        assert_eq!(result.last_path.style(), TargetPath::local(&path).style());
+        assert_eq!(
+            result.last_path.style(),
+            TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&path).unwrap()).style()
+        );
         assert!(!format!("{result:?}").contains("probe "));
         if !result.writeable && result.native_error.is_object() {
             native_false_errors += 1;
@@ -1416,7 +1525,7 @@ fn native_opener_capture_shapes(
     let mut records = Vec::new();
     for record in std::fs::read_dir(capture)?.take(32) {
         let record = record?;
-        if !record.path().extension().is_some_and(|v| v == "argv") {
+        if record.path().extension().is_none_or(|v| v != "argv") {
             continue;
         }
         let metadata = record.path().symlink_metadata()?;
@@ -1511,7 +1620,13 @@ async fn actual_native_folder_open_requests_capture_exact_owned_target_dispatch(
     owner
         .client()
         .folders()
-        .create(&CreateFolderOptions::new(folder.clone(), TargetPath::local(&data)).paused(true))
+        .create(
+            &CreateFolderOptions::new(
+                folder.clone(),
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&data).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     let identity = owner.client().instance().device_id.clone();
     #[cfg(windows)]
@@ -1528,10 +1643,11 @@ async fn actual_native_folder_open_requests_capture_exact_owned_target_dispatch(
         assert_eq!(receipt.folder, folder);
         assert_eq!(receipt.location, location);
         assert!(!format!("{receipt:?}").contains(folder.as_str()));
-        let mut wanted = TargetPath::local(expected)
-            .to_protocol()?
-            .as_bytes()
-            .to_vec();
+        let mut wanted =
+            TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(expected).unwrap())
+                .to_protocol()?
+                .as_bytes()
+                .to_vec();
         wanted.push(0);
         // Require the complete platform dispatch, including the Windows DLL
         // entry point. A matching path among unrelated arguments is insufficient.
@@ -1686,9 +1802,13 @@ async fn actual_native_helpers_preserve_uncertainty_after_consuming_link_respons
     let mut instance = EngineFixture::start().await?;
     let proxy = ResponseProxy::start_native_link(&instance, ResponseFault::DropAfterApply).await?;
     let options = |endpoint| -> verysync_sidecar::Result<ConnectOptions> {
-        ConnectOptions::new(endpoint, ApiKey::new(instance.api_key())?)
-            .expected_device_id(DeviceId::parse(instance.device_id())?)
-            .request_timeout(Duration::from_secs(3))
+        Ok(
+            ConnectOptions::new(endpoint, ApiKey::new(instance.api_key())?)
+                .expected_device_id(DeviceId::parse(instance.device_id())?)
+                .request_timeout(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap(),
+                ),
+        )
     };
     let client = Client::connect(options(proxy.endpoint())?).await?;
     let before = client

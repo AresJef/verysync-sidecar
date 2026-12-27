@@ -17,13 +17,13 @@ async fn native_business_upgrade_and_ready_reuses_owned_data_and_same_device() -
         .folders()
         .create(&CreateFolderOptions::new(
             id.clone(),
-            TargetPath::local(&path),
+            TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&path).unwrap()),
         ))
         .await?;
     let before = core.client().folders().get(&id).await?;
     let prep_file = root.path().join("prepared-storage-1.json");
     let path_for_storage = prep_file.clone();
-    let options = OperationOptions::new(Duration::from_secs(45)).save_upgrade_checkpoints(
+    let options = OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(45)).unwrap()).save_upgrade_checkpoints(
         move |checkpoint| {
             let output = path_for_storage.clone();
             async move {
@@ -42,7 +42,7 @@ async fn native_business_upgrade_and_ready_reuses_owned_data_and_same_device() -
         },
     );
     let report = core
-        .upgrade_kernel_and_wait_ready(archive, &target, options.clone())
+        .upgrade_kernel_and_wait_ready(verysync_sidecar::LocalAbsolutePath::parse(archive).unwrap(), &target, options.clone())
         .await?;
     assert_eq!(report.outcome, KernelReadinessOutcome::Ready, "{report:?}");
     assert!(report.sdk_start_attempted);
@@ -52,7 +52,7 @@ async fn native_business_upgrade_and_ready_reuses_owned_data_and_same_device() -
     );
     assert!(matches!(
         report.installation.persistence_error,
-        Some(Error::LocalIo { .. })
+        Some(Error::CallbackFailed { .. })
     ));
     let durable = UpgradeReceipt::decode(&std::fs::read(&prep_file)?)?;
     assert_eq!(
@@ -83,9 +83,9 @@ async fn native_business_upgrade_and_ready_reuses_owned_data_and_same_device() -
     let ready = core.control_generation();
     let zero = core
         .upgrade_kernel_and_wait_ready(
-            root.path().join("unneeded-archive.zip"),
+            verysync_sidecar::LocalAbsolutePath::parse(root.path().join("unneeded-archive.zip")).unwrap(),
             &target,
-            OperationOptions::new(Duration::from_secs(45)),
+            OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(45)).unwrap()),
         )
         .await?;
     assert_eq!(zero.outcome, KernelReadinessOutcome::AlreadyReady);
@@ -97,7 +97,7 @@ async fn native_business_upgrade_and_ready_reuses_owned_data_and_same_device() -
     assert_eq!(core.control_generation(), ready);
     let ended = core
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(15),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
@@ -133,20 +133,20 @@ async fn native_business_upgrade_preserves_verified_disk_when_readiness_admissio
     let before = hash(&retained)?;
     let controlled_path = prepared.clone();
     let opts =
-        OperationOptions::new(Duration::from_secs(45)).save_upgrade_checkpoints(move |stage| {
+        OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(45)).unwrap()).save_upgrade_checkpoints(move |stage| {
             let controlled_path = controlled_path.clone();
             async move {
                 if stage.stage == UpgradeCheckpointStage::RequestFinished {
                     tokio::fs::write(controlled_path, PRIVATE_CONFLICT).await?;
                 }
-                Ok(())
+                Ok::<_,std::io::Error>(())
             }
         });
     let target = baseline_asset()?;
     let archive =
         PathBuf::from(std::env::var_os("VERYSYNC_TEST_ARCHIVE").ok_or("fixed archive missing")?);
     let report = core
-        .upgrade_kernel_and_wait_ready(archive, &target, opts)
+        .upgrade_kernel_and_wait_ready(verysync_sidecar::LocalAbsolutePath::parse(archive).unwrap(), &target, opts)
         .await?;
     assert_eq!(
         report.outcome,
@@ -163,7 +163,7 @@ async fn native_business_upgrade_preserves_verified_disk_when_readiness_admissio
     );
     assert!(report.sdk_start_attempted && report.transition.is_none());
     assert!(
-        matches!(&report.readiness_error, Some(Error::ManagedFailure { reason }) if reason.contains("app settings are not a known library-generated file"))
+        matches!(&report.readiness_error, Some(Error::ManagedFailure { reason, .. }) if reason.contains("app settings are not a known library-generated file"))
     );
     let verified_digest = hash(&pinned_program()?)?;
     assert_eq!(

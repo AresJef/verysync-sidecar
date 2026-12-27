@@ -28,7 +28,7 @@ async fn native_default_ignore_template_and_explicit_application_preserve_rules_
         .folders()
         .create(&CreateFolderOptions::new(
             old_id.clone(),
-            TargetPath::local(&old),
+            TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&old).unwrap()),
         ))
         .await?;
     let built_in = core.client().folders().ignore_patterns(&old_id).await?;
@@ -43,7 +43,11 @@ async fn native_default_ignore_template_and_explicit_application_preserve_rules_
         "// synthetic global default".into(),
         "*.new-default".into(),
     ])?;
-    let limits = || OperationOptions::new(Duration::from_secs(12));
+    let limits = || {
+        OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(12)).unwrap(),
+        )
+    };
     let update = core
         .client()
         .folders()
@@ -74,7 +78,7 @@ async fn native_default_ignore_template_and_explicit_application_preserve_rules_
         .folders()
         .create(&CreateFolderOptions::new(
             new_id.clone(),
-            TargetPath::local(&new),
+            TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&new).unwrap()),
         ))
         .await?;
     core.client().folders().request_scan(&new_id).await?;

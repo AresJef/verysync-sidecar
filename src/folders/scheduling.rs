@@ -170,14 +170,14 @@ pub struct BandwidthPatch {
     lan: Option<bool>,
 }
 impl BandwidthPatch {
-    /// Set upload KiB/s; zero explicitly removes this global rate limit.
-    pub fn max_send_kib_per_second(mut self, value: u32) -> Self {
-        self.send = Some(value);
+    /// Set upload KiB/s; Unlimited explicitly removes this global rate limit.
+    pub fn max_send_kib_per_second(mut self, value: crate::RateLimitKibPerSecond) -> Self {
+        self.send = Some(value.get());
         self
     }
-    /// Set download KiB/s; zero explicitly removes this global rate limit.
-    pub fn max_receive_kib_per_second(mut self, value: u32) -> Self {
-        self.receive = Some(value);
+    /// Set download KiB/s; Unlimited explicitly removes this global rate limit.
+    pub fn max_receive_kib_per_second(mut self, value: crate::RateLimitKibPerSecond) -> Self {
+        self.receive = Some(value.get());
         self
     }
     /// Include or exempt connections classified by the engine as local.
@@ -185,23 +185,98 @@ impl BandwidthPatch {
         self.lan = Some(value);
         self
     }
-    pub(crate) fn validate(&self) -> Result<()> {
-        if self.send.is_none() && self.receive.is_none() && self.lan.is_none() {
-            return Err(Error::InvalidConfiguration {
+    /// Check the selected bandwidth limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for an invalid field selection or incompatible values.
+    pub fn validate(&self) -> Result<()> {
+        self.validate_for_write()
+    }
+    pub(crate) fn validate_for_write(&self) -> Result<()> {
+        if self.is_empty() {
+            return Err(Error::InvalidInput {
                 reason: "bandwidth patch must contain at least one field",
+                issue: crate::InputIssue::Missing,
+                context: crate::error::context!("BandwidthPatch::validate", Validate, None),
             });
         }
-        for value in [self.send, self.receive].into_iter().flatten() {
-            validate_rate(value)?;
+        if let Some(send) = self.send {
+            validate_rate(send).map_err(|error| {
+                crate::core::validation_at(
+                    error,
+                    crate::error::context!(
+                        "BandwidthPatch::validate",
+                        Validate,
+                        Some("max_send_kib_per_second")
+                    ),
+                )
+            })?;
         }
-        Ok(())
+        if let Some(receive) = self.receive {
+            validate_rate(receive).map_err(|error| {
+                crate::core::validation_at(
+                    error,
+                    crate::error::context!(
+                        "BandwidthPatch::validate",
+                        Validate,
+                        Some("max_receive_kib_per_second")
+                    ),
+                )
+            })?;
+        }
+        crate::admin::preferences::validate_patch(self).map_err(|error| {
+            crate::core::validation_at(
+                super::patch_size_error(error),
+                crate::error::context!("BandwidthPatch::validate", Validate, None),
+            )
+        })
     }
 }
 pub(crate) fn validate_rate(value: u32) -> Result<()> {
     if value > i32::MAX as u32 {
-        return Err(Error::InvalidConfiguration {
+        return Err(Error::InvalidInput {
             reason: "bandwidth limit exceeds the supported signed 32-bit range",
+            issue: crate::InputIssue::OutOfRange,
+            context: crate::ErrorContext::request(
+                "validate bandwidth",
+                crate::ErrorStage::Validate,
+            ),
         });
     }
+    Ok(())
+}
+
+impl BandwidthPatch {
+    /// Count the explicitly selected fields.
+    pub fn selected_field_count(&self) -> usize {
+        usize::from(self.send.is_some())
+            + usize::from(self.receive.is_some())
+            + usize::from(self.lan.is_some())
+    }
+    /// Whether no fields are selected.
+    pub fn is_empty(&self) -> bool {
+        self.selected_field_count() == 0
+    }
+}
+
+#[test]
+fn explicit_unlimited_selects_a_field_and_invalid_rates_name_it() -> Result<()> {
+    use crate::RateLimitKibPerSecond::{Limited, Unlimited};
+    let patch = BandwidthPatch::default();
+    assert!(patch.is_empty());
+    assert!(patch.validate().is_err());
+    let patch = patch.max_send_kib_per_second(Unlimited);
+    assert_eq!(patch.selected_field_count(), 1);
+    patch.validate()?;
+    assert_eq!(serde_json::to_value(&patch).unwrap()["maxSendKbps"], 0);
+    let error = patch
+        .max_receive_kib_per_second(Limited(std::num::NonZeroU32::MAX))
+        .validate()
+        .unwrap_err();
+    assert_eq!(
+        error.location().parameter(),
+        Some("max_receive_kib_per_second")
+    );
     Ok(())
 }

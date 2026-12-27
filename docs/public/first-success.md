@@ -22,21 +22,21 @@ Replace the empty dependencies section with the following published dependencies
 
 ```toml
 [dependencies]
-verysync-sidecar = "0.2.0"
+verysync-sidecar = "0.3.0"
 tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
 ```
 
-Cargo may select a compatible 0.2.x release. For exact reproduction,
+Cargo may select a compatible 0.3.x release. For exact reproduction,
 resolve all dependencies for the chosen task first, including `sha2` for delivery.
-Then select the release and verify 0.2.0 in your application's `Cargo.lock`.
+Then select the release and verify 0.3.0 in your application's `Cargo.lock`.
 
 ```sh
-cargo update -p verysync-sidecar --precise 0.2.0
+cargo update -p verysync-sidecar --precise 0.3.0
 ```
 
 Add `--locked` after `cargo run` in the commands below to enforce that lock.
 
-Set `VSS_SOURCE` to the root of the unpacked [0.2.0 archive](https://crates.io/api/v1/crates/verysync-sidecar/0.2.0/download)
+Set `VSS_SOURCE` to the root of the unpacked [0.3.0 archive](https://crates.io/api/v1/crates/verysync-sidecar/0.3.0/download)
 for the three examples below. It only selects files to copy. The newer
 [host examples](host-integration.md) require the source revision of that guide.
 
@@ -64,7 +64,7 @@ Use the verified official program path, a new state directory in a workspace own
 
 ```sh
 cp "$VSS_SOURCE/examples/first_owned.rs" src/main.rs
-cargo run -- "$TEST_PROGRAM" "$TEST_STATE" http://127.0.0.1:28384/
+cargo run -- "$TEST_PROGRAM" "$TEST_STATE" http://127.0.0.1:28384
 ```
 
 The ready line includes the process ID. The last line, `Normal exit and state release confirmed. The private state was kept.`, means the original process tree ended normally and the state is available again. If the exit cannot be confirmed, check the original instance before reusing its state. Keep the state directory if you want to retain its device identity. [Lifecycle details](managed-instances.md)

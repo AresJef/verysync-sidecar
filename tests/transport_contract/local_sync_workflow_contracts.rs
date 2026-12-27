@@ -14,14 +14,29 @@ async fn local_sync_registration_never_adopts_old_id_or_same_label_with_other_en
 ) -> TestResult {
     use verysync_sidecar::{
         sync::CreateLocalSyncJob, sync::LocalSyncMode,
-        sync::LocalSyncRegistrationOutcome as Outcome, sync::StorageEndpoint, PathStyle,
-        TargetPath,
+        sync::LocalSyncRegistrationOutcome as Outcome, PathStyle, TargetPath,
     };
     let input = CreateLocalSyncJob::new(
         "synthetic repeated name",
-        StorageEndpoint::local(TargetPath::remote(PathStyle::Unix, "/fixture/from")?)?,
-        StorageEndpoint::local(TargetPath::remote(PathStyle::Unix, "/fixture/to")?)?,
-        LocalSyncMode::MirrorAToB,
+        verysync_sidecar::sync::StorageTarget::new(
+            verysync_sidecar::sync::StorageBackend::Basic(TargetPath::remote(
+                PathStyle::Unix,
+                "/fixture/from",
+            )?),
+            1,
+            verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+        )?,
+        verysync_sidecar::sync::StorageTarget::new(
+            verysync_sidecar::sync::StorageBackend::Basic(TargetPath::remote(
+                PathStyle::Unix,
+                "/fixture/to",
+            )?),
+            1,
+            verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+        )?,
+        LocalSyncMode::MirrorAToB {
+            delete_extraneous: false,
+        },
     )?;
     let generation = || Reply::json(json!({"myID":ID,"startTime":"generation-one"}));
     let expected = serde_json::to_value(&input)?;
@@ -68,7 +83,12 @@ async fn local_sync_registration_never_adopts_old_id_or_same_label_with_other_en
         let client = Client::connect(server.options()?).await?;
         let report = client
             .local_sync()
-            .create_job_and_verify(&input, OperationOptions::new(Duration::from_secs(3)))
+            .create_job_and_verify(
+                &input,
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap(),
+                ),
+            )
             .await?;
         assert_eq!(report.outcome, want, "{name}: {report:?}");
         let summary = report.operation_summary();
@@ -178,8 +198,13 @@ async fn local_sync_business_reports_exact_pages_and_preserves_partial_failures(
                 &LocalSyncJobId::parse("job-a")?,
                 &LocalSyncPreviewId::parse("preview-a")?,
                 &LocalSyncSelection::all(),
-                LocalSyncWorkflowOptions::new(2, OperationOptions::new(Duration::from_secs(4)))
-                    .page_size(1),
+                LocalSyncWorkflowOptions::new(
+                    2,
+                    OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(4)).unwrap(),
+                    ),
+                )
+                .page_size(verysync_sidecar::PageSize::new(1).unwrap()),
             )
             .await?;
         assert_eq!(report.outcome, outcome, "{name}: {report:?}");
@@ -234,7 +259,12 @@ async fn rejected_or_expired_local_sync_preview_never_submits_run() -> TestResul
                 &LocalSyncJobId::parse("job-a")?,
                 &LocalSyncPreviewId::parse("preview-a")?,
                 &LocalSyncSelection::all(),
-                LocalSyncWorkflowOptions::new(max, OperationOptions::new(Duration::from_secs(3))),
+                LocalSyncWorkflowOptions::new(
+                    max,
+                    OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap(),
+                    ),
+                ),
             )
             .await?;
         assert_eq!(report.outcome, LocalSyncRunOutcome::NotSubmitted);
@@ -338,7 +368,9 @@ async fn local_sync_run_control_does_not_adopt_a_replacement_operation() -> Test
                 &LocalSyncOperationId::parse(own)?,
                 &LocalSyncRunId::parse("run-a")?,
                 LocalSyncOperationControl::Stop,
-                OperationOptions::new(Duration::from_secs(4)),
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(4)).unwrap(),
+                ),
             )
             .await?;
         assert_eq!(report.outcome, outcome, "{case}: {report:?}");
@@ -522,8 +554,13 @@ async fn selected_action_identity_and_native_summary_must_agree() -> TestResult 
                 &LocalSyncJobId::parse("job-a")?,
                 &LocalSyncPreviewId::parse("preview-a")?,
                 selection,
-                LocalSyncWorkflowOptions::new(2, OperationOptions::new(Duration::from_secs(4)))
-                    .page_size(1),
+                LocalSyncWorkflowOptions::new(
+                    2,
+                    OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(4)).unwrap(),
+                    ),
+                )
+                .page_size(verysync_sidecar::PageSize::new(1).unwrap()),
             )
             .await?;
         let actual = report
@@ -567,7 +604,7 @@ async fn rc14_receipt_is_read_only_and_reports_unknown_selection() -> TestResult
     use verysync_sidecar::sync::LocalSyncRunReceipt;
     let old = LocalSyncRunReceipt::decode(RC14_SUBSET_RECEIPT)?;
     assert_eq!(old.encode()?, RC14_SUBSET_RECEIPT);
-    let old: LocalSyncRunReceipt = serde_json::from_slice(RC14_SUBSET_RECEIPT)?;
+    let old: LocalSyncRunReceipt = LocalSyncRunReceipt::decode(RC14_SUBSET_RECEIPT)?;
     let single = || run_terminal("run-a", 1, 1, 0, 1);
     let mut replies = connection();
     replies.extend(connection());
@@ -585,7 +622,12 @@ async fn rc14_receipt_is_read_only_and_reports_unknown_selection() -> TestResult
         .local_sync()
         .observe_execution(
             &old,
-            LocalSyncWorkflowOptions::new(2, OperationOptions::new(Duration::from_secs(4))),
+            LocalSyncWorkflowOptions::new(
+                2,
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(4)).unwrap(),
+                ),
+            ),
         )
         .await?;
     assert_eq!(report.outcome, LocalSyncRunOutcome::Unconfirmed);
@@ -717,7 +759,10 @@ async fn stop_reaches_original_run_while_same_client_is_awaiting_it() -> TestRes
         &job,
         &preview,
         &selection,
-        LocalSyncWorkflowOptions::new(4, OperationOptions::new(wait_budget)),
+        LocalSyncWorkflowOptions::new(
+            4,
+            OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(wait_budget).unwrap()),
+        ),
     );
     tokio::pin!(waiting);
     let control = async {
@@ -730,7 +775,7 @@ async fn stop_reaches_original_run_while_same_client_is_awaiting_it() -> TestRes
                 &operation,
                 &run_id,
                 LocalSyncOperationControl::Stop,
-                OperationOptions::new(stop_budget),
+                OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(stop_budget).unwrap()),
             )
             .await;
         println!(
@@ -855,7 +900,9 @@ async fn wrong_run_generation_or_ended_run_never_sends_stop() -> TestResult {
                 &LocalSyncOperationId::parse("operation-a")?,
                 &LocalSyncRunId::parse("run-a")?,
                 LocalSyncOperationControl::Stop,
-                OperationOptions::new(Duration::from_secs(3)),
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap(),
+                ),
             )
             .await?;
         assert_eq!(
@@ -913,7 +960,10 @@ async fn cancel_wait_sends_no_stop_and_pre_ack_lock_still_serializes_control() -
             &selection,
             LocalSyncWorkflowOptions::new(
                 2,
-                OperationOptions::new(Duration::from_secs(4)).cancel_wait_on(cancelled),
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(4)).unwrap(),
+                )
+                .cancel_wait_on(cancelled),
             ),
         );
         let action = async {
@@ -929,7 +979,10 @@ async fn cancel_wait_sends_no_stop_and_pre_ack_lock_still_serializes_control() -
                         &LocalSyncOperationId::parse("operation-a")?,
                         &LocalSyncRunId::parse("run-a")?,
                         LocalSyncOperationControl::Stop,
-                        OperationOptions::new(Duration::from_millis(200)),
+                        OperationOptions::new(
+                            verysync_sidecar::NonZeroTimeout::new(Duration::from_millis(200))
+                                .unwrap(),
+                        ),
                     )
                     .await?;
                 assert_eq!(control.outcome, LocalSyncRunControlOutcome::NotSubmitted);
@@ -945,7 +998,7 @@ async fn cancel_wait_sends_no_stop_and_pre_ack_lock_still_serializes_control() -
         if waiting_cancel_only {
             assert!(matches!(
                 waiting.observation_error,
-                Some(Error::OperationWaitCancelled { .. })
+                Some(Error::Cancelled { .. })
             ));
         } else {
             assert_eq!(waiting.outcome, LocalSyncRunOutcome::Cancelled);
@@ -982,7 +1035,12 @@ async fn changed_generation_cannot_supply_result_pages_for_original_receipt() ->
             &LocalSyncJobId::parse("job-a")?,
             &LocalSyncPreviewId::parse("preview-a")?,
             &LocalSyncSelection::all(),
-            LocalSyncWorkflowOptions::new(2, OperationOptions::new(Duration::from_secs(4))),
+            LocalSyncWorkflowOptions::new(
+                2,
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(4)).unwrap(),
+                ),
+            ),
         )
         .await?;
     assert_eq!(report.outcome, LocalSyncRunOutcome::Unconfirmed);
@@ -1014,11 +1072,11 @@ impl ObservationBoundary {
             | Self::MissingGeneration
             | Self::ChangedRun
             | Self::ChangedSnapshot => {
-                assert!(matches!(error, Error::InvalidConfiguration { .. }));
+                assert!(matches!(error, Error::InvalidInput { .. }));
             }
             Self::IdentityChanged => assert!(matches!(error, Error::IdentityMismatch { .. })),
             Self::ReadFailed => {
-                assert!(matches!(error, Error::Http { response } if response.status() == 503))
+                assert!(matches!(error, Error::Http { response, .. } if response.status() == 503))
             }
             Self::Deadline => assert!(matches!(error, Error::Timeout { .. })),
             Self::Same => unreachable!(),
@@ -1102,9 +1160,12 @@ async fn result_pages_only_credit_the_acknowledged_generation_and_run() -> TestR
                 &selection,
                 LocalSyncWorkflowOptions::new(
                     4,
-                    OperationOptions::new(Duration::from_secs(time_limit)),
+                    OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(time_limit))
+                            .unwrap(),
+                    ),
                 )
-                .page_size(1),
+                .page_size(verysync_sidecar::PageSize::new(1).unwrap()),
             )
             .await?;
         let seen = server.finish().await?;
@@ -1232,8 +1293,13 @@ async fn receipt_trace_summary_keeps_confirmed_cancel_and_only_the_first_verifie
             &LocalSyncJobId::parse("job-a")?,
             &LocalSyncPreviewId::parse("preview-a")?,
             &LocalSyncSelection::all(),
-            LocalSyncWorkflowOptions::new(2, OperationOptions::new(Duration::from_secs(8)))
-                .page_size(1),
+            LocalSyncWorkflowOptions::new(
+                2,
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(8)).unwrap(),
+                ),
+            )
+            .page_size(verysync_sidecar::PageSize::new(1).unwrap()),
         )
         .await?;
     let summary = report.operation_summary();
@@ -1300,12 +1366,16 @@ async fn receipt_trace_save_failure_keeps_the_original_run_and_its_verified_term
     let client = Client::connect(server.options()?).await?;
     let saved = Arc::new(AtomicUsize::new(0));
     let count = saved.clone();
-    let options =
-        OperationOptions::new(Duration::from_secs(4)).save_local_sync_receipt(move |receipt| {
-            assert_eq!(receipt.run().as_str(), "run-a");
-            count.fetch_add(1, Ordering::SeqCst);
-            async { Err(std::io::Error::other("synthetic caller disk refusal")) }
-        });
+    let observed = Arc::new(std::sync::Mutex::new(String::new()));
+    let run_id = observed.clone();
+    let options = OperationOptions::new(
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(4)).unwrap(),
+    )
+    .save_local_sync_receipt(move |receipt| {
+        *run_id.lock().unwrap() = receipt.run().as_str().to_owned();
+        count.fetch_add(1, Ordering::SeqCst);
+        async { "synthetic refusal".parse::<u8>().map(drop) }
+    });
     let report = client
         .local_sync()
         .execute_preview(
@@ -1316,13 +1386,19 @@ async fn receipt_trace_save_failure_keeps_the_original_run_and_its_verified_term
         )
         .await?;
     assert_eq!(saved.load(Ordering::SeqCst), 1);
+    assert_eq!(*observed.lock().unwrap(), "run-a");
+    assert!(
+        std::error::Error::source(report.persistence_error.as_ref().unwrap())
+            .unwrap()
+            .is::<std::num::ParseIntError>()
+    );
     assert!(report.receipt.is_some() && report.terminal.is_some());
     assert!(report.initial.as_ref().is_some_and(Result::is_ok));
     assert_eq!(report.outcome, LocalSyncRunOutcome::Cancelled);
     assert!(report.observation_error.is_none());
     assert!(matches!(
         report.persistence_error,
-        Some(Error::LocalIo { .. })
+        Some(Error::CallbackFailed { .. })
     ));
     assert!(report.operation_summary().persistence_error.is_some());
     assert!(report
@@ -1437,7 +1513,10 @@ async fn zero_page_cancellation_requires_a_verified_terminal() -> TestResult {
                 &LocalSyncSelection::all(),
                 LocalSyncWorkflowOptions::new(
                     2,
-                    OperationOptions::new(Duration::from_secs(timeout)),
+                    OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(timeout))
+                            .unwrap(),
+                    ),
                 ),
             )
             .await?;
@@ -1536,7 +1615,12 @@ async fn new_receipt_is_reopened_by_a_separate_process_with_zero_writes() -> Tes
             &LocalSyncJobId::parse("job-a")?,
             &LocalSyncPreviewId::parse("preview-a")?,
             &LocalSyncSelection::including(vec![LocalSyncActionRange::single(1)])?,
-            LocalSyncWorkflowOptions::new(2, OperationOptions::new(Duration::from_secs(4))),
+            LocalSyncWorkflowOptions::new(
+                2,
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(4)).unwrap(),
+                ),
+            ),
         )
         .await?;
     assert_eq!(report.outcome, LocalSyncRunOutcome::Completed);
@@ -1593,5 +1677,128 @@ async fn new_receipt_is_reopened_by_a_separate_process_with_zero_writes() -> Tes
         println!("workflow {kind} consumer child PID {} reopened same receipt, one exact results GET and zero writes", child.1);
     }
     root.close()?;
+    Ok(())
+}
+
+struct PanicOnDrop<T: std::borrow::Borrow<std::sync::atomic::AtomicUsize>>(T);
+
+impl<T: std::borrow::Borrow<std::sync::atomic::AtomicUsize>> Drop for PanicOnDrop<T> {
+    fn drop(&mut self) {
+        self.0
+            .borrow()
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        panic!("synthetic callback destructor");
+    }
+}
+
+#[test]
+fn borrowed_and_shared_checkpoint_callbacks_drop_once() -> TestResult {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use verysync_sidecar::operation::CheckpointSink;
+    let count = AtomicUsize::new(0);
+    let guard = PanicOnDrop(&count);
+    let sink = CheckpointSink::new(move |_| {
+        let _keep = &guard;
+        std::future::ready(Ok::<_, std::io::Error>(()))
+    });
+    drop(sink);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let guard = PanicOnDrop(count.clone());
+    let options = OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(4)?)
+        .save_upgrade_checkpoints(move |_| {
+            let _keep = &guard;
+            std::future::ready(Ok::<_, std::io::Error>(()))
+        });
+    let last = options.clone();
+    drop(options);
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    drop(last);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn persistence_unwind_or_custom_error_preserves_the_acknowledged_run() -> TestResult {
+    use super::error_contracts::SaveFailure;
+    use std::error::Error as _;
+    use verysync_sidecar::operation::CallbackKind;
+    for unwind in [false, true] {
+        let generation = || run_generation("original-generation");
+        let mut replies = connection();
+        replies.extend([
+            identity(),
+            plan("preview-a", "2090-01-01T00:00:00Z"),
+            generation(),
+            run("run-a", 0, 0, false),
+            generation(),
+            run_cancelled(),
+            generation(),
+            run_cancelled(),
+        ]);
+        let server = ScriptedServer::start(replies).await?;
+        let client = Client::connect(server.options()?).await?;
+        let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let guard = PanicOnDrop(drops.clone());
+        let options = OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(4)?)
+            .save_local_sync_receipt(move |_| {
+                let _keep = &guard;
+                async move {
+                    if unwind {
+                        panic!("synthetic persistence panic");
+                    }
+                    Err(SaveFailure)
+                }
+            });
+        let report = client
+            .local_sync()
+            .execute_preview(
+                &LocalSyncJobId::parse("job-a")?,
+                &LocalSyncPreviewId::parse("preview-a")?,
+                &LocalSyncSelection::all(),
+                LocalSyncWorkflowOptions::new(2, options),
+            )
+            .await?;
+        assert_eq!(report.receipt.unwrap().run().as_str(), "run-a");
+        assert_eq!(report.outcome, LocalSyncRunOutcome::Cancelled);
+        let error = report.persistence_error.unwrap();
+        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(error.is_callback_panic(), unwind);
+        assert!(!error.is_transient_read_error());
+        if unwind {
+            assert!(matches!(
+                error,
+                Error::CallbackPanicked {
+                    kind: CallbackKind::LocalSyncReceipt,
+                    ..
+                }
+            ));
+        } else {
+            assert!(matches!(
+                error,
+                Error::CallbackFailed {
+                    kind: CallbackKind::LocalSyncReceipt,
+                    ..
+                }
+            ));
+            assert!(error
+                .source()
+                .unwrap()
+                .downcast_ref::<SaveFailure>()
+                .is_some());
+        }
+        let requests = server.finish().await?;
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.starts_with("POST "))
+                .count(),
+            1
+        );
+    }
     Ok(())
 }

@@ -76,6 +76,169 @@ class MigrationTests(unittest.TestCase):
                     CHECK["compile_history"](text, source, source, directory)
 
 
+def entry(name, kind, data, visibility="public"):
+    return dict(name=name, visibility=visibility, inner={kind: data})
+
+
+def resolved(name, key, argument=None):
+    args = None
+    if argument is not None:
+        args = {"angle_bracketed": {"args": [{"type": argument}], "constraints": []}}
+    return {"resolved_path": {"path": name, "id": key, "args": args}}
+
+
+def api(changed=False, type_id=10, raw=False):
+    ty = {"resolved_path": {"path": "Value", "id": type_id}}
+    index = {
+        "0": entry("sdk", "module", {"items": [1, 2, 3]}),
+        "1": entry("Input", "struct", {"kind": {"plain": {"fields": [4]}},
+                                     "impls": [] if changed else [5, 6]}),
+        "2": entry("Event", "enum", {"variants": [7], "impls": []}),
+        "3": entry("submit", "function", {"sig": {"inputs": [["value", ty]], "output": None},
+                                          "header": {}, "generics": {}}),
+        "4": entry("id", "struct_field", ty, "default" if changed else "public"),
+        "7": entry("Ready", "variant", {"kind": {"tuple": [8]}}),
+        "8": entry("0", "struct_field", ty),
+    }
+    paths = {str(type_id): {"path": ["sdk", "new" if changed else "old", "Value"]}}
+    for key, trait in (("5", "core::fmt::Display"), ("6", "serde_core::de::Deserialize")):
+        paths[key] = {"path": trait.split("::")}
+        index[key] = entry(None, "impl", {
+            "trait": {"path": trait, "id": key, "args": None}, "for": resolved("Input", 1), "generics": {},
+            "is_negative": False, "is_synthetic": False, "blanket_impl": None,
+        })
+    document = {"root": 0, "index": index, "paths": paths}
+    return document if raw else migration.surface(document, detailed=True)
+
+
+class ProfileTests(unittest.TestCase):
+    def test_structural_changes_are_independent_of_names_and_local_ids(self):
+        previous, current = api(), api(True)
+        self.assertEqual(previous, api(type_id=22))
+        rows = [
+            ("signature", "submit"), ("field", "Input::id"), ("payload", "Event::Ready"),
+            ("trait", "Input as core::fmt::Display"), ("trait", "Input as serde_core::de::Deserialize"),
+        ]
+        guide = "\n".join(f"| minimal,default,all | {kind} | `{path}` | `submit` |" for kind, path in rows)
+        tables = migration.profile_mapping(guide)
+        for profile, table in tables.items():
+            migration.reconcile_profile(profile, previous, current, set(), table)
+            for row in rows:
+                incomplete = dict(table)
+                del incomplete[row]
+                with self.subTest(profile=profile, row=row), self.assertRaisesRegex(ValueError, "unmapped"):
+                    migration.reconcile_profile(profile, previous, current, set(), incomplete)
+        with self.assertRaisesRegex(ValueError, "extra"):
+            migration.reconcile_profile("all", previous, previous, set(), tables["all"])
+
+    def test_specialized_methods_and_impl_bounds(self):
+        def methods(order, changed=None, bounded=False):
+            doc = api(raw=True)
+            index = doc["index"]
+            index["1"]["inner"]["struct"]["impls"] = order
+            for key, name in enumerate(("A", "B", "T"), 11):
+                arg = {"generic": "T"} if name == "T" else resolved(name, key + 20)
+                doc["paths"][str(key + 20)] = {"path": [name]}
+                bounds = ["Clone"] if bounded and name == "T" else []
+                index[str(key)] = entry(None, "impl", {
+                    "trait": None, "for": resolved("Input", 1, arg), "items": [key + 10],
+                    "generics": {"where_predicates": bounds},
+                })
+                output = {"primitive": "u64" if changed == name else "u32"}
+                index[str(key + 10)] = entry("get" if name == "T" else "operation_summary", "function", {
+                    "sig": {"inputs": [], "output": output}, "header": {}, "generics": {},
+                })
+            return migration.surface(doc, True)
+
+        order = [11, 12, 13]
+        previous = methods(order)
+        self.assertEqual(previous, methods(order[::-1]))
+        cases = [("signature", "Input<T>::get", methods(order, bounded=True))]
+        for key, name in ((11, "A"), (12, "B")):
+            path = f"Input<{name}>::operation_summary"
+            cases.append(("signature", path, methods(order, changed=name)))
+            cases.append(("removed", path, methods([i for i in order if i != key])))
+        for kind, path, current in cases:
+            target = path if kind == "signature" else "Input"
+            tables = migration.profile_mapping(f"| all | {kind} | `{path}` | `{target}` |")
+            for profile, table in tables.items():
+                candidate = current if profile == "all" else previous
+                migration.reconcile_profile(profile, previous, candidate, set(), table)
+            with self.subTest(kind=kind, path=path), self.assertRaisesRegex(ValueError, "unmapped"):
+                migration.reconcile_profile("all", previous, current, {("signature", "submit")},
+                                            {("signature", "submit"): "submit"})
+
+    def test_conversions_belong_to_receiver_and_each_argument_requires_a_row(self):
+        doc = api(raw=True)
+        index = doc["index"]
+        index["0"]["inner"]["module"]["items"].append(9)
+        index["9"] = entry("A", "struct", {"kind": "unit", "impls": []})
+        current = migration.surface(doc, True)
+        index["9"]["inner"]["struct"]["impls"].append(11)
+        doc["paths"]["20"] = {"path": ["core", "convert", "From"]}
+        args = [resolved("A", 9), {"primitive": "u32"}, {"primitive": "u64"}]
+        for key, arg in enumerate(args, 11):
+            index["1"]["inner"]["struct"]["impls"].append(key)
+            index[str(key)] = entry(None, "impl", {
+                "trait": resolved("From", 20, arg)["resolved_path"], "for": resolved("Input", 1),
+                "generics": {}, "is_negative": False, "is_synthetic": False, "blanket_impl": None,
+            })
+        previous = migration.surface(doc, True)
+        keys = {f"Input as core::convert::From<{arg}>" for arg in ("A", "u32", "u64")}
+        self.assertEqual(previous.keys() - current.keys(), keys)
+        guide = "\n".join(f"| minimal,default,all | trait | `{key}` | `Input` |" for key in keys)
+        for profile, table in migration.profile_mapping(guide).items():
+            migration.reconcile_profile(profile, previous, current, set(), table)
+            for key in table:
+                incomplete = table.copy()
+                del incomplete[key]
+                with self.subTest(key=key, profile=profile), self.assertRaisesRegex(ValueError, "unmapped"):
+                    migration.reconcile_profile(profile, previous, current, set(), incomplete)
+
+    def test_public_reexports_resolve_before_fields_payloads_and_signatures(self):
+        def exported(module, reference):
+            doc = api(type_id=reference, raw=True)
+            index = doc["index"]
+            for key, alias in ((10, "Value"), (11, "Other")):
+                index[str(key)] = entry("Value", "struct", {"kind": "unit", "impls": []})
+                index[str(key + 10)] = entry(None, "use", {"id": key, "name": alias, "is_glob": False})
+                doc["paths"][str(key)] = {"path": ["sdk", module, alias, "Value"]}
+                index["0"]["inner"]["module"]["items"].append(key + 10)
+            return migration.surface(doc, True)
+
+        previous = exported("private_a", 10)
+        self.assertEqual(previous, exported("private_b", 10))
+        current = exported("private_b", 11)
+        rows = {("signature", "submit"): "submit", ("signature", "Input::id"): "Input",
+                ("payload", "Event::Ready"): "Event"}
+        migration.reconcile_profile("all", previous, current, set(), rows)
+        for row in rows:
+            with self.subTest(row=row), self.assertRaisesRegex(ValueError, "unmapped"):
+                migration.reconcile_profile("all", previous, current, set(),
+                                            {key: value for key, value in rows.items() if key != row})
+
+    def test_clean_checker_does_not_mask_rustdoc_changes(self):
+        log = "Checked [ 0.1s] 229 checks: 229 pass, 31 skip\nFinished [ 0.2s] verysync-sidecar\n"
+        broken = migration.findings(log, detailed=True)
+        self.assertEqual(broken, set())
+        with self.assertRaisesRegex(ValueError, "unmapped"):
+            migration.reconcile_profile("minimal", api(), api(True), broken, {})
+        with self.assertRaises(ValueError):
+            migration.findings(log + OUTPUT, detailed=True)
+
+    def test_target_must_exist_in_the_same_profile(self):
+        row = "| all | removed | `old` | `new` |"
+        tables = migration.profile_mapping(row)
+        previous = {"old": ("struct", None)}
+        migration.reconcile_profile("all", previous, {"new": ("struct", None)}, set(), tables["all"])
+        for table in (tables["all"], tables["minimal"]):
+            with self.assertRaises(ValueError):
+                migration.reconcile_profile("minimal", previous, {"other": ("struct", None)}, set(), table)
+        for invalid in (row + "\n" + row, row.replace("all", "unknown")):
+            with self.assertRaises(ValueError):
+                migration.profile_mapping(invalid)
+
+
 class MigrationCandidate(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -136,6 +299,37 @@ class MigrationCandidate(unittest.TestCase):
                 self.assertEqual(commands[0][0], "cargo")
                 self.assertEqual([cmd[-1] for cmd in commands[1:]],
                                  ["--only-explicit-features", "--default-features", "--all-features"])
+
+    def test_new_series_reconciles_all_three_profiles_against_external_pin(self):
+        self.freeze("0.3.0")
+        (self.root / "checker").touch()
+        baseline = self.root / "baseline.crate"
+        digest = package(baseline, "0.2.0", "c" * 40)
+        compat = migration.compatibility
+        self.enterContext(patch.dict(compat.BASELINES, {"0.2.0": ("c" * 40, digest, LOCK)}))
+        guide = self.root / "guide.md"
+        self.enterContext(patch.object(compat, "MIGRATION_GUIDE", str(guide)))
+        guide.write_text("| minimal,default,all | lint:inherent_method_missing | `Client::folder` | `get` |\n"
+                         "| minimal,default,all | removed | `Client::folder` | `get` |\n")
+        migration.rustdoc.side_effect = lambda root, detailed: {
+            "Client::folder" if root.name.endswith("0.2.0") else "get": ("function", None)
+        }
+        banner = "Checking verysync-sidecar v0.2.0 -> v0.3.0 (assume patch change)\n"
+        self.commands.side_effect = None
+        self.commands.return_value = subprocess.CompletedProcess([], 100, banner + OUTPUT)
+        argv = self.argv[:5] + self.argv[7:] + ["--identity", str(self.identity), "--cargo", "cargo",
+                                               "--parent", str(self.root), "--release-type", "major"]
+        with patch("sys.argv", argv):
+            compat.main()
+        commands = [call.args[0] for call in self.commands.call_args_list]
+        self.assertEqual([cmd[-1] for cmd in commands], list(compat.CHECKER_PROFILES.values()))
+        self.assertTrue(all(cmd[4].name == "verysync-sidecar-0.2.0" for cmd in commands))
+        report = json.loads((self.root / "logs/api-compatibility.json").read_text())
+        self.assertEqual(report["baseline_crate_sha256"], digest)
+        self.assertEqual([row["mappings"] for row in report["profiles"]], [2, 2, 2])
+        baseline.write_bytes(self.candidate.read_bytes())
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            self.invoke()
 
     def test_identity_required(self):
         with patch("sys.argv", self.argv), self.assertRaises(SystemExit) as error:

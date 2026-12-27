@@ -28,7 +28,7 @@ reverting the tracked edit. This API does not promise a filesystem reset.
 // Choose this only for an actual receive-only folder whose edits should revert.
 client.folders().request_revert_local_changes(folder).await?;
 let changes = client.sync().local_changes(folder,
-    verysync_sidecar::sync::ListPage::new(1, 100)?).await?;
+    verysync_sidecar::ListPage::new(1, 100)?).await?;
 # let _ = changes;
 # Ok(()) }
 ```

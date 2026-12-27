@@ -39,22 +39,19 @@ fn private_pty() -> io::Result<(File, File)> {
     if unsafe { libc::grantpt(fd) != 0 || libc::unlockpt(fd) != 0 } {
         return Err(io::Error::last_os_error());
     }
-    let mut name = [0 as libc::c_char; 1024];
-    // SAFETY: The writable buffer has the exact supplied capacity. Successful
-    // ptsname_r writes a NUL-terminated native path in this caller-owned buffer.
-    #[cfg(target_os = "macos")]
-    let result = unsafe { ptsname_r(fd, name.as_mut_ptr(), name.len()) };
+    let mut name = [0u8; 1024];
     #[cfg(target_os = "linux")]
-    // SAFETY: Live master and writable buffer with its exact capacity.
-    let result = unsafe { libc::ptsname_r(fd, name.as_mut_ptr(), name.len()) };
+    use libc::ptsname_r;
+    // SAFETY: The writable buffer has the exact supplied capacity. The native
+    // call writes bytes into it and we check termination before using the path.
+    let result = unsafe { ptsname_r(fd, name.as_mut_ptr().cast(), name.len()) };
     if result != 0 {
         #[cfg(target_os = "macos")]
         return Err(io::Error::last_os_error()); // Darwin returns -1 and sets errno.
         #[cfg(target_os = "linux")]
         return Err(io::Error::from_raw_os_error(result)); // glibc/musl return errno.
     }
-    // SAFETY: The successful reentrant native call guaranteed termination.
-    let path = unsafe { CStr::from_ptr(name.as_ptr()) };
+    let path = CStr::from_bytes_until_nul(&name).map_err(io::Error::other)?;
     let slave = OpenOptions::new()
         .read(true)
         .write(true)
@@ -111,8 +108,7 @@ pub(in crate::managed) fn observe_test_descendant(
     group: u32,
     _pid: u32,
 ) -> io::Result<TestChildObservation> {
-    let group =
-        libc::pid_t::try_from(group).map_err(|_| io::Error::other("invalid owned group"))?;
+    let group = owned_group(group)?;
     Ok(TestChildObservation { group })
 }
 #[cfg(test)]
@@ -124,6 +120,21 @@ impl TestChildObservation {
         }
         .tree_stopped()
     }
+}
+
+fn owned_group(pid: u32) -> io::Result<libc::pid_t> {
+    libc::pid_t::try_from(pid)
+        .ok()
+        .filter(|group| *group > 1)
+        .ok_or_else(|| io::Error::other("invalid owned process group"))
+}
+
+#[test]
+fn group_signals_exclude_special_pids() {
+    for pid in [0, 1, u32::MAX] {
+        assert!(owned_group(pid).is_err());
+    }
+    assert_eq!(owned_group(2).unwrap(), 2);
 }
 
 pub(in crate::managed) fn spawn(
@@ -139,22 +150,27 @@ pub(in crate::managed) fn spawn(
     });
     command.stdout(io.stdout.map_or_else(Stdio::null, Stdio::from));
     command.stderr(io.stderr.map_or_else(Stdio::null, Stdio::from));
-    let (master, terminal) = if helper || lifetime == crate::managed::ManagedLifetime::CallerOwned {
-        let (master, slave) = private_pty()?;
-        // Helpers retain pipe stdin; their stderr supplies the private terminal.
-        let terminal = if helper { 2 } else { 0 };
-        if helper {
-            command.stderr(Stdio::from(slave));
+    let (mut master, terminal) =
+        if helper || lifetime == crate::managed::ManagedLifetime::CallerOwned {
+            let (master, slave) = private_pty()?;
+            // Helpers retain pipe stdin; their stderr supplies the private terminal.
+            let terminal = if helper { 2 } else { 0 };
+            if helper {
+                command.stderr(Stdio::from(slave));
+            } else {
+                command.stdin(Stdio::from(slave));
+            }
+            (Some(master), Some(terminal))
         } else {
-            command.stdin(Stdio::from(slave));
-        }
-        (Some(master), Some(terminal))
-    } else {
-        (None, None)
-    };
+            (None, None)
+        };
     configure_session(&mut command, terminal);
-    let child = command.spawn()?;
-    let group = child.id() as libc::pid_t;
+    let mut child = command.spawn()?;
+    let group = owned_group(child.id()).inspect_err(|_| {
+        // Never use an invalid group as a signal destination.
+        drop(master.take());
+        let _ = child.wait();
+    })?;
     Ok((child, ProcessGuard { master, group }))
 }
 
@@ -174,8 +190,12 @@ fn configure_session(command: &mut Command, terminal: Option<libc::c_int>) {
     // resets child-only HUP/mask and never alters the parent's global signals.
     unsafe {
         command.pre_exec(move || {
-            if libc::setsid() < 0 {
+            let session = libc::setsid();
+            if session < 0 {
                 return Err(io::Error::last_os_error());
+            }
+            if session <= 1 {
+                return Err(io::Error::from_raw_os_error(libc::EINVAL));
             }
             if libc::signal(libc::SIGHUP, libc::SIG_DFL) == libc::SIG_ERR {
                 return Err(io::Error::last_os_error());
@@ -328,11 +348,22 @@ fn check_directory_metadata(metadata: &Metadata) -> io::Result<()> {
     Ok(())
 }
 
+// A trailing slash makes POSIX resolve a directory symlink before lstat
+// or O_NOFOLLOW sees the final component. Preserve all other native bytes.
+pub(in crate::managed) fn directory_leaf(path: &Path) -> &Path {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let bytes = path.as_os_str().as_bytes();
+    match bytes.iter().rposition(|&byte| byte != b'/') {
+        Some(last) => Path::new(OsStr::from_bytes(&bytes[..=last])),
+        None => path,
+    }
+}
+
 fn open_directory(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
+        .open(directory_leaf(path))
 }
 
 fn check_file_acl(_file: &File, _metadata: &Metadata) -> io::Result<()> {
@@ -341,25 +372,53 @@ fn check_file_acl(_file: &File, _metadata: &Metadata) -> io::Result<()> {
     Ok(())
 }
 
-pub(in crate::managed) fn private_directory(_path: &Path, metadata: &Metadata) -> io::Result<()> {
+pub(in crate::managed) fn private_directory(path: &Path, metadata: &Metadata) -> io::Result<()> {
     check_directory_metadata(metadata)?;
-    #[cfg(target_os = "macos")]
-    {
-        let opened = open_directory(_path)?;
-        let actual = opened.metadata()?;
-        if (actual.dev(), actual.ino()) != (metadata.dev(), metadata.ino()) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "private directory changed while checking its access",
-            ));
-        }
-        check_directory_metadata(&actual)?;
-        check_file_acl(&opened, &actual)?;
+    let opened = open_directory(path)?;
+    let actual = opened.metadata()?;
+    if (actual.dev(), actual.ino()) != (metadata.dev(), metadata.ino()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "private directory changed while checking its access",
+        ));
     }
+    check_directory_metadata(&actual)?;
+    check_file_acl(&opened, &actual)?;
+    Ok(())
+}
+
+#[test]
+fn directory_handles_reject_links_even_with_trailing_slashes() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("private").join("");
+    create_directory(&root)?;
+    let metadata = retain_private_directory(&root)?.metadata()?;
+    private_directory(&root, &metadata)?;
+    let link = temp.path().join("link");
+    std::os::unix::fs::symlink(&root, &link)?;
+    let spelling = temp.path().join("link///");
+    assert!(retain_private_directory(&spelling).is_err());
+    assert!(private_directory(&spelling, &metadata).is_err());
+    assert_eq!(
+        create_directory(&spelling).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    Ok(())
+}
+
+#[test]
+fn private_directory_rejects_replaced_inode() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = super::private_test_directory(temp.path());
+    let previous = fs::metadata(&root)?;
+    fs::rename(&root, temp.path().join("previous"))?;
+    create_directory(&root)?;
+    assert!(private_directory(&root, &previous).is_err());
     Ok(())
 }
 
 pub(in crate::managed) fn create_directory(path: &Path) -> io::Result<()> {
+    let path = directory_leaf(path);
     fs::DirBuilder::new().mode(0o700).create(path)?;
     #[cfg(target_os = "macos")]
     {
@@ -424,6 +483,21 @@ pub(in crate::managed) fn open_movable_copy_lock(path: &Path) -> io::Result<File
     open_existing_private_writable(path)
 }
 
+// Direct downloads may use a shared parent. Pin creation to its open
+// descriptor and require a private file before accepting any payload.
+pub(in crate::managed) fn create_direct_output(directory: &File, path: &Path) -> io::Result<File> {
+    let leaf = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("missing output name"))?;
+    let file = preparation::open_at(
+        directory,
+        Path::new(leaf),
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+    )?;
+    check_private_control(&file)?;
+    Ok(file)
+}
+
 pub(in crate::managed) fn open_download_removal(path: &Path) -> io::Result<File> {
     open_existing_private_writable(path)
 }
@@ -457,6 +531,7 @@ pub(in crate::managed) fn remove_download_entry(
     if observed_file_stamp(&opened)? != observed_file_stamp(expected)? {
         return Err(io::Error::other("download entry changed before removal"));
     }
+    crate::managed::transfer_staging::check_staging_io()?;
     // SAFETY: Same pinned private directory and leaf, under the download's
     // exclusive registration lock. No recursive removal or target follows.
     if unsafe { libc::unlinkat(directory.as_raw_fd(), leaf.as_ptr(), 0) } != 0 {
@@ -607,6 +682,13 @@ mod acl_tests {
             io::ErrorKind::PermissionDenied
         );
         assert_eq!(fs::metadata(&control)?.len(), 0);
+        let direct = root.join("direct");
+        let rejected = crate::managed::transfer_staging::DirectOutput::create(direct.clone());
+        assert_eq!(
+            rejected.err().map(|error| error.kind()),
+            Some(io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(fs::metadata(direct)?.len(), 0);
         assert_eq!(fs::read_dir(&child)?.count(), 0);
         assert_eq!(fs::metadata(&root)?.mode(), original_mode);
         assert_eq!(fs::metadata(&root)?.ino(), original_inode);
@@ -618,7 +700,6 @@ mod acl_tests {
     }
 }
 
-#[cfg(feature = "download")]
 mod preparation {
     use super::*;
     use crate::managed::native::{preparation::leaf, Directory, FileIdentity};
@@ -633,7 +714,7 @@ mod preparation {
     }
 
     #[allow(unsafe_code)]
-    fn open_at(parent: &File, path: &Path, flags: i32) -> io::Result<File> {
+    pub(super) fn open_at(parent: &File, path: &Path, flags: i32) -> io::Result<File> {
         let name = name(path)?;
         // SAFETY: The descriptor and terminated component are live. The variadic
         // creation mode is promoted to int on Darwin and fits mode_t on Unix.
@@ -693,6 +774,17 @@ mod preparation {
             })
         }
 
+        pub(crate) fn open_regular_in(&self, path: &Path) -> io::Result<File> {
+            let file = open_at(&self.file, path, libc::O_RDONLY | libc::O_NONBLOCK)?;
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::other("expected regular file"));
+            }
+            Ok(file)
+        }
+    }
+
+    #[cfg(feature = "download")]
+    impl Directory {
         pub(crate) fn check_private(&self) -> io::Result<()> {
             let metadata = self.file.metadata()?;
             check_directory_metadata(&metadata)?;
@@ -712,14 +804,6 @@ mod preparation {
             };
             directory.verify()?;
             Ok(directory)
-        }
-
-        pub(crate) fn open_regular_in(&self, path: &Path) -> io::Result<File> {
-            let file = open_at(&self.file, path, libc::O_RDONLY | libc::O_NONBLOCK)?;
-            if !file.metadata()?.is_file() {
-                return Err(io::Error::other("expected regular archive"));
-            }
-            Ok(file)
         }
 
         pub(crate) fn create_private_file_in(&self, path: &Path) -> io::Result<File> {
@@ -818,6 +902,18 @@ pub(in crate::managed) fn link_download(
         )
     } != 0
     {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[allow(unsafe_code)]
+pub(in crate::managed) fn nonblocking(reader: &std::io::PipeReader) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let mut enabled: libc::c_int = 1;
+    // SAFETY: Only the private read end changes mode. The descriptor and the
+    // native integer required by FIONBIO remain live throughout the call.
+    if unsafe { libc::ioctl(reader.as_raw_fd(), libc::FIONBIO as _, &mut enabled) } < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())

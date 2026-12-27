@@ -37,9 +37,23 @@ pub fn owned_base(
             continue;
         };
         let base = if relative.as_os_str().is_empty() {
-            ResourcePath::root(volume.id.clone(), TargetPath::local(&profile).style())
+            ResourcePath::root(
+                volume.id.clone(),
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&profile).unwrap())
+                    .style(),
+            )
         } else {
-            ResourcePath::relative(volume.id.clone(), &TargetPath::local(relative))?
+            ResourcePath::relative(
+                volume.id.clone(),
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&profile)?).style(),
+                &verysync_sidecar::RelativeSubpath::parse(
+                    &relative
+                        .components()
+                        .map(|part| part.as_os_str().to_str().ok_or("non-UTF-8 component"))
+                        .collect::<Result<Vec<_>, _>>()?
+                        .join("/"),
+                )?,
+            )?
         };
         candidates.push((relative.components().count(), base, relative.to_path_buf()));
     }

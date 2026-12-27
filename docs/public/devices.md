@@ -28,7 +28,7 @@ let created = client.devices().create(
 assert!(created.requested_fields_match);
 let resumed = client.devices().set_paused(&peer, false).await?;
 assert!(!resumed.configuration.paused);
-let removal = client.devices().remove(&peer, verysync_sidecar::devices::DeviceRemovalMode::Direct, verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))).await?;
+let removal = client.devices().remove(&peer, verysync_sidecar::devices::DeviceRemovalMode::Direct, verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(30)?)).await?;
 assert!(removal.configuration_absent);
 assert!(removal.remaining_folder_associations.is_empty());
 # Ok(())
@@ -116,7 +116,7 @@ distinguishes an explicit empty source, a parsed device identity and an unknown
 native value; an outer `None` means the field was absent. Debug hides identities,
 unknown text and other private values.
 
-Pass a `DeviceAdvancedPatch` to `DevicePatch::advanced_configuration()` to select
+Pass a `DeviceAdvancedPatch` to `DevicePatch::advanced_configuration` to select
 certificate name, introducer/removal policy, introduction source, native network
 rules, automatic folder acceptance, outstanding request budget, untrusted-peer
 flag, connection count, remote-name adoption, native self-classification or a
@@ -171,7 +171,7 @@ async fn choose_peer_preferences(
             .num_connections(2)
             .max_request_kib(4096)
             .auto_accept_folders(false),
-    )?;
+    );
     let actual = client.devices().update(peer, &patch).await?;
     // Inspect actual.configuration and actual.requested_fields_match.
     Ok(())

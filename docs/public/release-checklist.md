@@ -171,12 +171,12 @@ or a change in run identity or attempt during verification.
 
 ## Package and dependencies
 
-- Require the `package` step
-  `Compare candidate API against pinned 0.2.0 baseline and fetch migration inputs`.
-  For 0.2.1 and later 0.2.x patches, compare all three feature profiles against
-  the [published 0.2.0 archive](api-compatibility.md) with `--release-type patch`.
-  Pass the frozen package JSON as `--identity` to
-  `check-migration-reconciliation.py`. Check that `check-doc-snippets.py`
+- For 0.3.0, compare all three feature profiles against the
+  [published 0.2.0 archive](api-compatibility.md) with `--release-type minor`.
+  Supply the frozen package JSON as `--identity` and reconcile every finding
+  against the [migration appendix](migration-0.2-to-0.3.md#breaking-change-appendix).
+  For later 0.3.x patches, pin the published 0.3.0 archive and require
+  zero breaks with `--release-type patch`. Check that `check-doc-snippets.py`
   reports the current manifest version and equal, positive expected and
   executed counts.
 

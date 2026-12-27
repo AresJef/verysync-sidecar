@@ -204,39 +204,42 @@ impl DeviceAdvancedPatch {
         self.ignored_folders = Some(value);
         self
     }
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub(super) fn validate_fields(&self) -> Result<()> {
         if [self.max_request_kib, self.num_connections]
             .into_iter()
             .flatten()
             .any(|v| v > i32::MAX as u32)
+        {
+            return Err(Error::InvalidInput {
+                reason: "device selection exceeds the native integer range",
+                issue: crate::InputIssue::OutOfRange,
+                context: crate::error::context!("DeviceAdvancedPatch::validate", Validate),
+            });
+        }
+        for folder in self.ignored_folders.iter().flatten() {
+            crate::admin::preferences::check_text(
+                &folder.time,
+                128,
+                crate::error::context!("DeviceAdvancedPatch::validate", Validate),
+            )?;
+            folder.validate_for_write()?;
+        }
+        if self
+            .certificate_name
+            .as_ref()
+            .is_some_and(|v| v.chars().any(char::is_control))
             || self
-                .certificate_name
-                .as_ref()
-                .is_some_and(|v| v.len() > 4096 || v.chars().any(char::is_control))
-            || self.allowed_networks.as_ref().is_some_and(|v| {
-                v.len() > 256
-                    || v.iter().any(|s| {
-                        s.trim().is_empty() || s.len() > 4096 || s.chars().any(char::is_control)
-                    })
-            })
-            || self.ignored_folders.as_ref().is_some_and(|v| {
-                v.len() > 4096
-                    || v.iter().any(|f| {
-                        f.label.len() > 4096
-                            || f.time.len() > 128
-                            || f.label.chars().any(char::is_control)
-                            || f.time.chars().any(char::is_control)
-                    })
-            })
+                .allowed_networks
+                .iter()
+                .flatten()
+                .any(|s| s.trim().is_empty() || s.chars().any(char::is_control))
             || matches!(self.introduced_by, Some(IntroductionSource::Unknown(_)))
         {
             return Err(invalid(
-                "additional device selection exceeds its explicit bounds",
+                "additional device selection contains invalid fields",
             ));
         }
-        let body =
-            serde_json::to_value(self).map_err(|_| invalid("device options cannot be encoded"))?;
-        if body.as_object().is_none_or(|v| v.is_empty()) {
+        if self.is_empty() {
             return Err(invalid(
                 "additional device patch must contain at least one field",
             ));
@@ -257,5 +260,102 @@ impl fmt::Debug for DeviceAdvancedPatch {
     }
 }
 fn invalid(reason: &'static str) -> Error {
-    Error::InvalidConfiguration { reason }
+    Error::InvalidInput {
+        reason,
+        issue: crate::InputIssue::Format,
+        context: crate::error::context!("DeviceAdvancedPatch::validate", Validate),
+    }
+}
+
+impl DeviceAdvancedPatch {
+    /// Count selected wire fields, including explicit clears.
+    pub fn selected_field_count(&self) -> usize {
+        usize::from(self.self_classification.is_some())
+            + usize::from(self.certificate_name.is_some())
+            + usize::from(self.introducer.is_some())
+            + usize::from(self.skip_introduction_removals.is_some())
+            + usize::from(self.introduced_by.is_some())
+            + usize::from(self.allowed_networks.is_some())
+            + usize::from(self.auto_accept_folders.is_some())
+            + usize::from(self.max_request_kib.is_some())
+            + usize::from(self.untrusted.is_some())
+            + usize::from(self.num_connections.is_some())
+            + usize::from(self.overwrite_remote_device_names_on_connect.is_some())
+            + usize::from(self.ignored_folders.is_some())
+    }
+    /// Whether no fields were selected.
+    pub fn is_empty(&self) -> bool {
+        self.selected_field_count() == 0
+    }
+    /// Explicitly clear the selected setting.
+    pub fn clear_certificate_name(self) -> Self {
+        self.certificate_name("")
+    }
+    /// Explicitly clear the selected setting.
+    pub fn clear_allowed_networks(self) -> Self {
+        self.allowed_networks(Vec::new())
+    }
+    /// Explicitly clear the selected setting.
+    pub fn clear_ignored_folders(self) -> Self {
+        self.ignored_folders(Vec::new())
+    }
+    pub(crate) fn validate_for_write(&self) -> Result<()> {
+        self.validate()
+    }
+    /// Validate all selected fields before submission.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for an invalid field selection or incompatible values.
+    pub fn validate(&self) -> crate::Result<()> {
+        self.validate_submission().map_err(|error| {
+            crate::core::validation_at(
+                error,
+                crate::error::context!("DeviceAdvancedPatch::validate", Validate),
+            )
+        })
+    }
+    fn validate_submission(&self) -> crate::Result<()> {
+        self.validate_fields()?;
+        crate::admin::preferences::validate_patch(self)
+    }
+}
+
+#[test]
+fn ignored_folder_time_limit_applies_to_direct_and_nested_patches() -> Result<()> {
+    for n in [128, 129, 1024, 1025] {
+        let folder = IgnoredFolder {
+            id: crate::FolderId::parse("synthetic")?,
+            label: String::new(),
+            time: "a".repeat(n),
+            extra: Default::default(),
+        };
+        let advanced = DeviceAdvancedPatch::default().ignored_folders(vec![folder]);
+        for (result, entry) in [
+            (advanced.validate(), "DeviceAdvancedPatch::validate"),
+            (
+                crate::DevicePatch::default()
+                    .advanced_configuration(advanced)
+                    .validate(),
+                "DevicePatch::validate",
+            ),
+        ] {
+            if n == 128 {
+                result?;
+                continue;
+            }
+            let error = result.unwrap_err();
+            assert!(matches!(
+                error,
+                Error::LimitExceeded {
+                    resource: crate::LimitResource::InputBytes,
+                    limit: 128,
+                    ..
+                }
+            ));
+            assert_eq!(error.location().entry(), entry);
+            assert_eq!(error.location().parameter(), None);
+        }
+    }
+    Ok(())
 }

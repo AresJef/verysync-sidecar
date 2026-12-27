@@ -104,7 +104,12 @@ async fn native_download_progress_rejects_incomplete_records_and_keeps_native_er
             reply,
         ])
         .await?;
-        let client = Client::connect(server.options()?.response_limit(512)?).await?;
+        let client = Client::connect(
+            server
+                .options()?
+                .response_limit(verysync_sidecar::ResponseLimit::new(512).unwrap()),
+        )
+        .await?;
         let error = client
             .sync()
             .folder_download_progress(&FolderId::parse("download ?%")?)
@@ -116,7 +121,7 @@ async fn native_download_progress_rejects_incomplete_records_and_keeps_native_er
             (0, Error::InvalidResponse { .. })
                 | (1, Error::Http { .. })
                 | (2, Error::Api { .. })
-                | (3, Error::ResponseTooLarge { limit: 512 })
+                | (3, Error::LimitExceeded { limit: 512, .. })
         ));
         assert_eq!(server.finish().await?.len(), 5);
     }

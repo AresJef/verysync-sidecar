@@ -49,11 +49,31 @@ class Inventory(unittest.TestCase):
     def test_current_tree(self):
         self.check()
         targets = self.policy["targets"]
-        self.assertEqual(len(targets), 41)
+        self.assertEqual(len(targets.keys() - {guard.INPUT_CONTRACT}), 41)
         self.assertEqual(sum(t["packaged"] for t in targets.values()), 12)
         self.assertFalse(targets["admission_fixture"]["packaged"])
         self.assertEqual(len(self.policy["ignored"]), 23)
         self.assertEqual(guard.MANUAL, APPROVED_MANUAL)
+
+    def test_input_validation_registration_requires_cross_platform_execution(self):
+        name = guard.INPUT_CONTRACT
+        path = f"tests/{name}.rs"
+        if path not in self.files:
+            self.files[path] = guard.parse(path, "#[test] fn validates_inputs() {}")
+            self.policy["targets"][name] = {"layer": "cross-os-offline", "packaged": False}
+            workflow = "cross-os-contracts.yml"
+            self.workflows[workflow] = self.workflows[workflow].replace(
+                "--test local_api_contract", "--test local_api_contract --test " + name)
+        glob = Path.glob
+
+        def fixture_glob(root, pattern):
+            yield from glob(root, pattern)
+            if root == guard.ROOT / "tests" and pattern == "*.rs":
+                yield guard.ROOT / path
+
+        with patch.object(Path, "glob", fixture_glob):
+            self.check()
+            self.reject_workflow("cross-os-contracts.yml", " --test " + name, "")
 
     def test_catalog_is_a_fixed_artifact(self):
         catalog = self.policy["targets"]["download_catalog"]
@@ -94,8 +114,8 @@ class Inventory(unittest.TestCase):
     def test_fast_verifiers_are_mandatory(self):
         self.reject_workflow("quality.yml", "test --lib --test", "test --test")
         for suffix in (" | true", " || true", " ; true", " | tee log"):
-            self.reject_workflow("quality.yml", "--test admission_fixture --locked --offline",
-                                 "--test admission_fixture --locked --offline" + suffix)
+            self.reject_workflow("quality.yml", "--test admission_fixture --test input_validation_contract --locked --offline",
+                                 "--test admission_fixture --test input_validation_contract --locked --offline" + suffix)
         self.reject_workflow("cross-os-contracts.yml", "python -B -S .github/scripts/run-fast-checks.py cargo -- cargo",
                              "cargo")
         condition = "if: inputs.storage_peer == 'true' && inputs.test_examples == 'true'"
@@ -130,6 +150,47 @@ class Inventory(unittest.TestCase):
             self.change_source("tests/admission_fixture.rs", "", f"fn added() {{ {marker}(); }}\n")
             with self.assertRaisesRegex(ValueError, "admission_fixture"):
                 self.check()
+
+    def test_additional_managed_start_needs_engine_isolation(self):
+        for call in ("ManagedInstance::start(other);", "ManagedInstance::start(options);"):
+            with self.subTest(call=call):
+                with self.assertRaisesRegex(ValueError, "managed_contract"):
+                    self.change_source("tests/managed_contract.rs", "let owner = ManagedInstance::start(options)",
+                                       call + " let owner = ManagedInstance::start(options)")
+                    self.check()
+
+    def test_managed_fixture_name_collisions(self):
+        call = "drop(ManagedInstance::start(options).await);"
+        for extra in (
+            f"mod extra {{ pub async fn output_fixture(options: ManagedOptions) {{ {call} }} }}",
+            f"mod extra {{ #[tokio::test] async fn output_fixture() {{ let options = missing(); {call} }} }}",
+            f"async fn output_fixture() {{ {call} }}",
+            "#[cfg(windows)] async fn output_fixture() {}",
+            "#[cfg(unix)] fn startup_without_a_runtime_exposes_one_cause_and_never_dispatches() {}",
+        ):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "managed_contract"):
+                self.change_source("tests/managed_contract.rs", "", extra + "\n")
+                self.check()
+
+    def test_managed_fixture_requires_a_top_level_declaration(self):
+        with self.assertRaisesRegex(ValueError, "managed_contract"):
+            self.change_source("tests/managed_contract.rs", "async fn output_fixture()",
+                               "async fn renamed_fixture()")
+            self.check()
+
+    def test_managed_fixture_start_must_belong_to_the_outer_function(self):
+        for scope in ("", "mod inner", "impl Inner", "trait Inner"):
+            inner = "async fn run(options: ManagedOptions) { drop(ManagedInstance::start(options).await); }"
+            replacement = f"{scope} {{ {inner} }}" if scope else inner
+            with self.subTest(scope=scope), self.assertRaisesRegex(ValueError, "managed_contract"):
+                self.change_source("tests/managed_contract.rs", "let owner = ManagedInstance::start(options).await?;",
+                                   replacement)
+                self.check()
+
+    def test_download_validation_is_required(self):
+        self.reject_workflow("quality.yml", " --expect-test cache_and_archive_admission_share_mirror_and_inventory_limits", "")
+        self.reject_workflow("cross-os-contracts.yml", "--test input_validation_contract --features download",
+                             "--features download")
 
     def test_download_gate(self):
         for name in ("cache", "download"):
@@ -715,8 +776,8 @@ class Inventory(unittest.TestCase):
             self.reject_workflow(workflow, marker, "- if: false\n        " + marker[2:])
 
     def test_execution_and_log_provenance(self):
-        self.reject_workflow("quality.yml", "--test admission_fixture --locked",
-                             "--test admission_fixture --locked -- --list")
+        self.reject_workflow("quality.yml", "--test admission_fixture --test input_validation_contract --locked",
+                             "--test admission_fixture --test input_validation_contract --locked -- --list")
         self.reject_workflow("package-compatibility.yml", 'test --locked --offline "$@"', 'build --locked --offline "$@"')
         self.reject_workflow("resource-collection.yml", "collect-native-resources.py --stage all", "inactive")
         self.reject_workflow("resource-collection.yml", "run.sh collect", "run.sh prepare")

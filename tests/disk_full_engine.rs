@@ -77,16 +77,18 @@ async fn public_real_disk_full_retains_prefix_and_recovers_after_explicit_releas
     let (_, recovery_hash) = resource_faults::write_pattern(&recovery_source, recovery_bytes)?;
     let config = std::fs::read(state.join("setting.dat"))?;
     let destination = volume.join("partial-download.bin");
-    let options = ResourceTransferOptions {
-        max_bytes: total,
-        deadline: Duration::from_secs(30),
-    };
+    let options = ResourceTransferOptions::new(
+        verysync_sidecar::ByteLimit::new(total).unwrap(),
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
+    );
     let result = core
         .client()
         .files()
         .download_resource(
-            &remote.clone().child("bounded-disk-source.bin")?,
-            &destination,
+            &remote.clone().child(
+                &verysync_sidecar::files::PathSegment::parse("bounded-disk-source.bin").unwrap(),
+            )?,
+            &verysync_sidecar::LocalAbsolutePath::parse(&destination).unwrap(),
             None,
             &options,
         )
@@ -130,8 +132,10 @@ async fn public_real_disk_full_retains_prefix_and_recovers_after_explicit_releas
         .client()
         .files()
         .download_resource(
-            &remote.child("bounded-disk-recovery.bin")?,
-            &recovered,
+            &remote.child(
+                &verysync_sidecar::files::PathSegment::parse("bounded-disk-recovery.bin").unwrap(),
+            )?,
+            &verysync_sidecar::LocalAbsolutePath::parse(&recovered).unwrap(),
             None,
             &options,
         )
@@ -154,7 +158,7 @@ async fn public_real_disk_full_retains_prefix_and_recovers_after_explicit_releas
     );
     let normal = core
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;

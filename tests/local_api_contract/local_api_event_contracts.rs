@@ -2,7 +2,7 @@
 use super::*;
 use verysync_sidecar::{
     local_api::LocalApiClient, sync::EventCursor, sync::EventFilter, sync::EventGapReason,
-    sync::EventKind, sync::EventOptions, sync::EventSource, sync::EventStreamItem, *,
+    sync::EventKind, sync::EventSource, sync::EventStreamItem, sync::EventStreamPolicy, *,
 };
 fn status() -> Reply {
     Reply::json(serde_json::json!({"myID":ID,"startTime":"native-generation"}))
@@ -30,47 +30,49 @@ async fn local_index_stream_keeps_source_consumed_cursor_payload_and_ordinary_de
         ])
         .await?;
         let client = LocalApiClient::connect(options(&server)?).await?;
-        let selection = EventFilter::new([EventKind::Unknown("future-index-kind".into())])?;
-        let settings = EventOptions::default()
-            .poll_interval(Duration::from_millis(25))?
+        let selection = EventFilter::from_set([EventKind::Unknown("future-index-kind".into())])?;
+        let settings = EventStreamPolicy::default()
+            .poll_interval(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_millis(25)).unwrap(),
+            )?
             .queue_capacity(1)?;
         let mut stream = if filtered {
             client
-                .subscribe_filtered_index_events(selection.clone(), settings)
+                .subscribe_filtered_index_events(selection.clone(), settings, None)
                 .await?
         } else {
-            client.subscribe_index_events(settings).await?
+            client.subscribe_index_events(settings, None).await?
         };
         let expected = EventSource::LocalIndex(filtered.then_some(selection));
-        assert_eq!(stream.cursor().source, expected);
+        assert_eq!(stream.cursor().source(), &expected);
         let item = tokio::time::timeout(Duration::from_secs(3), stream.next())
             .await?
             .ok_or("stream ended")??;
         let EventStreamItem::Event(event) = item else {
             return Err("actual event missing".into());
         };
-        assert_eq!(event.cursor.last_id, 2);
-        assert_eq!(event.cursor.source, expected);
+        assert_eq!(event.cursor.last_id(), 2);
+        assert_eq!(event.cursor.source(), &expected);
         assert_eq!(event.global_id, Some(102));
         assert_eq!(event.data()["private"], KEY);
         assert_eq!(event.extra()["future"], KEY);
-        assert_eq!(stream.cursor().last_id, 2);
+        assert_eq!(stream.cursor().last_id(), 2);
         assert!(!format!("{stream:?} {event:?}").contains(KEY));
         let gap = tokio::time::timeout(Duration::from_secs(3), stream.next())
             .await?
             .ok_or("index stream ended before the gap")??;
         assert!(matches!(gap, EventStreamItem::Gap(gap)
             if gap.reason == EventGapReason::MissingEvents
-                && gap.previous.last_id == 2
-                && gap.resume_from.last_id == 3
-                && gap.previous.source == expected && gap.resume_from.source == expected));
-        assert_eq!(stream.cursor().last_id, 3);
+                && gap.previous.last_id() == 2
+                && gap.resume_from.last_id() == 3
+                && gap.previous.source() == &expected && gap.resume_from.source() == &expected));
+        assert_eq!(stream.cursor().last_id(), 3);
         let next = tokio::time::timeout(Duration::from_secs(3), stream.next())
             .await?
             .ok_or("index stream ended before event 4")??;
         assert!(matches!(next, EventStreamItem::Event(event)
-            if event.cursor.last_id == 4 && event.cursor.source == expected));
-        assert_eq!(stream.cursor().last_id, 4);
+            if event.cursor.last_id() == 4 && event.cursor.source() == &expected));
+        assert_eq!(stream.cursor().last_id(), 4);
         stream.close().await?;
         let requests = server.finish().await?;
         assert!(
@@ -99,7 +101,7 @@ async fn local_index_initial_license_failure_is_not_retried_and_client_remains_r
     .await?;
     let client = LocalApiClient::connect(options(&server)?).await?;
     let error = client
-        .subscribe_index_events(EventOptions::default())
+        .subscribe_index_events(EventStreamPolicy::default(), None)
         .await
         .unwrap_err();
     assert!(matches!(error, Error::LicenseRequired { code: 3001, .. }));
@@ -122,24 +124,24 @@ async fn local_index_rejects_gui_or_another_filter_cursor_before_subscription_re
 {
     let server = ScriptedServer::start(vec![linux_version(), status()]).await?;
     let client = LocalApiClient::connect(options(&server)?).await?;
-    let filter = EventFilter::new([EventKind::StateChanged])?;
+    let filter = EventFilter::from_set([EventKind::StateChanged])?;
     for source in [
         EventSource::Standard,
         EventSource::Disk,
         EventSource::Filtered(filter.clone()),
         EventSource::LocalIndex(Some(filter)),
     ] {
-        let cursor = EventCursor {
+        let cursor = EventCursor::new(
             source,
-            device_id: DeviceId::parse(ID)?,
-            engine_started_at: Some("native-generation".into()),
-            last_id: 1,
-        };
+            DeviceId::parse(ID)?,
+            Some("native-generation".into()),
+            1,
+        )?;
         assert!(matches!(
             client
-                .subscribe_index_events(EventOptions::default().resume_from(cursor)?)
+                .subscribe_index_events(EventStreamPolicy::default(), Some(cursor))
                 .await,
-            Err(Error::InvalidConfiguration { .. })
+            Err(Error::InvalidInput { .. })
         ));
     }
     assert_eq!(server.finish().await?.len(), 2);

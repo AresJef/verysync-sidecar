@@ -49,15 +49,17 @@ async fn upload_guidance_tracks_refused_requests() -> TestResult {
         let s = ScriptedServer::start(wire).await?;
         let c = Client::connect(s.options()?).await?;
         let path = ResourcePath::root(ResourceVolumeId::parse("test-volume")?, PathStyle::Unix)
-            .child("sample.bin")?;
+            .child(&verysync_sidecar::files::PathSegment::parse("sample.bin").unwrap())?;
         let r = c
             .files()
             .upload_file_and_verify(
                 &path,
-                &file,
+                &verysync_sidecar::LocalAbsolutePath::parse(&file).unwrap(),
                 ResourceUploadConflict::RejectExisting,
-                1024,
-                OperationOptions::new(Duration::from_secs(4)),
+                verysync_sidecar::ByteLimit::new(1024).unwrap(),
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(4)).unwrap(),
+                ),
             )
             .await?;
         let v = r.operation_summary();
@@ -94,8 +96,8 @@ async fn upload_guidance_tracks_refused_requests() -> TestResult {
             v.original_error
         };
         match (code, err) {
-            (401, Some(Error::Authentication { status: 401 })) => (),
-            (403, Some(Error::AccessDenied { response })) if response.status() == 403 => (),
+            (401, Some(Error::Authentication { status: 401, .. })) => (),
+            (403, Some(Error::AccessDenied { response, .. })) if response.status() == 403 => (),
             _ => panic!("wrong typed cause"),
         };
         assert_eq!(
@@ -176,15 +178,17 @@ async fn upload_guidance_tracks_refused_requests_when_the_engine_requires_a_lice
         let fixture = ScriptedServer::start(responses).await?;
         let client = Client::connect(fixture.options()?).await?;
         let remote = ResourcePath::root(ResourceVolumeId::parse("test-volume")?, PathStyle::Unix)
-            .child("sample.txt")?;
+            .child(&verysync_sidecar::files::PathSegment::parse("sample.txt").unwrap())?;
         let report = client
             .files()
             .upload_file_and_verify(
                 &remote,
-                &source,
+                &verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap(),
                 ResourceUploadConflict::RejectExisting,
-                1024,
-                OperationOptions::new(Duration::from_secs(5)),
+                verysync_sidecar::ByteLimit::new(1024).unwrap(),
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(5)).unwrap(),
+                ),
             )
             .await?;
         let summary = report.operation_summary();
@@ -196,7 +200,7 @@ async fn upload_guidance_tracks_refused_requests_when_the_engine_requires_a_lice
         };
         assert!(matches!(
             error,
-            Some(Error::LicenseRequired { code: 3000, response }) if response.status() == 200
+            Some(Error::LicenseRequired { code: 3000, response, .. }) if response.status() == 200
         ));
         assert_eq!(
             summary.next_step,
@@ -253,15 +257,19 @@ async fn upload_preparation_and_device_changes_preserve_distinct_causes() -> Tes
             &missing
         };
         let path = ResourcePath::root(ResourceVolumeId::parse("test-volume")?, PathStyle::Unix)
-            .child("only-test-destination")?;
+            .child(
+                &verysync_sidecar::files::PathSegment::parse("only-test-destination").unwrap(),
+            )?;
         let report = client
             .files()
             .upload_file_and_verify(
                 &path,
-                selected,
+                &verysync_sidecar::LocalAbsolutePath::parse(selected).unwrap(),
                 ResourceUploadConflict::RejectExisting,
-                1024,
-                OperationOptions::new(Duration::from_secs(4)),
+                verysync_sidecar::ByteLimit::new(1024).unwrap(),
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(4)).unwrap(),
+                ),
             )
             .await?;
         let summary = report.operation_summary();

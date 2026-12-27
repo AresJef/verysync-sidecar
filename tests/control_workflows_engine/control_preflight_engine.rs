@@ -38,8 +38,8 @@ async fn marker(client: &Client, state: &Path, label: &str) -> TestResult<String
         ["rest", "system", "ping"],
         RequestEffect::ReadOnly,
     )?
-    .query("p5_marker", label.to_owned());
-    if client.raw_request(&request).await?.status() != 200 {
+    .query("p5_marker", label.to_owned())?;
+    if client.raw_request(request).await?.status() != 200 {
         return Err("native preflight marker did not return HTTP 200".into());
     }
     let expected = format!("http: GET \"/rest/system/ping?p5_marker={label}\": status ");
@@ -208,10 +208,14 @@ async fn native_preflight_checks_only_its_selected_reads_and_preserves_state() -
     let address = reserved.local_addr()?;
     drop(reserved);
     let endpoint = ManagementEndpoint::http(&format!("http://{address}/"))?;
-    let mut core = ManagedInstance::start(
-        ManagedOptions::new(options(&state)?.program().clone(), &state, endpoint.clone())?
-            .local_api_enabled(true)?,
-    )
+    let mut core = ManagedInstance::start(ManagedOptions::new(
+        options(&state)?.program().clone(),
+        verysync_sidecar::LocalAbsolutePath::parse(&state).unwrap(),
+        verysync_sidecar::managed::ManagedBindTarget::LoopbackHttp {
+            endpoint: verysync_sidecar::managed::LoopbackEndpoint::new(endpoint.clone()).unwrap(),
+            local_api: verysync_sidecar::managed::HttpLocalApiPolicy::Enable,
+        },
+    )?)
     .await?;
     let sample = root.path().join("sample");
     let file = sample.join("keep.txt");
@@ -228,7 +232,11 @@ async fn native_preflight_checks_only_its_selected_reads_and_preserves_state() -
         core.client()
             .folders()
             .create(
-                &CreateFolderOptions::new(folder.clone(), TargetPath::local(&sample)).paused(true),
+                &CreateFolderOptions::new(
+                    folder.clone(),
+                    TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&sample).unwrap()),
+                )
+                .paused(true),
             )
             .await?;
         let changed = core
@@ -341,7 +349,7 @@ async fn native_preflight_checks_only_its_selected_reads_and_preserves_state() -
         assert!(provider.identity_verified);
         assert_eq!(provider.permission, PreflightReadAccess::Inconclusive);
         assert!(
-            matches!(provider.issue, Some(Error::Http { response }) if response.status() == 501)
+            matches!(provider.issue, Some(Error::Http { response, .. }) if response.status() == 501)
         );
         let end = marker(gui, &state, "p5-provider-end").await?;
         assert_window(
@@ -376,6 +384,7 @@ async fn native_preflight_checks_only_its_selected_reads_and_preserves_state() -
         let Some(Error::LicenseRequired {
             code: 3001,
             response,
+            ..
         }) = need.issue
         else {
             return Err("the selected need read did not retain its native refusal".into());
@@ -399,7 +408,9 @@ async fn native_preflight_checks_only_its_selected_reads_and_preserves_state() -
     }
     .await;
     let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(WAIT))
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(WAIT).unwrap(),
+        ))
         .await
         .and_then(crate::lifecycle::confirmed_exit);
     operation?;

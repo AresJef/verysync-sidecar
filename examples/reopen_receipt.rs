@@ -39,15 +39,20 @@ async fn run() -> ExampleResult<()> {
                 _ => return Err("Select the stage of the saved upgrade checkpoint.".into()),
             };
             let settings = ManagedOptions::new(
-                LocalProgram::new(program)?,
-                state,
-                ManagementEndpoint::http(text(url)?)?,
+                LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(program)?),
+                verysync_sidecar::LocalAbsolutePath::parse(state)?,
+                verysync_sidecar::managed::ManagedBindTarget::LoopbackHttp {
+                    endpoint: verysync_sidecar::managed::LoopbackEndpoint::new(
+                        ManagementEndpoint::http(text(url)?)?,
+                    )?,
+                    local_api: verysync_sidecar::managed::HttpLocalApiPolicy::Preserve,
+                },
             )?;
             let receipt = UpgradeReceipt::decode(&read_receipt(Path::new(receipt))?)?;
             let current = verysync_sidecar::managed::observe_current_upgrade_program(
                 &settings,
                 &receipt,
-                Duration::from_secs(10),
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10))?,
             )
             .await?;
             let request = receipt.request_evidence(stage);
@@ -108,7 +113,9 @@ async fn observe_management(
                 &receipt,
                 LocalSyncWorkflowOptions::new(
                     50_000,
-                    OperationOptions::new(Duration::from_secs(30)),
+                    OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(
+                        Duration::from_secs(30),
+                    )?),
                 ),
             )
             .await?;

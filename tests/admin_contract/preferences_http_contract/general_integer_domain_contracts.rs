@@ -83,7 +83,10 @@ async fn general_integer_domains_keep_exact_signed_patch_and_snapshot_fields() -
             .admin()
             .change_preferences(
                 verysync_sidecar::admin::PreferenceChange::General(&patch),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                ),
             )
             .await?;
         assert!(matches!(update.original, Ok(Some(_))));

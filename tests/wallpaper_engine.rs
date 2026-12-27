@@ -21,7 +21,7 @@ async fn actual_native_wallpaper_resource_and_conditional_response() -> TestResu
     let permitted = std::env::var("VERYSYNC_TEST_WALLPAPER_SOURCE_ALLOWED").as_deref() == Ok("1");
     let response = owner.client().admin().native_wallpaper(None).await;
     if !permitted {
-        assert!(matches!(response,Err(Error::Http{response}) if response.status()==500));
+        assert!(matches!(response,Err(Error::Http { response, .. }) if response.status()==500));
         assert!(
             std::fs::read(state.join("setting.dat"))? == config,
             "private settings mismatch"

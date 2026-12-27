@@ -25,7 +25,7 @@ async fn native_advanced_device_defaults_and_existing_peer_edits_retain_identity
             &CreateDeviceOptions::new(old.clone()).settings(
                 DevicePatch::default()
                     .paused(true)
-                    .advanced_configuration(DeviceAdvancedPatch::default().introducer(true))?,
+                    .advanced_configuration(DeviceAdvancedPatch::default().introducer(true)),
             ),
         )
         .await?
@@ -39,7 +39,7 @@ async fn native_advanced_device_defaults_and_existing_peer_edits_retain_identity
                 &old,
                 &DevicePatch::default().advanced_configuration(
                     DeviceAdvancedPatch::default().self_classification(selected),
-                )?,
+                ),
             )
             .await?;
         assert!(response.requested_fields_match);
@@ -58,9 +58,11 @@ async fn native_advanced_device_defaults_and_existing_peer_edits_retain_identity
             verysync_sidecar::admin::PreferenceChange::DeviceDefaults(
                 &DevicePatch::default().advanced_configuration(
                     DeviceAdvancedPatch::default().introduced_by(Some(old.clone())),
-                )?,
+                ),
             ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?;
     assert!(matches!(default_source.original, Ok(Some(_))));
@@ -97,14 +99,16 @@ async fn native_advanced_device_defaults_and_existing_peer_edits_retain_identity
         .ignored_folders(vec![ignored]);
     let patch = DevicePatch::default()
         .paused(true)
-        .advanced_configuration(advanced)?;
+        .advanced_configuration(advanced);
     let requested = serde_json::to_value(&patch)?;
     let defaults = core
         .client()
         .admin()
         .change_preferences(
             verysync_sidecar::admin::PreferenceChange::DeviceDefaults(&patch),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?;
 
@@ -165,7 +169,7 @@ async fn native_advanced_device_defaults_and_existing_peer_edits_retain_identity
             &new,
             &DevicePatch::default().advanced_configuration(
                 DeviceAdvancedPatch::default().introduced_by(Some(old.clone())),
-            )?,
+            ),
         )
         .await?;
     println!(
@@ -201,7 +205,7 @@ async fn native_advanced_device_defaults_and_existing_peer_edits_retain_identity
                     .auto_accept_folders(false)
                     .introducer(false)
                     .untrusted(true),
-            )?,
+            ),
         )
         .await?;
     assert!(changed.requested_fields_match);
@@ -235,7 +239,7 @@ async fn native_advanced_device_defaults_and_existing_peer_edits_retain_identity
     let mut snapshot = after;
     snapshot.set_device_defaults(
         &DevicePatch::default()
-            .advanced_configuration(DeviceAdvancedPatch::default().num_connections(4))?,
+            .advanced_configuration(DeviceAdvancedPatch::default().num_connections(4)),
     )?;
     assert!(
         core.client()
@@ -246,7 +250,7 @@ async fn native_advanced_device_defaults_and_existing_peer_edits_retain_identity
     );
     let stopped = core
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
@@ -292,7 +296,10 @@ async fn native_advanced_device_defaults_and_existing_peer_edits_retain_identity
                 .remove(
                     id,
                     verysync_sidecar::devices::DeviceRemovalMode::Direct,
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap()
+                    )
                 )
                 .await?
                 .configuration_absent
@@ -302,7 +309,7 @@ async fn native_advanced_device_defaults_and_existing_peer_edits_retain_identity
     for owned in [&mut core, &mut first, &mut second] {
         let stopped = owned
             .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
             ))
             .await
             .and_then(crate::lifecycle::confirmed_exit)?;

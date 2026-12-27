@@ -44,7 +44,7 @@ async fn license_expiry_absence_zero_null_container_and_identity_changes_remain_
             .ok_or("license identity failure expected")?;
         if after_write {
             assert!(
-                matches!(error,Error::MutationOutcomeUnknown{source,..} if matches!(*source,Error::IdentityMismatch{..}))
+                matches!(error,Error::MutationOutcomeUnknown { source,.. } if matches!(*source,Error::IdentityMismatch { .. }))
             );
         } else {
             assert!(matches!(error, Error::IdentityMismatch { .. }));
@@ -187,7 +187,13 @@ async fn license_business_reports_record_type_and_never_repeat_a_lost_request() 
         let client = Client::connect(server.options()?).await?;
         let report = client
             .admin()
-            .request_license_and_verify(command, 100, OperationOptions::new(Duration::from_secs(3)))
+            .request_license_and_verify(
+                command,
+                100,
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap(),
+                ),
+            )
             .await?;
         assert_eq!(
             report.before.as_ref().map(|status| status.pro_at(100)),
@@ -315,7 +321,11 @@ async fn official_account_business_reports_keep_the_first_reply_and_check_the_se
         operation::OperationNextStep, operation::OperationObservation, operation::OperationReply,
         OperationOptions,
     };
-    let options = || OperationOptions::new(Duration::from_secs(3));
+    let options = || {
+        OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap(),
+        )
+    };
     let status = |account| Reply::json(json!({"myID":ID,"account":account}));
     let credentials = OfficialAccountCredentials::new("synthetic-only", KEY)?;
     for (case, before, code, after, expected_count, expected_outcome) in [
@@ -468,7 +478,7 @@ async fn official_account_identity_changes_prevent_writes_or_make_post_readback_
             .ok_or("identity error expected")?;
         if after_write {
             assert!(
-                matches!(error,Error::MutationOutcomeUnknown{source,..} if matches!(*source,Error::IdentityMismatch{..}))
+                matches!(error,Error::MutationOutcomeUnknown { source,.. } if matches!(*source,Error::IdentityMismatch { .. }))
             );
         } else {
             assert!(matches!(error, Error::IdentityMismatch { .. }));
@@ -573,7 +583,7 @@ async fn official_account_nested_rejection_is_typed_and_malformed_ack_is_unknown
         assert!(!format!("{error:?} {error}").contains(KEY));
         if malformed {
             assert!(
-                matches!(error,Error::MutationOutcomeUnknown{source,..} if matches!(*source,Error::InvalidResponse{..}))
+                matches!(error,Error::MutationOutcomeUnknown { source,.. } if matches!(*source,Error::InvalidResponse { .. }))
             );
         } else {
             assert!(matches!(
@@ -629,7 +639,7 @@ async fn official_account_missing_state_and_failed_post_readback_never_become_lo
     .await?;
     let client = Client::connect(server.options()?).await?;
     assert!(
-        matches!(client.admin().logout_official_account().await,Err(Error::MutationOutcomeUnknown{source,..}) if matches!(*source,Error::InvalidResponse{..}))
+        matches!(client.admin().logout_official_account().await,Err(Error::MutationOutcomeUnknown { source,.. }) if matches!(*source,Error::InvalidResponse { .. }))
     );
     assert_eq!(server.finish().await?.len(), 5);
     Ok(())
@@ -667,7 +677,7 @@ async fn known_license_envelope_is_not_http_success_and_raw_response_remains_exp
             .unwrap_err(),
     ] {
         assert!(!format!("{error:?} {error}").contains(KEY));
-        let Error::LicenseRequired { code, response } = error else {
+        let Error::LicenseRequired { code, response, .. } = error else {
             return Err("expected known license rejection".into());
         };
         assert_eq!(code, 3000);
@@ -675,7 +685,7 @@ async fn known_license_envelope_is_not_http_success_and_raw_response_remains_exp
         assert!(std::str::from_utf8(response.body_bytes())?.contains(KEY));
     }
     let raw = client
-        .raw_request(&RawRequest::new(
+        .raw_request(RawRequest::new(
             RawMethod::Get,
             ["rest", "synthetic"],
             RequestEffect::ReadOnly,
@@ -688,5 +698,218 @@ async fn known_license_envelope_is_not_http_success_and_raw_response_remains_exp
         requests.iter().filter(|r| r.starts_with("POST ")).count(),
         1
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_account_login_masks_distinct_credentials_before_preview_truncation() -> TestResult
+{
+    use verysync_sidecar::{admin::OfficialAccountCredentials, OperationOptions};
+    let user = "synthetic-official-name";
+    let password = "independent-synthetic-preview-boundary";
+    let echo = format!(
+        "{user} {KEY} {password} {}{password}{}",
+        "a".repeat(472),
+        "x".repeat(5000)
+    );
+    let server = ScriptedServer::start(vec![
+        linux_version(),
+        identity(),
+        Reply::json(serde_json::json!({"myID":ID,"account":{}})),
+        Reply {
+            body: echo.as_bytes().to_vec(),
+            ..Reply::status(403)
+        },
+    ])
+    .await?;
+    let client = Client::connect(server.options()?).await?;
+    let report = client
+        .admin()
+        .login_official_account_and_verify(
+            &OfficialAccountCredentials::new(user, password)?,
+            Some(99),
+            OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap(),
+            ),
+        )
+        .await?;
+    let error = report.original.ok_or("missing login")?.unwrap_err();
+    assert_eq!(
+        error.location().entry(),
+        "AdminClient::login_official_account_and_verify"
+    );
+    let response = error.response().ok_or("missing refusal")?;
+    assert_eq!(response.body_bytes(), &echo.as_bytes()[..4096]);
+    let preview = response.safe_text_preview();
+    for text in [preview.as_str(), &preview.to_string()] {
+        for sensitive in [KEY, user, "indep"] {
+            assert!(!text.contains(sensitive));
+        }
+        assert!(text.contains("[REDACTED]"));
+    }
+    let requests = server.finish().await?;
+    assert_eq!(requests.len(), 4);
+    assert!(requests[3].contains(password) && requests[3].contains(user));
+    Ok(())
+}
+
+#[tokio::test]
+async fn license_routes_and_received_body_limits_keep_the_public_entry() -> TestResult {
+    use verysync_sidecar::operation::{ErrorStage, LimitResource, OperationReply};
+    let server = ScriptedServer::start(vec![
+        linux_version(),
+        identity(),
+        identity(),
+        Reply::status(403),
+        identity(),
+        Reply::status(403),
+        Reply {
+            body: vec![b'x'; 513],
+            ..Reply::status(200)
+        },
+    ])
+    .await?;
+    let client = Client::connect(
+        server
+            .options()?
+            .response_limit(verysync_sidecar::ResponseLimit::new(512).unwrap()),
+    )
+    .await?;
+    for (error, entry) in [
+        (
+            client.admin().fetch_licenses().await.unwrap_err(),
+            "AdminClient::fetch_licenses",
+        ),
+        (
+            client.admin().request_pro_trial().await.unwrap_err(),
+            "AdminClient::request_pro_trial",
+        ),
+    ] {
+        assert_eq!(error.location().entry(), entry);
+        assert_eq!(error.http_status(), Some(403));
+    }
+    let error = client.system_status().await.unwrap_err();
+    assert_eq!(error.location().entry(), "Client::system_status");
+    assert_eq!(error.stage(), ErrorStage::Receive);
+    assert_eq!(
+        error.reply(),
+        Some(OperationReply::HttpHeaders { status: 200 })
+    );
+    assert!(matches!(
+        error,
+        Error::LimitExceeded {
+            resource: LimitResource::ResponseBodyBytes,
+            limit: 512,
+            ..
+        }
+    ));
+    assert_eq!(server.finish().await?.len(), 7);
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_license_submission_keeps_headers_through_unknown_outcome() -> TestResult {
+    use verysync_sidecar::{
+        admin::LicenseRequestKind,
+        operation::{
+            OperationDiagnosticEventKind, OperationDiagnostics, OperationDispatch, OperationReply,
+        },
+        OperationOptions,
+    };
+    for cancel in [true, false] {
+        let listener = http_wire::bind().await?;
+        let endpoint = ManagementEndpoint::http(&format!("http://{}/", listener.local_addr()?))?;
+        let diagnostics = OperationDiagnostics::new();
+        let (signal, receiver) = tokio::sync::watch::channel(false);
+        let server = async {
+            for reply in [
+                linux_version(),
+                identity(),
+                Reply::json(serde_json::json!({"myID":ID,"myLicense":{}})),
+            ] {
+                let (mut stream, _) = listener.accept().await?;
+                http_wire::headers(&mut stream, 16384, Duration::from_secs(3)).await?;
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            reply.body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await?;
+                stream.write_all(&reply.body).await?;
+            }
+            let (mut stream, _) = listener.accept().await?;
+            http_wire::headers(&mut stream, 16384, Duration::from_secs(3)).await?;
+            stream
+                .write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 2\r\n\r\n{")
+                .await?;
+            if cancel {
+                while !diagnostics.snapshot().events.iter().any(|event| {
+                    matches!(
+                        event.kind,
+                        OperationDiagnosticEventKind::Response {
+                            status: 503,
+                            complete: false
+                        }
+                    )
+                }) {
+                    tokio::task::yield_now().await;
+                }
+                signal.send(true)?;
+            } else {
+                // Receipt of a separate verification request proves that the
+                // dispatch deadline elapsed while the first body was pending.
+                let (mut verification, _) = listener.accept().await?;
+                http_wire::headers(&mut verification, 16384, Duration::from_secs(3)).await?;
+                verification
+                    .write_all(b"HTTP/1.1 403 Denied\r\nContent-Length: 0\r\n\r\n")
+                    .await?;
+            }
+            TestResult::Ok(())
+        };
+        let request = async {
+            let client = Client::connect(ConnectOptions::new(endpoint, ApiKey::new(KEY)?)).await?;
+            client
+                .admin()
+                .request_license_and_verify(
+                    LicenseRequestKind::Refresh,
+                    42,
+                    OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(Duration::from_millis(1200)).unwrap(),
+                    )
+                    .cancel_wait_on(receiver)
+                    .with_diagnostics(diagnostics.clone()),
+                )
+                .await
+        };
+        let (server, report) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server, request)
+        })
+        .await?;
+        server?;
+        let report = report?;
+        assert!(report.write.dispatched && !report.write.response_complete);
+        assert_eq!(report.write.status, Some(503));
+        let error = report.original.unwrap_err();
+        assert!(error.is_outcome_unknown());
+        assert_eq!(
+            (error.is_cancelled(), error.is_timeout()),
+            (cancel, !cancel)
+        );
+        for cause in [&error, error.operation_cause()] {
+            assert_eq!(cause.http_status(), Some(503));
+            assert_eq!(cause.dispatch(), Some(OperationDispatch::Dispatched));
+            assert_eq!(
+                cause.reply(),
+                Some(OperationReply::HttpHeaders { status: 503 })
+            );
+            assert_eq!(
+                cause.location().entry(),
+                "AdminClient::request_license_and_verify"
+            );
+        }
+    }
     Ok(())
 }

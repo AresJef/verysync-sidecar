@@ -13,8 +13,8 @@ use tokio::net::TcpStream;
 use tokio::sync::Notify;
 use verysync_sidecar::{
     folders::FolderState, operation::FolderObservation, operation::FolderObservationPosition,
-    operation::FolderObservationRefresh, sync::EventGapReason, sync::EventOptions,
-    sync::EventStreamItem, ApiKey, Client, ConnectOptions, DeviceId, Error, FolderId,
+    operation::FolderObservationRefresh, sync::EventGapReason, sync::EventStreamItem,
+    sync::EventStreamPolicy, ApiKey, Client, ConnectOptions, DeviceId, Error, FolderId,
     ManagementEndpoint,
 };
 
@@ -98,7 +98,7 @@ impl Origin {
         );
         let options = ConnectOptions::new(endpoint, ApiKey::new(KEY)?)
             .expected_device_id(DeviceId::parse(ID)?)
-            .request_timeout(timeout)?;
+            .request_timeout(verysync_sidecar::NonZeroTimeout::new(timeout).unwrap());
         let client = Client::connect(options).await?;
         Ok(Self {
             script,
@@ -320,19 +320,19 @@ async fn serve(mut socket: TcpStream, bytes: Vec<u8>, script: Arc<Script>) -> Te
     Ok(())
 }
 
-fn options() -> TestResult<EventOptions> {
-    Ok(EventOptions::default()
+fn options() -> TestResult<EventStreamPolicy> {
+    Ok(EventStreamPolicy::default()
         .queue_capacity(1)?
-        .poll_interval(INTERVAL)?
+        .poll_interval(verysync_sidecar::NonZeroTimeout::new(INTERVAL).unwrap())?
         .reconnect_attempts(1)?
-        .reconnect_delay(INTERVAL)?)
+        .reconnect_delay(verysync_sidecar::NonZeroTimeout::new(INTERVAL).unwrap())?)
 }
 
 async fn next(
     observer: &mut FolderObservation,
 ) -> TestResult<verysync_sidecar::operation::FolderObservationUpdate> {
     Ok(observer
-        .next_within(WAIT)
+        .next_within(verysync_sidecar::NonZeroTimeout::new(WAIT).unwrap())
         .await?
         .ok_or("observation unexpectedly ended")?)
 }
@@ -366,7 +366,7 @@ async fn updates_during_snapshot_and_a_real_gap_preserve_the_consumed_positions(
     origin.script.record(5, OTHER, 5);
     origin.script.release_snapshot.notify_one();
     let mut observer = initial.await??;
-    assert_eq!(observer.position().cursor().last_id, 1);
+    assert_eq!(observer.position().cursor().last_id(), 1);
     assert_eq!(observer.snapshot().status.state, Some(FolderState::Idle));
     assert_eq!(observer.snapshot().status.local_files, Some(1));
     assert_eq!(
@@ -382,12 +382,14 @@ async fn updates_during_snapshot_and_a_real_gap_preserve_the_consumed_positions(
     wait_for_queue(&observer).await?;
     origin.quiet_window().await?;
     assert_eq!(observer.buffered_items(), 1);
-    assert_eq!(observer.position().cursor().last_id, 1);
+    assert_eq!(observer.position().cursor().last_id(), 1);
 
     let update = next(&mut observer).await?;
-    assert!(matches!(update.item, EventStreamItem::Event(ref event) if event.cursor.last_id == 2));
+    assert!(
+        matches!(update.item, EventStreamItem::Event(ref event) if event.cursor.last_id() == 2)
+    );
     assert!(matches!(update.refresh, FolderObservationRefresh::Read));
-    assert_eq!(observer.position().cursor().last_id, 2);
+    assert_eq!(observer.position().cursor().last_id(), 2);
 
     // A failed reconciliation must still expose the gap and the old snapshot.
     origin.script.state.lock().unwrap().fail_folder_reads = 1;
@@ -400,17 +402,21 @@ async fn updates_during_snapshot_and_a_real_gap_preserve_the_consumed_positions(
         FolderObservationRefresh::Failed(_)
     ));
     assert_eq!(observer.last_gap(), Some(EventGapReason::MissingEvents));
-    assert_eq!(observer.position().cursor().last_id, 3);
-    assert_eq!(observer.snapshot().trigger_cursor.last_id, 2);
+    assert_eq!(observer.position().cursor().last_id(), 3);
+    assert_eq!(observer.snapshot().trigger_cursor.last_id(), 2);
     let saved = serde_json::to_vec(observer.position())?;
 
     let update = next(&mut observer).await?;
-    assert!(matches!(update.item, EventStreamItem::Event(ref event) if event.cursor.last_id == 4));
-    assert_eq!(observer.position().cursor().last_id, 4);
+    assert!(
+        matches!(update.item, EventStreamItem::Event(ref event) if event.cursor.last_id() == 4)
+    );
+    assert_eq!(observer.position().cursor().last_id(), 4);
     assert_eq!(observer.last_gap(), Some(EventGapReason::MissingEvents));
     let count = origin.folder_reads();
     let update = next(&mut observer).await?;
-    assert!(matches!(update.item, EventStreamItem::Event(ref event) if event.cursor.last_id == 5));
+    assert!(
+        matches!(update.item, EventStreamItem::Event(ref event) if event.cursor.last_id() == 5)
+    );
     assert!(matches!(
         update.refresh,
         FolderObservationRefresh::NotNeeded
@@ -427,9 +433,9 @@ async fn updates_during_snapshot_and_a_real_gap_preserve_the_consumed_positions(
         .await?;
     assert!(matches!(next(&mut resumed).await?.item,
         EventStreamItem::Gap(gap) if gap.reason == EventGapReason::ResumedContinuityUnverified));
-    assert_eq!(resumed.position().cursor().last_id, 3);
+    assert_eq!(resumed.position().cursor().last_id(), 3);
     assert!(matches!(next(&mut resumed).await?.item,
-        EventStreamItem::Event(event) if event.cursor.last_id == 4));
+        EventStreamItem::Event(event) if event.cursor.last_id() == 4));
     resumed.close().await?;
     origin.finish().await?;
     println!(
@@ -460,7 +466,8 @@ async fn cancellation_and_disconnect_do_not_discard_events_or_schedule_writes() 
     origin.script.state.lock().unwrap().hold_folder = true;
     origin.script.record(2, SELECTED, 2);
     let timed = {
-        let next = observer.next_within(Duration::from_secs(1));
+        let next = observer
+            .next_within(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(1)).unwrap());
         tokio::pin!(next);
         tokio::select! {
             _ = origin.script.snapshot_started.notified() => next.await,
@@ -468,15 +475,15 @@ async fn cancellation_and_disconnect_do_not_discard_events_or_schedule_writes() 
         }
     };
     assert!(matches!(timed, Err(Error::Timeout { .. })));
-    assert_eq!(observer.position().cursor().last_id, 1);
+    assert_eq!(observer.position().cursor().last_id(), 1);
     origin.script.release_snapshot.notify_one();
     assert!(matches!(next(&mut observer).await?.item,
-        EventStreamItem::Event(event) if event.cursor.last_id == 2));
+        EventStreamItem::Event(event) if event.cursor.last_id() == 2));
 
     origin.script.state.lock().unwrap().fail_event_reads = 1;
     assert!(matches!(next(&mut observer).await?.item,
         EventStreamItem::Gap(gap) if gap.reason == EventGapReason::ConnectionInterrupted));
-    assert_eq!(observer.position().cursor().last_id, 2);
+    assert_eq!(observer.position().cursor().last_id(), 2);
     assert!(matches!(
         next(&mut observer).await?.item,
         EventStreamItem::Reconnected { attempts_used: 1 }
@@ -487,7 +494,7 @@ async fn cancellation_and_disconnect_do_not_discard_events_or_schedule_writes() 
     );
     origin.script.record(3, SELECTED, 3);
     assert!(matches!(next(&mut observer).await?.item,
-        EventStreamItem::Event(event) if event.cursor.last_id == 3));
+        EventStreamItem::Event(event) if event.cursor.last_id() == 3));
     observer.close().await?;
 
     let count = origin.quiet_window().await?;
@@ -531,12 +538,17 @@ async fn resume_rejects_a_different_device_or_unscoped_cursor_before_reads() -> 
         Err(Error::IdentityMismatch { .. })
     ));
     assert!(matches!(
-        origin
-            .client
-            .folders()
-            .observe(&id, None, options()?.resume_from(ordinary)?)
-            .await,
-        Err(Error::InvalidConfiguration { .. })
+        FolderObservationPosition::new(
+            id.clone(),
+            None,
+            verysync_sidecar::sync::EventCursor::new(
+                verysync_sidecar::sync::EventSource::Disk,
+                ordinary.device_id().clone(),
+                ordinary.engine_started_at().map(str::to_owned),
+                ordinary.last_id()
+            )?
+        ),
+        Err(Error::InvalidInput { .. })
     ));
     assert_eq!(origin.finish().await?, count);
     println!(
@@ -573,10 +585,13 @@ async fn a_queued_event_cannot_replace_the_snapshot_with_another_engine_generati
     let folder_reads = origin.folder_reads();
     let update = next(&mut observer).await?;
     assert!(matches!(update.item, EventStreamItem::Event(ref event)
-        if event.cursor.last_id == 2 && event.cursor.engine_started_at.as_deref() == Some("unchanged-start")));
+        if event.cursor.last_id() == 2 && event.cursor.engine_started_at() == Some("unchanged-start")));
     assert!(matches!(
         update.refresh,
-        FolderObservationRefresh::Failed(Error::EventGenerationChanged)
+        FolderObservationRefresh::Failed(Error::StateChanged {
+            kind: verysync_sidecar::operation::ChangeKind::Generation,
+            ..
+        })
     ));
     assert_eq!(origin.folder_reads(), folder_reads);
     assert_eq!(observer.snapshot().status.local_files, Some(1));
@@ -584,15 +599,15 @@ async fn a_queued_event_cannot_replace_the_snapshot_with_another_engine_generati
         observer.snapshot().engine_started_at(),
         Some("unchanged-start")
     );
-    assert_eq!(observer.position().cursor().last_id, 2);
+    assert_eq!(observer.position().cursor().last_id(), 2);
     assert_eq!(observer.last_gap(), None);
     let saved = observer.position().clone();
 
     let gap = next(&mut observer).await?;
     assert!(matches!(gap.item, EventStreamItem::Gap(ref gap)
-        if gap.reason == EventGapReason::EngineStartTimeChanged && gap.resume_from.last_id == 0));
+        if gap.reason == EventGapReason::EngineStartTimeChanged && gap.resume_from.last_id() == 0));
     assert!(matches!(gap.refresh, FolderObservationRefresh::Read));
-    assert_eq!(observer.snapshot().trigger_cursor.last_id, 0);
+    assert_eq!(observer.snapshot().trigger_cursor.last_id(), 0);
     assert_eq!(observer.snapshot().status.local_files, Some(99));
     assert_eq!(
         observer.snapshot().engine_started_at(),
@@ -602,7 +617,7 @@ async fn a_queued_event_cannot_replace_the_snapshot_with_another_engine_generati
     origin.script.record(1, SELECTED, 100);
     let update = next(&mut observer).await?;
     assert!(matches!(update.item, EventStreamItem::Event(ref event)
-        if event.cursor.last_id == 1 && event.cursor.engine_started_at.as_deref() == Some("replacement-start")));
+        if event.cursor.last_id() == 1 && event.cursor.engine_started_at() == Some("replacement-start")));
     assert!(matches!(update.refresh, FolderObservationRefresh::Read));
     assert_eq!(
         observer.last_gap(),
@@ -616,12 +631,12 @@ async fn a_queued_event_cannot_replace_the_snapshot_with_another_engine_generati
         .folders()
         .resume_observation(saved, options()?)
         .await?;
-    assert_eq!(reopened.position().cursor().last_id, 2);
+    assert_eq!(reopened.position().cursor().last_id(), 2);
     assert_eq!(
-        reopened.position().cursor().engine_started_at.as_deref(),
+        reopened.position().cursor().engine_started_at(),
         Some("unchanged-start")
     );
-    assert_eq!(reopened.snapshot().trigger_cursor.last_id, 1);
+    assert_eq!(reopened.snapshot().trigger_cursor.last_id(), 1);
     assert_eq!(
         reopened.snapshot().engine_started_at(),
         Some("replacement-start")
@@ -632,7 +647,10 @@ async fn a_queued_event_cannot_replace_the_snapshot_with_another_engine_generati
         if gap.reason == EventGapReason::ResumedContinuityUnverified));
     assert!(matches!(
         resume_gap.refresh,
-        FolderObservationRefresh::Failed(Error::EventGenerationChanged)
+        FolderObservationRefresh::Failed(Error::StateChanged {
+            kind: verysync_sidecar::operation::ChangeKind::Generation,
+            ..
+        })
     ));
     assert_eq!(reopened.snapshot().status.local_files, Some(100));
     let generation_gap = next(&mut reopened).await?;
@@ -642,7 +660,7 @@ async fn a_queued_event_cannot_replace_the_snapshot_with_another_engine_generati
         generation_gap.refresh,
         FolderObservationRefresh::Read
     ));
-    assert_eq!(reopened.position().cursor().last_id, 1);
+    assert_eq!(reopened.position().cursor().last_id(), 1);
     assert_eq!(reopened.snapshot().status.local_files, Some(100));
     reopened.close().await?;
     origin.finish().await?;

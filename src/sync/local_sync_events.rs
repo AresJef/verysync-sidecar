@@ -1,4 +1,6 @@
 //! Pull-driven native Local Sync events, separate from P2P event sequences.
+use crate::events::{bounded_event_error, event_frames, json_value, skip_space};
+use crate::internal::limits;
 use crate::{Client, DeviceId, Error, EventGapReason, LocalSyncJobId, ResponseDiagnostic, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -11,20 +13,46 @@ use tokio::sync::watch;
 /// Identity and last consumed position for the native Local Sync event log.
 /// The reported start time is not a durable server generation identifier.
 #[derive(Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct LocalSyncEventCursor {
     /// Authenticated core identity; other devices cannot resume this cursor.
-    pub device_id: DeviceId,
+    device_id: DeviceId,
     /// Target-reported engine start time, when available.
-    pub engine_started_at: Option<String>,
+    engine_started_at: Option<String>,
     /// Last consumed Local Sync sequence, distinct from P2P event IDs.
-    pub last_sequence: u64,
+    last_sequence: u64,
 }
-impl fmt::Debug for LocalSyncEventCursor {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LocalSyncEventCursor")
-            .field("generation_reported", &self.engine_started_at.is_some())
-            .field("last_sequence", &self.last_sequence)
-            .finish_non_exhaustive()
+crate::internal::redact::private_debug!(LocalSyncEventCursor);
+impl LocalSyncEventCursor {
+    /// Bind a native sequence to the device and reported generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for blank or control-bearing generation text or `LimitExceeded`
+    /// above 256 bytes.
+    pub fn new(
+        device_id: DeviceId,
+        engine_started_at: Option<String>,
+        last_sequence: u64,
+    ) -> Result<Self> {
+        validate_generation(engine_started_at.as_deref())?;
+        Ok(Self {
+            device_id,
+            engine_started_at,
+            last_sequence,
+        })
+    }
+    /// Selected device identity.
+    pub fn device_id(&self) -> &DeviceId {
+        &self.device_id
+    }
+    /// Reported engine start time.
+    pub fn engine_started_at(&self) -> Option<&str> {
+        self.engine_started_at.as_deref()
+    }
+    /// Last consumed sequence.
+    pub fn last_sequence(&self) -> u64 {
+        self.last_sequence
     }
 }
 /// One native event; private paths and unknown payloads are omitted by Debug.
@@ -111,6 +139,7 @@ pub enum LocalSyncEventStreamItem {
 pub struct LocalSyncEventOptions {
     cursor: Option<LocalSyncEventCursor>,
     max_events: usize,
+    max_buffer_bytes: usize,
     wait_seconds: u8,
 }
 impl Default for LocalSyncEventOptions {
@@ -118,6 +147,7 @@ impl Default for LocalSyncEventOptions {
         Self {
             cursor: None,
             max_events: 1024,
+            max_buffer_bytes: limits::DEFAULT_LOCAL_SYNC_EVENT_BYTES,
             wait_seconds: 1,
         }
     }
@@ -125,42 +155,320 @@ impl Default for LocalSyncEventOptions {
 impl LocalSyncEventOptions {
     /// Resume an exact Local Sync cursor. The first item warns that durable
     /// continuity cannot be established by an upstream start-time string.
-    pub fn resume(mut self, cursor: LocalSyncEventCursor) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for an invalid resume position or `LimitExceeded` for oversized
+    /// generation text.
+    pub fn resume_from(mut self, cursor: LocalSyncEventCursor) -> Result<Self> {
+        validate_generation(cursor.engine_started_at.as_deref()).map_err(|error| {
+            crate::core::validation_at(
+                error,
+                crate::error::context!(
+                    "LocalSyncEventOptions::resume_from",
+                    Validate,
+                    Some("cursor")
+                ),
+            )
+        })?;
         self.cursor = Some(cursor);
-        self
+        Ok(self)
+    }
+    /// Limit the buffered native batch to a Local Sync budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if this `EventByteBudget` belongs to a different buffer.
+    pub fn byte_budget(mut self, budget: crate::EventByteBudget) -> Result<Self> {
+        self.max_buffer_bytes =
+            budget
+                .bytes_for(crate::EventBuffer::LocalSync)
+                .map_err(|error| {
+                    crate::core::validation_at(
+                        error,
+                        crate::error::context!(
+                            "LocalSyncEventOptions::byte_budget",
+                            Validate,
+                            Some("budget")
+                        ),
+                    )
+                })?;
+        Ok(self)
     }
     /// Bound one buffered batch to 1..=4096 events, default 1024. Native response
     /// byte limits still apply; oversized batches fail rather than being cut.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` outside 1 through 4,096 events.
     pub fn max_events(mut self, max: usize) -> Result<Self> {
         if !(1..=4096).contains(&max) {
-            return Err(crate::local_sync::invalid(
-                "choose between 1 and 4096 Local Sync updates per batch",
-            ));
+            return Err(Error::InvalidInput {
+                reason: "choose between 1 and 4096 Local Sync updates per batch",
+                issue: crate::InputIssue::OutOfRange,
+                context: crate::error::context!(
+                    "LocalSyncEventOptions::max_events",
+                    Validate,
+                    Some("max")
+                ),
+            });
         }
         self.max_events = max;
         Ok(self)
     }
     /// Explicit native long-poll wait, 0..=55 seconds. Choose a management
     /// deadline that can contain it; the SDK does not change that deadline.
-    pub fn wait_seconds(mut self, seconds: u8) -> Result<Self> {
-        if seconds > 55 {
-            return Err(crate::local_sync::invalid(
-                "Local Sync event wait exceeds native bound",
-            ));
-        }
-        self.wait_seconds = seconds;
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the wait falls outside the supported range.
+    pub fn wait(mut self, wait: crate::LocalSyncEventWait) -> Result<Self> {
+        self.wait_seconds = wait.wire().map_err(|error| {
+            crate::core::validation_at(
+                error,
+                crate::error::context!("LocalSyncEventOptions::wait", Validate, Some("wait")),
+            )
+        })?;
         Ok(self)
     }
 }
+fn validate_generation(value: Option<&str>) -> Result<()> {
+    crate::events::validate_event_generation(
+        value,
+        crate::error::context!(
+            "LocalSyncEventCursor::new",
+            Validate,
+            Some("engine_started_at")
+        ),
+    )
+}
+
+#[derive(Deserialize)]
+struct Header {
+    cursor: u64,
+    reset: bool,
+    missed: bool,
+    #[serde(rename = "events")]
+    _events: serde::de::IgnoredAny,
+}
+
+struct ScannedBatch {
+    header: Header,
+    frames: VecDeque<(u64, Box<[u8]>)>,
+    bytes: usize,
+    holes: usize,
+}
+
+// The typed header validates the whole object, including duplicate fields.
+// Walk the outer keys separately to borrow the exact native array bytes.
+fn event_array(body: &[u8]) -> Option<&[u8]> {
+    let mut rest = skip_space(body).strip_prefix(b"{")?;
+    loop {
+        let (key, suffix) = json_value(rest)?;
+        let key: String = serde_json::from_slice(key).ok()?;
+        let (value, suffix) = json_value(skip_space(suffix).strip_prefix(b":")?)?;
+        if key == "events" {
+            return Some(value);
+        }
+        rest = skip_space(suffix).strip_prefix(b",")?;
+    }
+}
+
+fn read_header(
+    status: u16,
+    body: Vec<u8>,
+    options: &LocalSyncEventOptions,
+) -> Result<(Header, Vec<u8>)> {
+    const OPERATION: &str = "read native Local Sync events";
+    #[derive(Deserialize)]
+    struct ErrorEnvelope {
+        error: Option<String>,
+    }
+    if body.len() > options.max_buffer_bytes {
+        return Err(Error::LimitExceeded {
+            limit: options.max_buffer_bytes,
+            resource: crate::LimitResource::EventBytes,
+            context: crate::error::context!("LocalSyncEventSubscription::next", Receive),
+        });
+    }
+    // IgnoredAny can skip invalid UTF-8 in extension values. Validate the
+    // entire bounded object before trusting any cursor or frame.
+    if !skip_space(&body).starts_with(b"{") || std::str::from_utf8(&body).is_err() {
+        return Err(Error::InvalidResponse {
+            operation: OPERATION,
+            response: Some(ResponseDiagnostic::new(status, body)),
+            issue: crate::ResponseIssue::Decode,
+            source: None,
+            context: crate::error::context!("LocalSyncEventSubscription::next", Receive),
+        });
+    }
+    let header = serde_json::from_slice::<ErrorEnvelope>(&body).and_then(|envelope| {
+        if envelope.error.is_some_and(|text| !text.is_empty()) {
+            return Ok(None);
+        }
+        serde_json::from_slice(&body).map(Some)
+    });
+    match header {
+        Ok(None) => Err(Error::Api {
+            operation: OPERATION,
+            response: ResponseDiagnostic::new(status, body),
+            context: crate::error::context!("LocalSyncEventSubscription::next", Receive),
+        }),
+        Ok(Some(header)) => Ok((header, body)),
+        Err(_) => Err(Error::InvalidResponse {
+            operation: OPERATION,
+            response: Some(ResponseDiagnostic::new(status, body)),
+            issue: crate::ResponseIssue::Decode,
+            source: None,
+            context: crate::error::context!("LocalSyncEventSubscription::next", Receive),
+        }),
+    }
+}
+
+fn scan_batch(
+    header: Header,
+    body: &[u8],
+    options: &LocalSyncEventOptions,
+) -> Result<ScannedBatch> {
+    let array = event_array(body).ok_or_else(invalid_batch)?;
+    let frames = event_frames(array, options.max_events, options.max_buffer_bytes)?;
+    let mut batch = ScannedBatch {
+        header,
+        frames: VecDeque::with_capacity(frames.len()),
+        bytes: 0,
+        holes: 0,
+    };
+    let mut previous = 0;
+    for frame in frames {
+        // Validate before delivery without retaining a batch of expanded JSON trees.
+        let event: LocalSyncEvent = serde_json::from_slice(frame).map_err(|_| invalid_batch())?;
+        if event.sequence <= previous || event.kind.is_empty() || event.time.is_empty() {
+            return Err(invalid_batch());
+        }
+        if previous > 0 && event.sequence > previous + 1 {
+            batch.holes += 1;
+        }
+        previous = event.sequence;
+        batch.bytes += frame.len();
+        batch.frames.push_back((previous, frame.into()));
+    }
+    if previous != 0 && previous != batch.header.cursor {
+        return Err(invalid_batch());
+    }
+    Ok(batch)
+}
+
+#[derive(Default)]
+struct Buffer {
+    cancelled: bool,
+    gap: Option<(EventGapReason, LocalSyncEventCursor)>,
+    error: Option<Error>,
+    tail: VecDeque<(u64, Box<[u8]>)>,
+    generation: Option<String>,
+    bytes: usize,
+    holes: usize,
+}
+impl Buffer {
+    fn len(&self) -> usize {
+        self.tail.len()
+            + self.holes
+            + usize::from(self.gap.is_some())
+            + usize::from(self.error.is_some())
+    }
+    fn clear(&mut self) {
+        self.tail.clear();
+        self.tail.shrink_to_fit();
+        self.generation = None;
+        self.gap = None;
+        self.error = None;
+        self.holes = 0;
+        self.bytes = 0;
+    }
+    fn accept(&mut self, batch: ScannedBatch, observed: LocalSyncEventCursor) -> Result<()> {
+        let sequence = observed.last_sequence;
+        let reset = batch.header.reset || batch.header.cursor < sequence;
+        let first = batch.frames.front().map(|(id, _)| *id);
+        if !reset && first.is_some_and(|id| id <= sequence) {
+            return Err(invalid_batch());
+        }
+        if reset || batch.header.missed || first.is_some_and(|id| id > sequence.saturating_add(1)) {
+            let reason = if reset {
+                EventGapReason::CursorReset
+            } else {
+                EventGapReason::MissingEvents
+            };
+            let mut resume = observed.clone();
+            resume.last_sequence = first.map_or(batch.header.cursor, |id| id - 1);
+            self.gap = Some((reason, resume));
+        } else if first.is_none() && batch.header.cursor != sequence {
+            return Err(invalid_batch());
+        }
+        self.generation = observed.engine_started_at;
+        self.tail = batch.frames;
+        self.bytes = batch.bytes;
+        self.holes = batch.holes;
+        Ok(())
+    }
+
+    fn pop(
+        &mut self,
+        cursor: &mut LocalSyncEventCursor,
+    ) -> Option<Result<LocalSyncEventStreamItem>> {
+        if self.gap.is_none() {
+            if let Some((id, _)) = self.tail.front() {
+                if *id > cursor.last_sequence.saturating_add(1) {
+                    self.holes -= 1;
+                    let mut resume = cursor.clone();
+                    resume.last_sequence = id - 1;
+                    self.gap = Some((EventGapReason::MissingEvents, resume));
+                }
+            }
+        }
+        if let Some((reason, resume_from)) = self.gap.take() {
+            let previous = std::mem::replace(cursor, resume_from.clone());
+            return Some(Ok(LocalSyncEventStreamItem::Gap(LocalSyncEventGap {
+                reason,
+                previous,
+                resume_from,
+            })));
+        }
+        if let Some(error) = self.error.take() {
+            self.bytes = 0;
+            return Some(Err(error));
+        }
+        let (sequence, frame) = self.tail.pop_front()?;
+        self.bytes -= frame.len();
+        let event = match serde_json::from_slice(&frame) {
+            Ok(event) => event,
+            Err(_) => {
+                self.clear();
+                return Some(Err(invalid_batch()));
+            }
+        };
+        cursor.last_sequence = sequence;
+        cursor.engine_started_at.clone_from(&self.generation);
+        if self.tail.is_empty() {
+            self.clear();
+        }
+        Some(Ok(LocalSyncEventStreamItem::Event {
+            event,
+            cursor: cursor.clone(),
+        }))
+    }
+}
+
 /// Independently cloneable cancellation handle; it sends no core command.
 #[derive(Clone)]
 pub struct LocalSyncEventCancellation {
-    sender: watch::Sender<bool>,
+    sender: watch::Sender<Buffer>,
 }
 impl LocalSyncEventCancellation {
     /// Cancel the pending read and end this subscription without stopping jobs.
     pub fn cancel(&self) {
-        self.sender.send_replace(true);
+        self.sender.send_modify(|buffer| {
+            buffer.cancelled = true;
+            buffer.clear();
+        });
     }
 }
 impl fmt::Debug for LocalSyncEventCancellation {
@@ -175,15 +483,15 @@ pub struct LocalSyncEventSubscription {
     client: Client,
     options: LocalSyncEventOptions,
     cursor: LocalSyncEventCursor,
-    pending: VecDeque<Result<LocalSyncEventStreamItem>>,
     cancellation: LocalSyncEventCancellation,
-    cancelled: watch::Receiver<bool>,
+    cancelled: watch::Receiver<Buffer>,
     ended: bool,
 }
 impl fmt::Debug for LocalSyncEventSubscription {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LocalSyncEventSubscription")
-            .field("buffered_items", &self.pending.len())
+            .field("buffered_items", &self.buffered_items())
+            .field("buffered_bytes", &self.buffered_bytes())
             .finish_non_exhaustive()
     }
 }
@@ -206,6 +514,11 @@ impl crate::sync::LocalSyncClient<'_> {
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns `IdentityMismatch` for another device's cursor. Polling starts on demand. The
+    /// Local Sync `EventByteBudget` bounds buffered data and poll errors arrive through `next`.
     pub fn subscribe_events(
         self,
         options: LocalSyncEventOptions,
@@ -215,6 +528,7 @@ impl crate::sync::LocalSyncClient<'_> {
                 return Err(Error::IdentityMismatch {
                     expected: cursor.device_id.clone(),
                     actual: self.0.instance().device_id.clone(),
+                    context: crate::error::context!("LocalSyncClient::subscribe_events", Verify),
                 });
             }
         }
@@ -226,12 +540,11 @@ impl crate::sync::LocalSyncClient<'_> {
                 engine_started_at: None,
                 last_sequence: 0,
             });
-        let (sender, cancelled) = watch::channel(false);
-        let mut stream = LocalSyncEventSubscription {
+        let (sender, cancelled) = watch::channel(Buffer::default());
+        let stream = LocalSyncEventSubscription {
             client: self.0.clone(),
             options,
             cursor,
-            pending: VecDeque::new(),
             cancellation: LocalSyncEventCancellation { sender },
             cancelled,
             ended: false,
@@ -252,7 +565,11 @@ impl LocalSyncEventSubscription {
     }
     /// Number of buffered items; event count never exceeds the configured bound.
     pub fn buffered_items(&self) -> usize {
-        self.pending.len()
+        self.cancelled.borrow().len()
+    }
+    /// Current retained batch bytes.
+    pub fn buffered_bytes(&self) -> usize {
+        self.cancelled.borrow().bytes
     }
     /// Clone a handle that can cancel an in-flight next call from another task.
     pub fn cancellation_handle(&self) -> LocalSyncEventCancellation {
@@ -262,54 +579,85 @@ impl LocalSyncEventSubscription {
     pub fn cancel(&self) {
         self.cancellation.cancel();
     }
-    fn gap(&mut self, reason: EventGapReason, resume_from: LocalSyncEventCursor) {
-        self.pending
-            .push_back(Ok(LocalSyncEventStreamItem::Gap(LocalSyncEventGap {
-                reason,
-                previous: self.cursor.clone(),
-                resume_from,
-            })));
+    fn update_buffer(&self, update: impl FnOnce(&mut Buffer)) {
+        // Only cancellation wakes a pending network read.
+        self.cancellation.sender.send_if_modified(|buffer| {
+            if !buffer.cancelled {
+                update(buffer);
+            }
+            false
+        });
+    }
+    fn gap(&self, reason: EventGapReason, resume_from: LocalSyncEventCursor) {
+        self.update_buffer(|buffer| buffer.gap = Some((reason, resume_from)));
     }
     fn fail(&mut self, reason: EventGapReason, error: Error) {
-        self.gap(reason, self.cursor.clone());
-        self.pending.push_back(Err(error));
+        self.update_buffer(|buffer| {
+            buffer.gap = Some((reason, self.cursor.clone()));
+            let (error, bytes) = bounded_event_error(error, self.options.max_buffer_bytes);
+            buffer.error = Some(error);
+            buffer.bytes = bytes;
+        });
         self.ended = true;
     }
     /// Read one actual event, continuity warning or terminal error. Reads are
     /// performed only while this future is polled. Cancellation drops the pending
     /// read; transport/protocol errors end observation without automatic retries.
+    ///
+    /// # Errors
+    ///
+    /// The stream yields an error for a failed poll that cannot be recovered or `LimitExceeded`
+    /// for an oversized event buffer. Inspect gap items separately from terminal failures.
     pub async fn next(&mut self) -> Option<Result<LocalSyncEventStreamItem>> {
+        crate::error::at_entry!("LocalSyncEventSubscription::next",async move {
         loop {
-            if *self.cancelled.borrow() {
-                return None;
-            }
-            if let Some(item) = self.pending.pop_front() {
-                match &item {
-                    Ok(LocalSyncEventStreamItem::Event { cursor, .. }) => {
-                        self.cursor = cursor.clone()
-                    }
-                    Ok(LocalSyncEventStreamItem::Gap(gap)) => self.cursor = gap.resume_from.clone(),
-                    Err(_) => (),
-                }
-                return Some(item);
-            }
-            if self.ended {
-                return None;
+            let mut next = None;
+            self.cancellation.sender.send_if_modified(|buffer| {
+                next = buffer.pop(&mut self.cursor);
+                false
+            });
+            if next.is_some() || self.ended || self.cancelled.borrow().cancelled {
+                return next;
             }
             let client = self.client.clone();
             let sequence = self.cursor.last_sequence;
             let wait = self.options.wait_seconds;
+            let options = &self.options;
             let read = async move {
                 let before = client.system_status().await?;
-                let batch = client.local_sync().events(sequence, wait).await?;
+                let (status, body) = client.local_event_body(sequence, wait).await?;
+                let (header, body) = read_header(status, body, options)?;
                 let after = client.system_status().await?;
-                Ok::<_, Error>((before.start_time, batch, after.start_time))
+                if validate_generation(after.start_time.as_deref()).is_err() {
+                    return Err(invalid_batch());
+                }
+                Ok::<_, Error>((
+                    before.start_time,
+                    scan_batch(header, &body, options).map_err(|error| match error {
+                        Error::InvalidResponse { operation, .. } => Error::InvalidResponse {
+                            operation,
+                            response: Some(ResponseDiagnostic::new(status, body)),
+                            issue: crate::ResponseIssue::Decode,
+                            source: None,
+                            context: crate::error::context!(
+                                "LocalSyncEventSubscription::next",
+                                Receive
+                            ),
+                        },
+                        other => other,
+                    })?,
+                    after.start_time,
+                ))
             };
+            let read = crate::error::at_entry!("LocalSyncEventSubscription::next", read);
             let result = tokio::select! {biased; _=self.cancelled.changed()=>return None,result=read=>result};
             let (before, batch, after) = match result {
                 Ok(value) => value,
                 Err(error) => {
-                    let reason = if matches!(error, Error::InvalidResponse { .. }) {
+                    let reason = if matches!(
+                        error,
+                        Error::InvalidResponse { .. } | Error::LimitExceeded { .. }
+                    ) {
                         EventGapReason::BatchUnavailable
                     } else {
                         EventGapReason::ConnectionInterrupted
@@ -332,76 +680,31 @@ impl LocalSyncEventSubscription {
                 self.gap(EventGapReason::EngineStartTimeChanged, observed);
                 continue;
             }
-            if batch.events.len() > self.options.max_events
-                || batch.events.iter().any(|e| {
-                    e.sequence == 0
-                        || e.kind.is_empty()
-                        || e.time.is_empty()
-                        || e.sequence > batch.cursor
-                })
-                || batch
-                    .events
-                    .windows(2)
-                    .any(|w| w[0].sequence >= w[1].sequence)
-                || batch
-                    .events
-                    .last()
-                    .is_some_and(|e| e.sequence != batch.cursor)
-            {
-                self.fail(EventGapReason::BatchUnavailable, invalid_batch());
+            let mut accepted = Ok(());
+            self.update_buffer(|buffer| accepted = buffer.accept(batch, observed));
+            if let Err(error) = accepted {
+                self.fail(EventGapReason::BatchUnavailable, error);
                 continue;
             }
-            let reset = batch.reset || batch.cursor < sequence;
-            let first = batch.events.first().map(|e| e.sequence);
-            if !reset && first.is_some_and(|first| first <= sequence) {
-                self.fail(EventGapReason::BatchUnavailable, invalid_batch());
-                continue;
-            }
-            let skipped = first.is_some_and(|first| first > sequence.saturating_add(1));
-            let mut queued_cursor = observed.clone();
-            if reset || batch.missed || skipped {
-                let mut resume = observed.clone();
-                resume.last_sequence = first.map_or(batch.cursor, |first| first - 1);
-                queued_cursor = resume.clone();
-                self.gap(
-                    if reset {
-                        EventGapReason::CursorReset
-                    } else {
-                        EventGapReason::MissingEvents
-                    },
-                    resume,
-                );
-            } else if batch.events.is_empty() && batch.cursor != sequence {
-                self.fail(EventGapReason::BatchUnavailable, invalid_batch());
-                continue;
-            }
-            for event in batch.events {
-                if event.sequence > queued_cursor.last_sequence.saturating_add(1) {
-                    let mut resume = queued_cursor.clone();
-                    resume.last_sequence = event.sequence - 1;
-                    self.pending
-                        .push_back(Ok(LocalSyncEventStreamItem::Gap(LocalSyncEventGap {
-                            reason: EventGapReason::MissingEvents,
-                            previous: queued_cursor.clone(),
-                            resume_from: resume,
-                        })));
-                }
-                let mut cursor = observed.clone();
-                cursor.last_sequence = event.sequence;
-                queued_cursor = cursor.clone();
-                self.pending
-                    .push_back(Ok(LocalSyncEventStreamItem::Event { event, cursor }));
-            }
-            if self.pending.is_empty() {
+            if self.buffered_items() == 0 {
                 tokio::select! {biased; _=self.cancelled.changed()=>return None,_=tokio::time::sleep(Duration::from_millis(10))=>()}
             }
         }
+}).await
+    }
+}
+impl Drop for LocalSyncEventSubscription {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }
 fn invalid_batch() -> Error {
     Error::InvalidResponse {
         operation: "validate native Local Sync event sequence",
-        response: ResponseDiagnostic::new(200, Vec::new()),
+        response: None,
+        issue: crate::ResponseIssue::Decode,
+        source: None,
+        context: crate::error::context!("LocalSyncEventSubscription::next", Receive),
     }
 }
 
@@ -410,6 +713,7 @@ fn optional_job<'de, D: serde::Deserializer<'de>>(
 ) -> std::result::Result<Option<LocalSyncJobId>, D::Error> {
     Option::<String>::deserialize(d)?
         .filter(|value| !value.is_empty())
+        .as_deref()
         .map(LocalSyncJobId::parse)
         .transpose()
         .map_err(|_| serde::de::Error::custom("invalid native Local Sync event job identity"))
@@ -423,4 +727,110 @@ mod tests {
         assert!(event.job_id.is_none());
         assert_eq!(event.action_id, Some(0));
     }
+
+    fn cursor(generation: String) -> LocalSyncEventCursor {
+        LocalSyncEventCursor {
+            device_id: DeviceId::parse(
+                "AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA",
+            )
+            .unwrap(),
+            engine_started_at: Some(generation),
+            last_sequence: 0,
+        }
+    }
+
+    #[test]
+    fn resume_and_batch_bounds_count_utf8_bytes() {
+        let options = LocalSyncEventOptions::default();
+        let exact = "\u{e9}".repeat(128);
+        assert!(options.clone().resume_from(cursor(exact.clone())).is_ok());
+        for invalid in [format!("{exact}a"), " ".into(), "a\0b".into()] {
+            assert!(options.clone().resume_from(cursor(invalid)).is_err());
+        }
+        let min = limits::MIN_LOCAL_SYNC_EVENT_BYTES;
+        let budget = |bytes| crate::EventByteBudget::new(crate::EventBuffer::LocalSync, bytes);
+        assert!(budget(min - 1).is_err());
+        assert!(budget(limits::MAX_LOCAL_SYNC_EVENT_BYTES + 1).is_err());
+        let options = options
+            .byte_budget(budget(min).expect("valid minimum"))
+            .expect("Local Sync budget");
+        let oversized = format!(r#"{{"events":[{{"path":"{}"}}]}}"#, "x".repeat(min));
+        let Err(error) = read_header(200, oversized.into_bytes(), &options) else {
+            panic!("oversized event response was accepted");
+        };
+        assert_eq!(error.stage(), crate::ErrorStage::Receive);
+        assert!(
+            matches!(error, Error::LimitExceeded { limit, resource:crate::LimitResource::EventBytes, .. } if limit == min)
+        );
+        assert!(matches!(
+            read_header(200, br#"["denied"]"#.to_vec(), &options),
+            Err(Error::InvalidResponse { .. })
+        ));
+        assert!(matches!(
+            read_header(200, br#"{"error":"denied"}"#.to_vec(), &options),
+            Err(Error::Api { .. })
+        ));
+    }
+
+    #[test]
+    fn lazy_tail_releases_each_frame_and_cancellation_frees_capacity_immediately() {
+        let first = r#"{"sequence":1,"type":"start","time":"now"}"#;
+        let last = format!(
+            r#"{{"sequence":3,"type":"end","time":"now","path":"{}"}}"#,
+            "x".repeat(60000)
+        );
+        let body = format!(
+            r#"{{"cursor":3,"extra":{{"events":[]}},"events":[{first}, {last}],"missed":false,"reset":false}}"#
+        );
+        let options = LocalSyncEventOptions::default()
+            .byte_budget(
+                crate::EventByteBudget::new(
+                    crate::EventBuffer::LocalSync,
+                    limits::MIN_LOCAL_SYNC_EVENT_BYTES,
+                )
+                .expect("valid minimum"),
+            )
+            .unwrap();
+        let (header, body) = read_header(200, body.into_bytes(), &options).unwrap();
+        let mut pending = Buffer::default();
+        let mut position = cursor("generation".into());
+        pending
+            .accept(
+                scan_batch(header, &body, &options).unwrap(),
+                position.clone(),
+            )
+            .unwrap();
+        assert_eq!(
+            (pending.len(), pending.bytes),
+            (3, first.len() + last.len())
+        );
+        assert!(matches!(
+            pending.pop(&mut position),
+            Some(Ok(LocalSyncEventStreamItem::Event { .. }))
+        ));
+        assert_eq!((pending.len(), pending.bytes), (2, last.len()));
+        assert!(matches!(
+            pending.pop(&mut position),
+            Some(Ok(LocalSyncEventStreamItem::Gap(_)))
+        ));
+        assert_eq!((pending.len(), pending.bytes), (1, last.len()));
+        let (sender, receiver) = watch::channel(pending);
+        let cancel = LocalSyncEventCancellation { sender };
+        cancel.clone().cancel();
+        let state = receiver.borrow();
+        assert!(state.cancelled);
+        assert_eq!((state.len(), state.bytes, state.tail.capacity()), (0, 0, 0));
+        assert_eq!(position.last_sequence, 2);
+    }
+}
+
+#[test]
+fn local_cursor_binds_identity_and_sequence() -> Result<()> {
+    let device = DeviceId::parse(&["AAAAAAA"; 8].join("-"))?;
+    let cursor = LocalSyncEventCursor::new(device.clone(), Some("generation".into()), 7)?;
+    assert_eq!(cursor.device_id(), &device);
+    assert_eq!(cursor.last_sequence(), 7);
+    assert_eq!(cursor.engine_started_at(), Some("generation"));
+    assert!(LocalSyncEventCursor::new(device, Some(" ".into()), 0).is_err());
+    Ok(())
 }

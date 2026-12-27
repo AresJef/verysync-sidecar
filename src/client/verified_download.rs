@@ -13,13 +13,14 @@ use std::{
 };
 
 use crate::managed::transfer_staging::checkpoint::{self, Phase, Session, BATCH_SIZE};
-use crate::{DownloadCheckpoint, DownloadCheckpointRejection, OperationOptions};
+use crate::managed::transfer_staging::{admit_staging, discard_download_checkpoint_async};
+use crate::{CheckpointIssue, DownloadCheckpoint, OperationOptions};
 use reqwest::Response;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::time::Instant;
 
-use super::{transport_error, Client};
+use super::{file_transfer::transfer_limit, transport_error, Client};
 use crate::{
     managed::{DownloadStaging, StagingSetupFailure},
     operation_options::OperationContext,
@@ -44,12 +45,8 @@ struct StagedBytes {
 }
 
 impl Client {
-    fn validate_download(&self, destination: &Path, limit: Option<u64>) -> Result<()> {
-        if !destination.is_absolute() || destination.file_name().is_none() || limit == Some(0) {
-            return Err(rejected(
-                "a verified download requires an absolute output filename and positive byte bound",
-            ));
-        }
+    fn validate_download(&self, destination: &Path, context: crate::ErrorContext) -> Result<()> {
+        super::file_transfer::validate_destination(destination, context)?;
         if self.instance().version.version != BASELINE_ENGINE_VERSION {
             return Err(rejected(
                 "the selected engine version has no verified single-file download contract",
@@ -71,8 +68,12 @@ impl Client {
     ) -> Result<SourceVersion> {
         let observed = self.observe_control_identity().await?;
         if observed.engine_version().os != self.instance().version.os {
-            return Err(Error::InvalidConfiguration {
-                reason: "the target operating system changed since connection",
+            return Err(Error::StateChanged {
+                kind: crate::ChangeKind::Configuration,
+                context: crate::ErrorContext::request(
+                    "verify checkpoint target",
+                    crate::ErrorStage::Observe,
+                ),
             });
         }
         let (metadata, status, body) = self
@@ -89,8 +90,9 @@ impl Client {
 impl SourceVersion {
     fn check_limits(self, limit: u64, expected: Option<[u8; 32]>) -> Result<()> {
         if self.bytes > limit {
-            return Err(rejected(
-                "the selected file exceeds the explicit download byte bound",
+            return Err(transfer_limit(
+                limit,
+                crate::error::context!("FilesClient::download_file_and_verify", Preflight),
             ));
         }
         if expected.is_some_and(|digest| digest != self.sha256) {
@@ -112,7 +114,10 @@ impl SourceVersion {
             .and_then(|text| decode_sha256(text))
             .ok_or(Error::InvalidResponse {
                 operation: "identify the source file by SHA-256",
-                response: ResponseDiagnostic::new(status, body),
+                response: Some(ResponseDiagnostic::new(status, body)),
+                issue: crate::ResponseIssue::Decode,
+                source: None,
+                context: crate::error::context!("FilesClient::download_file_and_verify", Receive),
             })?;
         Ok(SourceVersion {
             bytes: metadata.size,
@@ -137,6 +142,7 @@ impl Client {
         &self,
         path: &ResourcePath,
         source: SourceVersion,
+        limit: u64,
         range: Option<ResourceByteRange>,
         report: &mut VerifiedDownloadReport,
         context: &OperationContext,
@@ -155,15 +161,24 @@ impl Client {
         }
         report.data_requests += 1;
         report.resumed_range = range;
-        let mut response = request
+        crate::internal::http::begin_request();
+        let response = request
             .send()
             .await
             .map_err(|source| transport_error(DOWNLOAD, source))?;
+        let status = response.status().as_u16();
+        crate::internal::http::note_headers(status);
         if !response.status().is_success() {
-            return Err(
-                read_refused_download(&mut response, self.connection.response_limit).await?,
-            );
+            let secrets = self.connection.preview_secrets();
+            return Err(crate::internal::http::refused_download(
+                DOWNLOAD,
+                response,
+                secrets.as_ref().map(|v| v.as_slice()),
+            )
+            .await?);
         }
+        crate::internal::http::validate_headers(response.headers())
+            .map_err(|e| e.error(DOWNLOAD, status))?;
         let mut encodings = response
             .headers()
             .get_all(reqwest::header::CONTENT_ENCODING)
@@ -171,9 +186,14 @@ impl Client {
         if let Some(encoding) = encodings.next() {
             if !encoding.as_bytes().eq_ignore_ascii_case(b"identity") || encodings.next().is_some()
             {
-                return Err(rejected(
-                    "the verified file response requires identity encoding",
-                ));
+                return Err(Error::SafetyRejected {
+                    rule: crate::SafetyRule::TransparentDecoding,
+                    context: crate::error::context!(
+                        "FilesClient::download_file_and_verify",
+                        Receive
+                    ),
+                }
+                .observed(Some(status), false));
             }
         }
         let allowed_length = if let Some(range) = range {
@@ -183,17 +203,32 @@ impl Client {
             if response.status() != reqwest::StatusCode::OK
                 || response.headers().contains_key("content-range")
             {
-                return Err(rejected(
+                return Err(super::file_transfer::rejected_response(
+                    DOWNLOAD,
+                    status,
                     "the source did not return a complete single-file response",
                 ));
             }
             source.bytes
         };
+        if range.is_none()
+            && response
+                .content_length()
+                .is_some_and(|length| length > limit)
+        {
+            return Err(transfer_limit(
+                limit,
+                crate::error::context!("FilesClient::download_file_and_verify", Receive),
+            )
+            .observed(Some(status), false));
+        }
         if response
             .content_length()
             .is_some_and(|length| length != allowed_length)
         {
-            return Err(rejected(
+            return Err(super::file_transfer::rejected_response(
+                DOWNLOAD,
+                status,
                 "the response length differs from the verified file interval",
             ));
         }
@@ -213,134 +248,153 @@ impl crate::files::FilesClient<'_> {
     /// must still match. The ordinary streaming and archive APIs retain their
     /// original behavior. If a failure leaves staged data, inspect its private
     /// path through the returned report before choosing what to do with it.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for incompatible resource or destination paths. Inspect
+    /// `Ok(report)` for transfer, verification, publication and cleanup failures.
     pub async fn download_file_and_verify(
         self,
         path: &ResourcePath,
-        destination: &Path,
+        destination: &crate::LocalAbsolutePath,
         options: VerifiedDownloadOptions,
     ) -> Result<VerifiedDownloadReport> {
-        self.0
-            .validate_download(destination, Some(options.max_bytes))?;
-        let context = options.operation.start()?;
-        let mut report = VerifiedDownloadReport::empty();
-        let mut staged = StagedBytes::default();
-        let mut registration = None;
-        let result = context.wait(context.deadline, DOWNLOAD, async {
-            context.phase(OperationPhase::Checking);
-            match tokio::fs::symlink_metadata(destination).await {
-                Ok(_) => {
-                    report.destination_check_failed = true;
-                    return Err(rejected("the selected output already exists"));
+        crate::error::at_entry!("FilesClient::download_file_and_verify", async move {
+            self.0.validate_resource_path(path, crate::error::context!("FilesClient::download_file_and_verify", Validate, Some("path")))?;
+            let destination = destination.as_path();
+            self.0.validate_download(destination, crate::error::context!("FilesClient::download_file_and_verify", Validate, Some("destination")))?;
+            let context = options.operation.start()?;
+            let mut report = VerifiedDownloadReport::empty();
+            let mut staged = StagedBytes::default();
+            let mut registration = None;
+            let guard = PublicationGuard::default();
+            let result = context.wait(context.deadline, DOWNLOAD, async {
+                context.phase(OperationPhase::Checking);
+                match tokio::fs::symlink_metadata(destination).await {
+                    Ok(_) => {
+                        report.destination_check_failed = true;
+                        return Err(rejected("the selected output already exists"));
+                    }
+                    Err(source) if source.kind() == io::ErrorKind::NotFound => {}
+                    Err(source) => return Err(local("inspect the selected download destination", source)),
                 }
-                Err(source) if source.kind() == io::ErrorKind::NotFound => {}
-                Err(source) => return Err(local("inspect the selected download destination", source)),
-            }
-            let version = self.0.verified_source_version(path).await?;
-            if version.bytes <= options.max_bytes {
-                report.source_sha256 = Some(version.sha256);
-            }
-            version.check_limits(options.max_bytes, options.expected_sha256)?;
-            let (staging, file) = prepare_staging(&context, single_call_token, windows_sharing_retry_delay, || {
-                let output_path = destination.to_path_buf();
-                async move {
-                    tokio::task::spawn_blocking(move || DownloadStaging::allocate(&output_path))
+                let version = self.0.verified_source_version(path).await?;
+                if version.bytes <= options.max_bytes {
+                    report.source_sha256 = Some(version.sha256);
+                }
+                version.check_limits(options.max_bytes, options.expected_sha256)?;
+                let (staging, file) = prepare_staging(&context, single_call_token, windows_sharing_retry_delay, || {
+                    let output_path = destination.to_path_buf();
+                    async move {
+                        // Keep setup failures intact for rollback and retry decisions.
+                        tokio::task::spawn_blocking(crate::managed::blocking_work(
+                            &const { crate::ErrorLocation::new("FilesClient::download_file_and_verify", None) },
+                            move || Ok(DownloadStaging::allocate_with(
+                                &output_path, version.bytes, options.staging_quota, options.cleanup,
+                            )),
+                        ))
                         .await
-                        .map_err(|source| local("join the private staging setup", io::Error::other(source)))?
+                        .map_err(|source| Error::task_failed(source, crate::error::context!("FilesClient::download_file_and_verify", Persist)))??
+                    }
+                }).await?;
+                let staging = registration.insert(Arc::new(staging));
+                let writer = Arc::new(file);
+                let source_file = writer.clone();
+                let read_handle = blocking(move || source_file.try_clone()
+                    .map_err(|source| local("duplicate the staged download handle", source))).await?;
+                let mut output = tokio::fs::File::from_std(read_handle);
+                let mut response = self.0.open_verified_stream(path, version, options.max_bytes, None, &mut report, &context).await?;
+                let media_type = response.headers().get("content-type")
+                    .and_then(|value| value.to_str().ok()).map(str::to_owned);
+                let first = stream_into_file(&mut response, &writer, staging, &mut staged, version.bytes, options.max_bytes).await;
+                if let Err(source) = first {
+                    if !options.resume || !matches!(source, Error::Transport { .. } | Error::Timeout { .. })
+                        || staged.bytes == 0 || staged.bytes >= version.bytes
+                    {
+                        return Err(source);
+                    }
+                    report.initial_error = Some(source);
+                    self.0.require_same_file_version(path, version).await?;
+                    verify_staged_bytes(&mut output, staged.bytes, staged.hash.clone().finalize().into())
+                        .await.inspect_err(|_| report.destination_check_failed = true)?;
+                    let range = ResourceByteRange::new(staged.bytes, version.bytes - 1)?;
+                    let mut suffix = self.0.open_verified_stream(path, version, options.max_bytes, Some(range), &mut report, &context).await?;
+                    stream_into_file(&mut suffix, &writer, staging, &mut staged, version.bytes, options.max_bytes).await?;
                 }
-            }).await?;
-            let staging = registration.insert(staging);
-            let writer = Arc::new(file);
-            let read_handle = writer.try_clone()
-                .map_err(|source| local("duplicate the staged download handle", source))?;
-            let mut output = tokio::fs::File::from_std(read_handle);
-            let mut response = self.0.open_verified_stream(path, version, None, &mut report, &context).await?;
-            let media_type = response.headers().get("content-type")
-                .and_then(|value| value.to_str().ok()).map(str::to_owned);
-            let first = stream_into_file(&mut response, &writer, staging, &mut staged, version.bytes).await;
-            if let Err(source) = first {
-                if !options.resume || !matches!(source, Error::Transport { .. } | Error::Timeout { .. })
-                    || staged.bytes == 0 || staged.bytes >= version.bytes
-                {
-                    return Err(source);
+                context.phase(OperationPhase::Verifying);
+                if staged.bytes != version.bytes || <[u8; 32]>::from(staged.hash.clone().finalize()) != version.sha256 {
+                    return Err(rejected("the received file does not match the selected source SHA-256"));
                 }
-                report.initial_error = Some(source);
                 self.0.require_same_file_version(path, version).await?;
-                verify_staged_bytes(&mut output, staged.bytes, staged.hash.clone().finalize().into())
-                    .await.inspect_err(|_| report.destination_check_failed = true)?;
-                let range = ResourceByteRange::new(staged.bytes, version.bytes - 1)?;
-                let mut suffix = self.0.open_verified_stream(path, version, Some(range), &mut report, &context).await?;
-                stream_into_file(&mut suffix, &writer, staging, &mut staged, version.bytes).await?;
-            }
-            context.phase(OperationPhase::Verifying);
-            if staged.bytes != version.bytes || <[u8; 32]>::from(staged.hash.clone().finalize()) != version.sha256 {
-                return Err(rejected("the received file does not match the selected source SHA-256"));
-            }
-            self.0.require_same_file_version(path, version).await?;
-            let before_read = output.try_clone().await.map_err(|source| local("duplicate the staged file handle", source))?.into_std().await;
-            let stamp = staging.file_stamp(&before_read, version.bytes)
-                .inspect_err(|_| report.destination_check_failed = true)?;
-            verify_staged_bytes(&mut output, version.bytes, version.sha256)
-                .await.inspect_err(|_| report.destination_check_failed = true)?;
-            output.sync_all().await.map_err(|source| local("sync the verified local file", source))?;
-            let file = output.into_std().await;
-            drop(before_read);
-            staging.verify_file_handle(&file, &stamp)
-                .inspect_err(|_| report.destination_check_failed = true)?;
-            staging.prepare_to_publish()?;
-            let mut retries = 0;
-            loop {
-                if tokio::time::Instant::now() >= context.deadline {
-                    return Err(Error::Timeout { operation: PUBLISH });
-                }
-                if context.cancelled_on().is_some_and(|cancel| *cancel.borrow()) {
-                    return Err(Error::OperationWaitCancelled { operation: PUBLISH });
-                }
-                report.publication_entered = true;
-                let Err(source) = staging.publish(destination) else {
-                    break;
-                };
-                if matches!(&source, Error::LocalIo { source, .. } if source.kind() == io::ErrorKind::AlreadyExists) {
-                    report.publication_entered = false;
-                }
-                let Some(delay) = windows_sharing_retry_delay(&source, retries) else {
-                    return Err(source);
-                };
-                if tokio::time::Instant::now() + delay >= context.deadline {
-                    return Err(source);
-                }
-                // Windows rejected this local link attempt. Keep the lease
-                // and verified file open. Recheck the staged pathname
-                // and identity before trying the same no-replacement link.
-                report.publication_entered = false;
-                retries += 1;
-                tokio::time::sleep(delay).await;
-                staging.verify_file_handle(&file, &stamp)
+                let owner = staging.clone();
+                let before_read = writer.clone();
+                let stamp = blocking(move || owner.file_stamp(&before_read, version.bytes)).await
                     .inspect_err(|_| report.destination_check_failed = true)?;
-            }
-            drop(file);
-            drop(writer);
-            report.completed = Some(ResourceDownload {
-                bytes: version.bytes, sha256: version.sha256, media_type, content_range: None,
-            });
-            Ok(())
-        }).await;
-        if let Some(staging) = registration {
-            if report.completed.is_some() {
-                report.cleanup_error = staging
-                    .remove_file()
-                    .and_then(|()| staging.remove_directory())
+                verify_staged_bytes(&mut output, version.bytes, version.sha256)
+                    .await.inspect_err(|_| report.destination_check_failed = true)?;
+                output.sync_all().await.map_err(|source| local("sync the verified local file", source))?;
+                let file = output.into_std().await;
+                let owner = staging.clone();
+                let destination = destination.to_owned();
+                let deadline = context.deadline;
+                let signal = context.cancelled_on();
+                let state = guard.0.clone();
+                blocking(move || {
+                    owner.verify_file_handle(&file, &stamp)?;
+                    owner.prepare_to_publish()?;
+                    let mut retries = 0;
+                    loop {
+                        owner.verify_file_handle(&file, &stamp)?;
+                        admit_link(&state, deadline, signal.as_ref())?;
+                        let Err(source) = owner.publish(&destination) else { return Ok(()) };
+                        let delay = windows_sharing_retry_delay(&source, retries);
+                        if delay.is_some() || matches!(&source, Error::LocalIo { source, .. } if source.kind() == io::ErrorKind::AlreadyExists) {
+                            state.compare_exchange(ENTERED_PUBLISH, BEFORE_PUBLISH, Ordering::AcqRel, Ordering::Acquire)
+                                .map_err(|_| Error::Cancelled { operation: PUBLISH, context:crate::error::context!("FilesClient::download_file_and_verify",Dispatch) })?;
+                        }
+                        let Some(delay) = delay.filter(|delay| Instant::now() + *delay < deadline) else {
+                            return Err(source);
+                        };
+                        retries += 1;
+                        std::thread::sleep(delay);
+                    }
+                }).await.inspect_err(|source| {
+                    if matches!(source, Error::PreconditionFailed { .. }) { report.destination_check_failed = true; }
+                })?;
+                drop(writer);
+                report.completed = Some(ResourceDownload {
+                    bytes: version.bytes, sha256: version.sha256, media_type, content_range: None,
+                });
+                Ok(())
+            }).await;
+            report.publication_entered = guard.0.swap(CANCELLED, Ordering::AcqRel) == ENTERED_PUBLISH;
+            if let Some(staging) = registration {
+                if report.completed.is_some() {
+                    report.cleanup_error = blocking(move || {
+                        let owner = Arc::try_unwrap(staging)
+                            .map_err(|_| rejected("download staging is still active"))?;
+                        owner.remove_file()?;
+                        owner.remove_directory()
+                    })
+                    .await
                     .err();
-            } else {
-                match staging.handoff() {
-                    Ok(()) => report.partial = Some(staging.path.clone()),
-                    Err(source) => report.cleanup_error = Some(source),
+                } else if !report.publication_entered {
+                    match blocking(move || {
+                        staging.handoff()?;
+                        Ok(staging.path.clone())
+                    })
+                    .await
+                    {
+                        Ok(path) => report.partial = Some(path),
+                        Err(source) => report.cleanup_error = Some(source),
+                    }
                 }
             }
-        }
-        report.staged_bytes = staged.bytes;
-        report.error = result.err();
-        context.phase(OperationPhase::Finished);
-        Ok(report)
+            report.staged_bytes = staged.bytes;
+            report.error = result.err();
+            context.phase(OperationPhase::Finished);
+            Ok(report)
+        }).await
     }
 }
 
@@ -362,14 +416,17 @@ where
         if tokio::time::Instant::now() >= context.deadline {
             return Err(Error::Timeout {
                 operation: DOWNLOAD,
+                source: None,
+                context: crate::error::context!("FilesClient::download_file_and_verify", Receive),
             });
         }
         if context
             .cancelled_on()
             .is_some_and(|cancel| *cancel.borrow())
         {
-            return Err(Error::OperationWaitCancelled {
+            return Err(Error::Cancelled {
                 operation: DOWNLOAD,
+                context: crate::error::context!("FilesClient::download_file_and_verify", Dispatch),
             });
         }
         attempt = attempt.saturating_add(1);
@@ -400,33 +457,13 @@ where
 #[cfg(test)]
 use crate::internal::fs_safe::sharing_retry_delay;
 use crate::internal::fs_safe::windows_sharing_retry_delay;
-async fn read_refused_download(response: &mut Response, limit: usize) -> Result<Error> {
-    let status = response.status().as_u16();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|source| transport_error(DOWNLOAD, source))?
-    {
-        if chunk.len() > limit.saturating_sub(bytes.len()) {
-            return Err(Error::ResponseTooLarge { limit });
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    let response = ResponseDiagnostic::new(status, bytes);
-    Ok(match status {
-        401 => Error::Authentication { status },
-        403 => Error::AccessDenied { response },
-        _ => Error::Http { response },
-    })
-}
-
 async fn stream_into_file(
     response: &mut Response,
     output: &Arc<File>,
     staging: &DownloadStaging,
     staged: &mut StagedBytes,
     total: u64,
+    limit: u64,
 ) -> Result<()> {
     const READY_BATCH: usize = 512 * 1024;
     let mut batch = Vec::new();
@@ -452,18 +489,37 @@ async fn stream_into_file(
                 continue;
             }
         }
+        if matches!(next, Some(Ok(None))) {
+            crate::internal::http::note_complete();
+        }
         if !batch.is_empty() {
             write_ready_batch(output, staging, staged, &mut batch).await?;
         }
         match next {
             None => continue,
             Some(Ok(None)) => break,
+            Some(Ok(Some(chunk)))
+                if response.status() == reqwest::StatusCode::OK
+                    && chunk.len() as u64 > limit.saturating_sub(staged.bytes) =>
+            {
+                return Err(transfer_limit(
+                    limit,
+                    crate::error::context!("FilesClient::download_file_and_verify", Receive),
+                )
+                .observed(Some(response.status().as_u16()), false));
+            }
             Some(Ok(Some(_))) => {
                 return Err(rejected(
                     "the source sent more bytes than the verified file interval",
                 ))
             }
-            Some(Err(err)) => return Err(transport_error(DOWNLOAD, err)),
+            Some(Err(err)) => {
+                return Err(crate::internal::http::body_error(
+                    DOWNLOAD,
+                    err,
+                    response.status().as_u16(),
+                ))
+            }
         }
     }
     if staged.bytes != total {
@@ -490,7 +546,12 @@ async fn write_ready_batch(
         Ok::<_, io::Error>(block)
     })
     .await
-    .map_err(|source| local("join the staged file write", io::Error::other(source)))?
+    .map_err(|source| {
+        Error::task_failed(
+            source,
+            crate::error::context!("FilesClient::download_file_and_verify", Persist),
+        )
+    })?
     .map_err(|source| local("write the staged file", source))?;
     staged.bytes += batch.len() as u64;
     staged.hash.update(&*batch);
@@ -537,11 +598,19 @@ pub(super) fn decode_sha256(text: &str) -> Option<[u8; 32]> {
 }
 
 fn rejected(reason: &'static str) -> Error {
-    Error::ResourceTransferRejected { reason }
+    Error::PreconditionFailed {
+        reason,
+        condition: crate::Precondition::TransferContract,
+        context: crate::error::context!("FilesClient::download_file_and_verify", Preflight),
+    }
 }
 
 fn local(operation: &'static str, source: io::Error) -> Error {
-    Error::LocalIo { operation, source }
+    Error::local_io(
+        operation,
+        source,
+        crate::error::context!("FilesClient::download_file_and_verify", Persist),
+    )
 }
 
 fn remaining_budget(context: &OperationContext) -> Result<Duration> {
@@ -551,6 +620,8 @@ fn remaining_budget(context: &OperationContext) -> Result<Duration> {
     if remaining < Duration::from_millis(1) {
         return Err(Error::Timeout {
             operation: DOWNLOAD,
+            source: None,
+            context: crate::error::context!("FilesClient::download_file_and_verify", Receive),
         });
     }
     Ok(remaining)
@@ -568,7 +639,9 @@ fn validate_suffix(
         || values.next().map(|value| value.as_bytes()) != Some(exact.as_bytes())
         || values.next().is_some()
     {
-        return Err(rejected(
+        return Err(super::file_transfer::rejected_response(
+            DOWNLOAD,
+            status.as_u16(),
             "the source did not return the exact verified suffix",
         ));
     }
@@ -601,6 +674,7 @@ impl PublicationGuard {
             Error::MutationOutcomeUnknown {
                 operation: PUBLISH,
                 source: Box::new(source),
+                context: crate::error::context!("FilesClient::download_file_and_verify", Dispatch),
             }
         }
     }
@@ -613,6 +687,27 @@ impl Drop for PublicationGuard {
     }
 }
 
+fn admit_link(
+    state: &AtomicU8,
+    deadline: Instant,
+    signal: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> Result<()> {
+    if Instant::now() >= deadline {
+        return Err(Error::Timeout {
+            operation: PUBLISH,
+            source: None,
+            context: crate::error::context!("FilesClient::download_file_and_verify", Receive),
+        });
+    }
+    if signal.is_some_and(|cancel| *cancel.borrow()) {
+        return Err(Error::Cancelled {
+            operation: PUBLISH,
+            context: crate::error::context!("FilesClient::download_file_and_verify", Dispatch),
+        });
+    }
+    enter_publication(state)
+}
+
 fn enter_publication(state: &AtomicU8) -> Result<()> {
     state
         .compare_exchange(
@@ -622,26 +717,23 @@ fn enter_publication(state: &AtomicU8) -> Result<()> {
             Ordering::Acquire,
         )
         .map(|_| ())
-        .map_err(|_| Error::OperationWaitCancelled { operation: PUBLISH })
+        .map_err(|_| Error::Cancelled {
+            operation: PUBLISH,
+            context: crate::error::context!("FilesClient::download_file_and_verify", Dispatch),
+        })
 }
 
 fn checkpoint_error(source: io::Error) -> Error {
-    match source
-        .get_ref()
-        .and_then(|err| err.downcast_ref::<DownloadCheckpointRejection>())
-    {
-        Some(&reason) => Error::DownloadCheckpointRejected { reason },
-        None => local("access the private download checkpoint", source),
-    }
+    checkpoint::checkpoint_error("access the private download checkpoint", source)
 }
 
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    tokio::task::spawn_blocking(work).await.map_err(|err| {
-        local(
-            "join the download checkpoint operation",
-            io::Error::other(err),
+    tokio::task::spawn_blocking(work).await.map_err(|source| {
+        Error::task_failed(
+            source,
+            crate::error::context!("FilesClient::download_from_checkpoint", Persist),
         )
     })?
 }
@@ -651,64 +743,103 @@ impl crate::files::FilesClient<'_> {
     ///
     /// Use an absolute output filename in a trusted directory. Save the returned
     /// receipt privately before calling [Self::download_from_checkpoint]. The
-    /// byte limit and optional expected digest apply at preparation. The single-call
-    /// [VerifiedDownloadOptions::resume_once] option is rejected before any I/O.
+    /// byte limit and optional expected digest apply at preparation.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for incompatible paths, `LocalIo` if staging fails or a request
+    /// error if the source cannot be verified.
     pub async fn prepare_resumable_download(
         self,
         path: &ResourcePath,
-        destination: &Path,
-        options: VerifiedDownloadOptions,
+        destination: &crate::LocalAbsolutePath,
+        options: crate::ResumableDownloadOptions,
     ) -> Result<DownloadCheckpoint> {
-        if options.resume {
-            return Err(Error::InvalidConfiguration {
-                reason: "resume_once applies only to single-call verified downloads",
-            });
-        }
-        checkpoint::parent_path(destination).map_err(checkpoint_error)?;
-        self.0
-            .validate_download(destination, Some(options.max_bytes))?;
-        let context = options.operation.start()?;
-        context.phase(OperationPhase::Checking);
-        let result = context
-            .wait(context.deadline, DOWNLOAD, async {
-                match tokio::fs::symlink_metadata(destination).await {
-                    Ok(_) => return Err(rejected("the selected output already exists")),
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => {
-                        return Err(local("inspect the selected download destination", err))
-                    }
-                }
-                let version = self.0.checkpoint_version(path, &context).await?;
-                version.check_limits(options.max_bytes, options.expected_sha256)?;
-                let source = self.0.download_fingerprint(path);
-                prepare_staging(
-                    &context,
-                    DownloadCheckpoint::token,
-                    windows_sharing_retry_delay,
-                    || {
-                        let output = destination.to_owned();
-                        async move {
-                            tokio::task::spawn_blocking(move || {
-                                checkpoint::prepare(
-                                    &output,
-                                    version.bytes,
-                                    version.sha256,
-                                    options.max_bytes,
-                                    source,
-                                )
-                            })
-                            .await
-                            .map_err(|err| {
-                                local("join the private staging setup", io::Error::other(err))
-                            })?
+        crate::error::at_entry!("FilesClient::prepare_resumable_download", async move {
+            self.0.validate_resource_path(
+                path,
+                crate::error::context!(
+                    "FilesClient::prepare_resumable_download",
+                    Validate,
+                    Some("path")
+                ),
+            )?;
+            let options = options.0;
+            let destination = destination.as_path();
+            self.0.validate_download(
+                destination,
+                crate::error::context!(
+                    "FilesClient::prepare_resumable_download",
+                    Validate,
+                    Some("destination")
+                ),
+            )?;
+            checkpoint::parent_path(destination).map_err(checkpoint_error)?;
+            let context = options.operation.start()?;
+            context.phase(OperationPhase::Checking);
+            let result = context
+                .wait(context.deadline, DOWNLOAD, async {
+                    match tokio::fs::symlink_metadata(destination).await {
+                        Ok(_) => return Err(rejected("the selected output already exists")),
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        Err(err) => {
+                            return Err(local("inspect the selected download destination", err))
                         }
-                    },
-                )
-                .await
-            })
-            .await;
-        context.phase(OperationPhase::Finished);
-        result
+                    }
+                    let version = self.0.checkpoint_version(path, &context).await?;
+                    version.check_limits(options.max_bytes, options.expected_sha256)?;
+                    let source = self.0.download_fingerprint(path);
+                    prepare_staging(
+                        &context,
+                        DownloadCheckpoint::token,
+                        windows_sharing_retry_delay,
+                        || {
+                            let output = destination.to_owned();
+                            async move {
+                                tokio::task::spawn_blocking(crate::managed::blocking_work(
+                                    &const {
+                                        crate::ErrorLocation::new(
+                                            "FilesClient::prepare_resumable_download",
+                                            None,
+                                        )
+                                    },
+                                    move || {
+                                        let _lock = admit_staging(
+                                            &output,
+                                            version.bytes,
+                                            true,
+                                            options.staging_quota,
+                                            options.cleanup,
+                                        )?;
+                                        Ok(checkpoint::prepare(
+                                            &output,
+                                            version.bytes,
+                                            version.sha256,
+                                            options.max_bytes,
+                                            source,
+                                        ))
+                                    },
+                                ))
+                                .await
+                                .map_err(|source| {
+                                    Error::task_failed(
+                                        source,
+                                        crate::error::context!(
+                                            "FilesClient::prepare_resumable_download",
+                                            Persist
+                                        ),
+                                    )
+                                })??
+                            }
+                        },
+                    )
+                    .await
+                })
+                .await;
+            context.phase(OperationPhase::Finished);
+            result
+        })
+        .await
     }
 
     /// Reopen a private checkpoint and request only its missing interval.
@@ -720,24 +851,50 @@ impl crate::files::FilesClient<'_> {
     /// destination before any further action. A pending link is never repeated.
     /// Use [crate::discard_download_checkpoint] for remaining private staging
     /// after confirming publication or abandoning the transfer.
+    ///
+    /// # Errors
+    ///
+    /// Before publication, an unusable checkpoint returns `DownloadCheckpointRejected` and a
+    /// changed source returns `DownloadSourceChanged`. If publication may have begun, preserve
+    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) and verify the destination
+    /// digest before retrying. After confirmed publication, inspect `report.cleanup_error`.
     pub async fn download_from_checkpoint(
         self,
         path: &ResourcePath,
-        destination: &Path,
+        destination: &crate::LocalAbsolutePath,
         receipt: &DownloadCheckpoint,
         operation: OperationOptions,
     ) -> Result<VerifiedDownloadReport> {
-        self.0.validate_download(destination, None)?;
-        let context = operation.start()?;
-        let guard = PublicationGuard::default();
-        context.phase(OperationPhase::Checking);
-        let result = self
-            .0
-            .resume_download(path, destination, receipt, &context, &guard)
-            .await
-            .map_err(|source| guard.failure(source));
-        context.phase(OperationPhase::Finished);
-        result
+        crate::error::at_entry!("FilesClient::download_from_checkpoint", async move {
+            self.0.validate_resource_path(
+                path,
+                crate::error::context!(
+                    "FilesClient::download_from_checkpoint",
+                    Validate,
+                    Some("path")
+                ),
+            )?;
+            let destination = destination.as_path();
+            self.0.validate_download(
+                destination,
+                crate::error::context!(
+                    "FilesClient::download_from_checkpoint",
+                    Validate,
+                    Some("destination")
+                ),
+            )?;
+            let context = operation.start()?;
+            let guard = PublicationGuard::default();
+            context.phase(OperationPhase::Checking);
+            let result = self
+                .0
+                .resume_download(path, destination, receipt, &context, &guard)
+                .await
+                .map_err(|source| guard.failure(source));
+            context.phase(OperationPhase::Finished);
+            result
+        })
+        .await
     }
 }
 
@@ -760,6 +917,7 @@ impl Client {
             return Err(Error::DownloadSourceChanged {
                 staging_id: receipt.staging_id(),
                 data_requests,
+                context: crate::error::context!("FilesClient::download_from_checkpoint", Verify),
             });
         }
         Ok(version)
@@ -810,8 +968,15 @@ impl Client {
                 let response = if session.offset() < version.bytes {
                     let range = ResourceByteRange::new(session.offset(), version.bytes - 1)?;
                     Some(
-                        self.open_verified_stream(path, version, Some(range), &mut report, context)
-                            .await?,
+                        self.open_verified_stream(
+                            path,
+                            version,
+                            session.limit(),
+                            Some(range),
+                            &mut report,
+                            context,
+                        )
+                        .await?,
                     )
                 } else {
                     None
@@ -883,24 +1048,23 @@ async fn cleanup_published(
     receipt: &DownloadCheckpoint,
     context: &OperationContext,
 ) -> VerifiedDownloadReport {
-    let output = destination.to_owned();
-    let ticket = receipt.clone();
     report.cleanup_error = context
-        .wait(
-            context.deadline,
-            PUBLISH,
-            blocking(
-                move || match crate::discard_download_checkpoint(&output, &ticket)? {
-                    crate::DownloadStagingReclaim::Reclaimed
-                    | crate::DownloadStagingReclaim::Missing => Ok(()),
-                    crate::DownloadStagingReclaim::Preserved(_) => {
-                        Err(Error::DownloadCheckpointRejected {
-                            reason: DownloadCheckpointRejection::Active,
-                        })
-                    }
-                },
-            ),
-        )
+        .wait(context.deadline, PUBLISH, async {
+            match discard_download_checkpoint_async(destination, receipt).await? {
+                crate::DownloadStagingReclaim::Reclaimed
+                | crate::DownloadStagingReclaim::Missing => Ok(()),
+                crate::DownloadStagingReclaim::Preserved(_) => {
+                    Err(Error::DownloadCheckpointRejected {
+                        issue: CheckpointIssue::Active,
+                        source: None,
+                        context: crate::error::context!(
+                            "FilesClient::download_from_checkpoint",
+                            Preflight
+                        ),
+                    })
+                }
+            }
+        })
         .await
         .err();
     report
@@ -924,9 +1088,22 @@ async fn checkpoint_io<T: Send + 'static>(
             let cause = if state.load(Ordering::Acquire) == CANCELLED
                 || signal.as_ref().is_some_and(|signal| *signal.borrow())
             {
-                Error::OperationWaitCancelled { operation }
+                Error::Cancelled {
+                    operation,
+                    context: crate::error::context!(
+                        "FilesClient::download_from_checkpoint",
+                        Dispatch
+                    ),
+                }
             } else if Instant::now() >= deadline {
-                Error::Timeout { operation }
+                Error::Timeout {
+                    operation,
+                    source: None,
+                    context: crate::error::context!(
+                        "FilesClient::download_from_checkpoint",
+                        Receive
+                    ),
+                }
             } else {
                 return false;
             };
@@ -951,10 +1128,17 @@ async fn publish_checkpoint(
     let signal = context.cancelled_on();
     session = blocking(move || {
         if signal.is_some_and(|signal| *signal.borrow()) {
-            return Err(Error::OperationWaitCancelled { operation: PUBLISH });
+            return Err(Error::Cancelled {
+                operation: PUBLISH,
+                context: crate::error::context!("FilesClient::download_from_checkpoint", Dispatch),
+            });
         }
         if Instant::now() >= deadline {
-            return Err(Error::Timeout { operation: PUBLISH });
+            return Err(Error::Timeout {
+                operation: PUBLISH,
+                source: None,
+                context: crate::error::context!("FilesClient::download_from_checkpoint", Receive),
+            });
         }
         enter_publication(&state)?;
         session.begin_publication().map_err(checkpoint_error)?;
@@ -1007,6 +1191,8 @@ async fn commit_batch(
             .await
             .map_err(|_| Error::Timeout {
                 operation: DOWNLOAD,
+                source: None,
+                context: crate::error::context!("FilesClient::download_from_checkpoint", Receive),
             })?
     } else {
         context.wait(deadline, DOWNLOAD, commit).await
@@ -1020,7 +1206,7 @@ async fn flush_interrupted(
     guard: &PublicationGuard,
     error: &Error,
 ) -> Result<()> {
-    let cancelled = matches!(error, Error::OperationWaitCancelled { .. });
+    let cancelled = matches!(error, Error::Cancelled { .. });
     if !batch.is_empty()
         && Instant::now() < context.deadline
         && (cancelled || matches!(error, Error::Transport { .. } | Error::Timeout { .. }))
@@ -1037,7 +1223,7 @@ async fn receive_suffix(
     guard: &PublicationGuard,
 ) -> Result<Session> {
     let total = session.expected().0;
-    let mut batch = Vec::with_capacity(BATCH_SIZE);
+    let mut batch = Vec::new();
     // Reserve at most a tenth of the starting budget for the final disk sync.
     let reserve = (context.deadline.saturating_duration_since(Instant::now()) / 10)
         .min(Duration::from_millis(250));
@@ -1049,10 +1235,10 @@ async fn receive_suffix(
         };
         let next = context
             .wait(read_until, DOWNLOAD, async {
-                response
-                    .chunk()
-                    .await
-                    .map_err(|err| transport_error(DOWNLOAD, err))
+                crate::internal::http::note_headers(response.status().as_u16());
+                response.chunk().await.map_err(|err| {
+                    crate::internal::http::body_error(DOWNLOAD, err, response.status().as_u16())
+                })
             })
             .await;
         let chunk = match next {
@@ -1069,11 +1255,18 @@ async fn receive_suffix(
                 return Ok(session);
             }
             Err(error) => {
+                let error = error.observed(Some(response.status().as_u16()), false);
                 flush_interrupted(session, batch, context, guard, &error).await?;
                 return Err(error);
             }
         };
-        if chunk.len() as u64 > total - session.offset() - batch.len() as u64 {
+        // A checkpoint always receives an exact 206 suffix. Extra data is a
+        // range violation even when the configured limit equals the file size.
+        if total
+            .checked_sub(session.offset())
+            .and_then(|n| n.checked_sub(batch.len() as u64))
+            .is_none_or(|left| chunk.len() as u64 > left)
+        {
             return Err(rejected(
                 "the source sent more bytes than the verified file interval",
             ));
@@ -1087,7 +1280,7 @@ async fn receive_suffix(
             // Only a subsequent clean EOF can complete this response.
             if batch.len() == BATCH_SIZE {
                 session = commit_batch(session, batch, context, guard, false).await?;
-                batch = Vec::with_capacity(BATCH_SIZE);
+                batch = Vec::new();
             }
         }
     }
@@ -1140,7 +1333,9 @@ mod publication_tests {
             let mut session =
                 Session::reopen_with(&output, &receipt, source, |_| Ok(()), || false).unwrap();
             session.confirm_source(BATCH_SIZE as u64, digest).unwrap();
-            let context = OperationOptions::new(Duration::from_secs(30)).start()?;
+            let context =
+                OperationOptions::new(crate::NonZeroTimeout::new(Duration::from_secs(30)).unwrap())
+                    .start()?;
             let guard = PublicationGuard::default();
             let listener = crate::internal::test_net::bind_loopback_excluding_default_async()
                 .await
@@ -1168,7 +1363,10 @@ mod publication_tests {
             // This deadline precedes the receiver's partial-batch flush window.
             let payload = root
                 .path()
-                .join(format!(".verysync-download-{}", receipt.staging_id()))
+                .join(format!(
+                    ".verysync-download-{}",
+                    receipt.staging_id().as_str()
+                ))
                 .join("download.part");
             let mut socket = timeout(Duration::from_secs(10), async {
                 tokio::select! {
@@ -1188,8 +1386,9 @@ mod publication_tests {
                     socket.write_all(b"1\r\nx\r\n0\r\n\r\n").await.unwrap();
                     assert!(matches!(
                         receive.await,
-                        Err(Error::ResourceTransferRejected {
-                            reason: "the source sent more bytes than the verified file interval"
+                        Err(Error::PreconditionFailed {
+                            reason: "the source sent more bytes than the verified file interval",
+                            ..
                         })
                     ));
                 }
@@ -1210,7 +1409,8 @@ mod publication_tests {
                         .map_err(checkpoint_error)
                     {
                         Err(Error::DownloadCheckpointRejected {
-                            reason: DownloadCheckpointRejection::Active,
+                            issue: CheckpointIssue::Active,
+                            ..
                         }) => tokio::task::yield_now().await,
                         result => break result,
                     }
@@ -1224,11 +1424,36 @@ mod publication_tests {
             assert!(!output.exists());
             drop(reopened);
             assert_eq!(
-                crate::discard_download_checkpoint(&output, &receipt)?,
+                crate::discard_download_checkpoint(
+                    crate::LocalAbsolutePath::parse(&output)?,
+                    &receipt
+                )
+                .await?,
                 crate::DownloadStagingReclaim::Reclaimed
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn link_admission_checks_time_signal_and_future_drop_inside_the_worker() {
+        let guard = PublicationGuard::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        assert!(matches!(
+            admit_link(&guard.0, Instant::now(), None),
+            Err(Error::Timeout { .. })
+        ));
+        let (_, signal) = tokio::sync::watch::channel(true);
+        assert!(matches!(
+            admit_link(&guard.0, deadline, Some(&signal)),
+            Err(Error::Cancelled { .. })
+        ));
+        let state = guard.0.clone();
+        drop(guard);
+        assert!(matches!(
+            admit_link(&state, deadline, None),
+            Err(Error::Cancelled { .. })
+        ));
     }
 
     #[test]
@@ -1238,21 +1463,28 @@ mod publication_tests {
         drop(guard);
         assert!(matches!(
             enter_publication(&queued),
-            Err(Error::OperationWaitCancelled { .. })
+            Err(Error::Cancelled { .. })
         ));
         assert_eq!(queued.load(Ordering::Acquire), CANCELLED);
 
         let guard = PublicationGuard::default();
-        let timeout = Error::Timeout { operation: PUBLISH };
+        let timeout = Error::Timeout {
+            operation: PUBLISH,
+            source: None,
+            context: crate::error::context!("FilesClient::download_from_checkpoint", Receive),
+        };
         assert!(matches!(guard.failure(timeout), Error::Timeout { .. }));
         assert!(enter_publication(&guard.0).is_err());
 
         let guard = PublicationGuard::default();
         enter_publication(&guard.0).unwrap();
-        let cancelled = Error::OperationWaitCancelled { operation: PUBLISH };
+        let cancelled = Error::Cancelled {
+            operation: PUBLISH,
+            context: crate::error::context!("FilesClient::download_from_checkpoint", Dispatch),
+        };
         assert!(
             matches!(guard.failure(cancelled), Error::MutationOutcomeUnknown { source, .. }
-            if matches!(*source, Error::OperationWaitCancelled { .. }))
+            if matches!(*source, Error::Cancelled { .. }))
         );
         assert_eq!(guard.0.load(Ordering::Acquire), ENTERED_PUBLISH);
     }
@@ -1269,7 +1501,12 @@ mod publication_tests {
         assert!(validate_suffix(partial, &headers, range, 8).is_err());
         for invalid in ["bytes 2-7/8", "bytes 3-6/8", "bytes 3-7/9", "bytes 3-7/*"] {
             headers.insert(CONTENT_RANGE, invalid.parse().unwrap());
-            assert!(validate_suffix(partial, &headers, range, 8).is_err());
+            let error = validate_suffix(partial, &headers, range, 8).unwrap_err();
+            assert_eq!(error.stage(), crate::ErrorStage::Receive);
+            assert_eq!(
+                error.reply(),
+                Some(crate::OperationReply::HttpHeaders { status: 206 })
+            );
         }
         headers.insert(CONTENT_RANGE, "bytes 3-7/8".parse().unwrap());
         validate_suffix(partial, &headers, range, 8).unwrap();
@@ -1282,10 +1519,12 @@ mod publication_tests {
 
     #[test]
     fn checkpoint_rejections_remain_distinct_from_os_errors() {
-        use DownloadCheckpointRejection::*;
+        use CheckpointIssue::*;
         for expected in [Missing, Active, Mismatch, Invalid] {
-            assert!(matches!(checkpoint_error(io::Error::other(expected)),
-                Error::DownloadCheckpointRejected { reason } if reason == expected));
+            assert!(
+                matches!(checkpoint_error(checkpoint::failure(expected,None)),
+                Error::DownloadCheckpointRejected { issue: reason, .. } if reason == expected)
+            );
         }
         assert!(matches!(checkpoint_error(io::Error::from_raw_os_error(32)),
             Error::LocalIo { source, .. } if source.raw_os_error() == Some(32)));
@@ -1303,17 +1542,19 @@ mod publication_tests {
             Session::reopen_with(&output, &receipt, source, |_| Ok(()), || false).unwrap();
         session.confirm_source(6, digest).unwrap();
         let (_sender, signal) = tokio::sync::watch::channel(true);
-        let context = OperationOptions::new(Duration::from_secs(5))
-            .cancel_wait_on(signal)
-            .start()?;
+        let context =
+            OperationOptions::new(crate::NonZeroTimeout::new(Duration::from_secs(5)).unwrap())
+                .cancel_wait_on(signal)
+                .start()?;
         let guard = PublicationGuard::default();
         flush_interrupted(
             session,
             b"abc".to_vec(),
             &context,
             &guard,
-            &Error::OperationWaitCancelled {
+            &Error::Cancelled {
                 operation: DOWNLOAD,
+                context: crate::error::context!("FilesClient::download_from_checkpoint", Dispatch),
             },
         )
         .await?;
@@ -1323,7 +1564,9 @@ mod publication_tests {
         assert_eq!(session.digest(), <[u8; 32]>::from(Sha256::digest(b"abc")));
         let mut session = session;
         session.confirm_source(6, digest).unwrap();
-        let context = OperationOptions::new(Duration::from_secs(5)).start()?;
+        let context =
+            OperationOptions::new(crate::NonZeroTimeout::new(Duration::from_secs(5)).unwrap())
+                .start()?;
         flush_interrupted(
             session,
             b"d".to_vec(),
@@ -1331,6 +1574,8 @@ mod publication_tests {
             &guard,
             &Error::Timeout {
                 operation: DOWNLOAD,
+                source: None,
+                context: crate::error::context!("FilesClient::download_from_checkpoint", Receive),
             },
         )
         .await?;
@@ -1341,7 +1586,8 @@ mod publication_tests {
         drop(session);
         assert!(!output.exists());
         assert_eq!(
-            crate::discard_download_checkpoint(&output, &receipt)?,
+            crate::discard_download_checkpoint(crate::LocalAbsolutePath::parse(&output)?, &receipt)
+                .await?,
             crate::DownloadStagingReclaim::Reclaimed
         );
         Ok(())
@@ -1358,13 +1604,15 @@ mod publication_tests {
         let mut session =
             Session::reopen_with(&output, &receipt, source, |_| Ok(()), || false).unwrap();
         session.confirm_source(0, digest).unwrap();
-        let context = OperationOptions::new(Duration::from_secs(5)).start()?;
+        let context =
+            OperationOptions::new(crate::NonZeroTimeout::new(Duration::from_secs(5)).unwrap())
+                .start()?;
         let guard = PublicationGuard::default();
         session.preflight_with(|| false).unwrap();
         assert!(guard.cancel());
         assert!(matches!(
             publish_checkpoint(session, &context, &guard).await,
-            Err(Error::OperationWaitCancelled { .. })
+            Err(Error::Cancelled { .. })
         ));
         assert!(!output.exists());
         let session =
@@ -1372,7 +1620,8 @@ mod publication_tests {
         assert_eq!(session.phase(), Phase::Transferring);
         drop(session);
         assert_eq!(
-            crate::discard_download_checkpoint(&output, &receipt)?,
+            crate::discard_download_checkpoint(crate::LocalAbsolutePath::parse(&output)?, &receipt)
+                .await?,
             crate::DownloadStagingReclaim::Reclaimed
         );
         Ok(())
@@ -1392,9 +1641,10 @@ mod publication_tests {
             writer.confirm_source(4, digest).unwrap();
             writer.commit(b"data", || false).unwrap();
             let (_sender, signal) = tokio::sync::watch::channel(cancel);
-            let mut context = OperationOptions::new(Duration::from_secs(5))
-                .cancel_wait_on(signal)
-                .start()?;
+            let mut context =
+                OperationOptions::new(crate::NonZeroTimeout::new(Duration::from_secs(5)).unwrap())
+                    .cancel_wait_on(signal)
+                    .start()?;
             if !cancel {
                 context.deadline = Instant::now();
             }
@@ -1411,13 +1661,17 @@ mod publication_tests {
             .await;
             for result in [verify, reopen] {
                 if cancel {
-                    assert!(matches!(result, Err(Error::OperationWaitCancelled { .. })));
+                    assert!(matches!(result, Err(Error::Cancelled { .. })));
                 } else {
                     assert!(matches!(result, Err(Error::Timeout { .. })));
                 }
             }
             assert_eq!(
-                crate::discard_download_checkpoint(&output, &receipt)?,
+                crate::discard_download_checkpoint(
+                    crate::LocalAbsolutePath::parse(&output)?,
+                    &receipt
+                )
+                .await?,
                 crate::DownloadStagingReclaim::Reclaimed
             );
             assert!(!output.exists());
@@ -1449,9 +1703,10 @@ mod publication_tests {
                 content_range: None,
             });
             let (_sender, signal) = tokio::sync::watch::channel(cancel);
-            let mut context = OperationOptions::new(Duration::from_secs(5))
-                .cancel_wait_on(signal)
-                .start()?;
+            let mut context =
+                OperationOptions::new(crate::NonZeroTimeout::new(Duration::from_secs(5)).unwrap())
+                    .cancel_wait_on(signal)
+                    .start()?;
             if !cancel {
                 context.deadline = Instant::now();
             }
@@ -1461,13 +1716,17 @@ mod publication_tests {
             if cancel {
                 assert!(matches!(
                     report.cleanup_error,
-                    Some(Error::OperationWaitCancelled { .. })
+                    Some(Error::Cancelled { .. })
                 ));
             } else {
                 assert!(matches!(report.cleanup_error, Some(Error::Timeout { .. })));
             }
             assert_eq!(
-                crate::discard_download_checkpoint(&output, &receipt)?,
+                crate::discard_download_checkpoint(
+                    crate::LocalAbsolutePath::parse(&output)?,
+                    &receipt
+                )
+                .await?,
                 crate::DownloadStagingReclaim::Reclaimed
             );
             assert_eq!(std::fs::read(output).unwrap(), b"");
@@ -1515,9 +1774,10 @@ mod publication_tests {
         let root = tempfile::tempdir().unwrap();
         let target = root.path().join("selected.bin");
         let diagnostics = OperationDiagnostics::new();
-        let context = OperationOptions::new(Duration::from_secs(8))
-            .with_diagnostics(diagnostics.clone())
-            .start()?;
+        let context =
+            OperationOptions::new(crate::NonZeroTimeout::new(Duration::from_secs(8)).unwrap())
+                .with_diagnostics(diagnostics.clone())
+                .start()?;
         let initial = diagnostics.snapshot();
         let operation_id = initial.operation_id.unwrap();
         assert!(initial.events.is_empty());
@@ -1676,7 +1936,7 @@ mod publication_tests {
         ] {
             let diagnostics = OperationDiagnostics::new();
             let budget = Duration::from_secs(8);
-            let context = OperationOptions::new(budget)
+            let context = OperationOptions::new(crate::NonZeroTimeout::new(budget).unwrap())
                 .with_diagnostics(diagnostics.clone())
                 .start()?;
             let mut error = Some(error);
@@ -1726,7 +1986,9 @@ mod publication_tests {
         for (raw_error, rollback_complete) in [(32, true), (32, false), (5, true)] {
             let root = tempfile::tempdir().unwrap();
             let target = root.path().join("selected.bin");
-            let context = OperationOptions::new(Duration::from_secs(2)).start()?;
+            let context =
+                OperationOptions::new(crate::NonZeroTimeout::new(Duration::from_secs(2)).unwrap())
+                    .start()?;
             let mut attempts = 0;
             let result = prepare_staging(
                 &context,
@@ -1769,7 +2031,9 @@ mod publication_tests {
 
     #[tokio::test]
     async fn download_staging_does_not_start_after_its_deadline() -> Result<()> {
-        let mut context = OperationOptions::new(Duration::from_secs(2)).start()?;
+        let mut context =
+            OperationOptions::new(crate::NonZeroTimeout::new(Duration::from_secs(2)).unwrap())
+                .start()?;
         context.deadline = tokio::time::Instant::now();
         let mut attempts = 0;
         let result = prepare_staging(
@@ -1786,7 +2050,8 @@ mod publication_tests {
         assert!(matches!(
             result,
             Err(Error::Timeout {
-                operation: DOWNLOAD
+                operation: DOWNLOAD,
+                ..
             })
         ));
         Ok(())
@@ -1796,9 +2061,10 @@ mod publication_tests {
     #[tokio::test]
     async fn download_staging_does_not_retry_after_cancellation() -> Result<()> {
         let (cancel, receiver) = tokio::sync::watch::channel(false);
-        let context = OperationOptions::new(Duration::from_secs(2))
-            .cancel_wait_on(receiver)
-            .start()?;
+        let context =
+            OperationOptions::new(crate::NonZeroTimeout::new(Duration::from_secs(2)).unwrap())
+                .cancel_wait_on(receiver)
+                .start()?;
         let mut attempts = 0;
         let result = prepare_staging(
             &context,
@@ -1821,8 +2087,9 @@ mod publication_tests {
         assert_eq!(attempts, 1);
         assert!(matches!(
             result,
-            Err(Error::OperationWaitCancelled {
-                operation: DOWNLOAD
+            Err(Error::Cancelled {
+                operation: DOWNLOAD,
+                ..
             })
         ));
         eprintln!("staging retry control: cancelled=True attempts={attempts}");
@@ -1834,7 +2101,8 @@ mod publication_tests {
     async fn download_staging_recovers_after_a_real_sharing_conflict_releases() -> Result<()> {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_WRITE,
+            FILE_ADD_FILE, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE,
         };
 
         let root = tempfile::tempdir().unwrap();
@@ -1843,13 +2111,16 @@ mod publication_tests {
         std::fs::write(&sentinel, b"unrelated file").unwrap();
         let mut held = Some(
             std::fs::OpenOptions::new()
-                .read(true)
-                .share_mode(FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                // Inventory shares writes, but registration shares only reads.
+                .access_mode(FILE_ADD_FILE)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
                 .open(root.path())
                 .unwrap(),
         );
-        let context = OperationOptions::new(Duration::from_secs(10)).start()?;
+        let context =
+            OperationOptions::new(crate::NonZeroTimeout::new(Duration::from_secs(10)).unwrap())
+                .start()?;
         let mut attempts = 0;
         let (staging, file) = prepare_staging(
             &context,
@@ -1864,11 +2135,22 @@ mod publication_tests {
                         panic!("the first native registration must be refused");
                     };
                     assert!(failure.rollback_complete);
-                    let Error::LocalIo { source, .. } = &failure.error else {
+                    let Error::LocalIo {
+                        operation, source, ..
+                    } = &failure.error
+                    else {
                         panic!("the first attempt must expose the observed Windows error");
                     };
+                    assert_eq!(
+                        *operation,
+                        "register the private download before receiving data"
+                    );
                     assert_eq!(source.raw_os_error(), Some(32));
-                    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+                    let remaining = std::fs::read_dir(root.path())
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path())
+                        .collect::<Vec<_>>();
+                    assert_eq!(remaining, std::slice::from_ref(&sentinel));
                 }
                 std::future::ready(outcome)
             },

@@ -47,14 +47,17 @@ async fn native_core_log_text_and_json_share_input_guards_before_any_native_requ
     let server = ScriptedServer::start(vec![linux_version(), identity()]).await?;
     let client = Client::connect(server.options()?).await?;
     for value in [String::new(), "\nprivate".to_owned(), "x".repeat(129)] {
-        assert!(matches!(
-            client.admin().core_log_text(Some(&value)).await,
-            Err(Error::InvalidConfiguration { .. })
-        ));
-        assert!(matches!(
-            client.admin().core_log(Some(&value)).await,
-            Err(Error::InvalidConfiguration { .. })
-        ));
+        let oversized = value.len() > 128;
+        assert!(match client.admin().core_log_text(Some(&value)).await {
+            Err(Error::InvalidInput { .. }) => !oversized,
+            Err(Error::LimitExceeded { limit: 128, .. }) => oversized,
+            _ => false,
+        });
+        assert!(match client.admin().core_log(Some(&value)).await {
+            Err(Error::InvalidInput { .. }) => !oversized,
+            Err(Error::LimitExceeded { limit: 128, .. }) => oversized,
+            _ => false,
+        });
     }
     assert_eq!(server.finish().await?.len(), 2);
     Ok(())
@@ -111,8 +114,16 @@ async fn native_random_strings_keep_lengths_private_values_and_explicit_queries(
     let server = ScriptedServer::start(replies).await?;
     let client = Client::connect(server.options()?).await?;
     for (requested, expected) in cases {
-        let result: verysync_sidecar::admin::NativeRandomString =
-            client.admin().native_random_string(requested).await?;
+        let result: verysync_sidecar::admin::NativeRandomString = client
+            .admin()
+            .random_string(match requested {
+                None => verysync_sidecar::admin::RandomStringLength::Omit,
+                Some(0) => verysync_sidecar::admin::RandomStringLength::NativeZero,
+                Some(n) => verysync_sidecar::admin::RandomStringLength::Exact(
+                    std::num::NonZeroU16::new(n).unwrap(),
+                ),
+            })
+            .await?;
         assert_eq!(result.value, "R".repeat(expected));
         assert_eq!(result.extra["future"], KEY);
         assert!(!format!("{result:?}").contains(KEY));
@@ -152,11 +163,13 @@ async fn native_random_strings_reject_malformed_or_mismatched_receipts_without_r
         let client = Client::connect(server.options()?).await?;
         let error = client
             .admin()
-            .native_random_string(Some(16))
+            .random_string(verysync_sidecar::admin::RandomStringLength::Exact(
+                std::num::NonZeroU16::new(16).unwrap(),
+            ))
             .await
             .expect_err("invalid native receipt must remain uncertain");
         assert!(
-            matches!(&error,Error::MutationOutcomeUnknown{source,..} if matches!(source.as_ref(),Error::InvalidResponse{..}))
+            matches!(&error,Error::MutationOutcomeUnknown { source,.. } if matches!(source.as_ref(),Error::InvalidResponse { .. }))
         );
         assert!(!format!("{error:?}").contains(KEY));
         assert_eq!(server.finish().await?.len(), 4);
@@ -181,11 +194,13 @@ async fn native_random_strings_preserve_native_body_errors_without_accepting_par
         let client = Client::connect(server.options()?).await?;
         let error = client
             .admin()
-            .native_random_string(Some(16))
+            .random_string(verysync_sidecar::admin::RandomStringLength::Exact(
+                std::num::NonZeroU16::new(16).unwrap(),
+            ))
             .await
             .expect_err("native error is not a successful string");
         assert!(
-            matches!(&error,Error::MutationOutcomeUnknown{source,..} if matches!(source.as_ref(),Error::Api{..}))
+            matches!(&error,Error::MutationOutcomeUnknown { source,.. } if matches!(source.as_ref(),Error::Api { .. }))
         );
         assert!(!format!("{error:?}").contains(KEY));
         assert_eq!(server.finish().await?.len(), 4);
@@ -753,7 +768,12 @@ async fn native_support_bundle_failures_keep_bounds_uncertainty_and_never_retry(
         };
         let server =
             ScriptedServer::start(vec![linux_version(), identity(), identity(), reply]).await?;
-        let client = Client::connect(server.options()?.response_limit(256)?).await?;
+        let client = Client::connect(
+            server
+                .options()?
+                .response_limit(verysync_sidecar::ResponseLimit::new(256).unwrap()),
+        )
+        .await?;
         let error = client
             .admin()
             .collect_core_support_bundle()
@@ -774,7 +794,7 @@ async fn native_support_bundle_failures_keep_bounds_uncertainty_and_never_retry(
                 (0..=2, verysync_sidecar::Error::InvalidResponse { .. })
                     | (3, verysync_sidecar::Error::Http { .. })
                     | (4, verysync_sidecar::Error::Api { .. })
-                    | (5, verysync_sidecar::Error::ResponseTooLarge { limit: 256 })
+                    | (5, verysync_sidecar::Error::LimitExceeded { limit: 256, .. })
             ));
         }
         assert_eq!(server.finish().await?.len(), 4);
@@ -851,7 +871,7 @@ async fn native_path_writeability_rejects_bad_paths_and_keeps_failure_uncertaint
                 false
             )
             .await,
-        Err(Error::InvalidPath { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert_eq!(server.finish().await?.len(), 2);
     let base = serde_json::json!({"path":"/synthetic","lastPath":"/synthetic","attempt":"","writeable":false,"error":{}});
@@ -890,7 +910,12 @@ async fn native_path_writeability_rejects_bad_paths_and_keeps_failure_uncertaint
     ] {
         let server =
             ScriptedServer::start(vec![linux_version(), identity(), identity(), reply]).await?;
-        let client = Client::connect(server.options()?.response_limit(256)?).await?;
+        let client = Client::connect(
+            server
+                .options()?
+                .response_limit(verysync_sidecar::ResponseLimit::new(256).unwrap()),
+        )
+        .await?;
         let error = client
             .admin()
             .probe_target_path_writeability(&path, false)
@@ -908,7 +933,7 @@ async fn native_path_writeability_rejects_bad_paths_and_keeps_failure_uncertaint
                 (0, Error::InvalidResponse { .. })
                     | (1, Error::Http { .. })
                     | (2, Error::Api { .. })
-                    | (3, Error::ResponseTooLarge { limit: 256 })
+                    | (3, Error::LimitExceeded { limit: 256, .. })
             ));
         }
         assert_eq!(server.finish().await?.len(), 4);
@@ -1023,7 +1048,12 @@ async fn native_folder_open_failures_preserve_uncertainty_and_do_not_retry_or_in
             reply,
         ])
         .await?;
-        let client = Client::connect(server.options()?.response_limit(256)?).await?;
+        let client = Client::connect(
+            server
+                .options()?
+                .response_limit(verysync_sidecar::ResponseLimit::new(256).unwrap()),
+        )
+        .await?;
         let error = client
             .admin()
             .request_native_folder_open(
@@ -1041,7 +1071,7 @@ async fn native_folder_open_failures_preserve_uncertainty_and_do_not_retry_or_in
             (0, Error::InvalidResponse { .. })
                 | (1, Error::Http { .. })
                 | (2, Error::Api { .. })
-                | (3, Error::ResponseTooLarge { limit: 256 })
+                | (3, Error::LimitExceeded { limit: 256, .. })
         ));
         assert_eq!(server.finish().await?.len(), 5);
     }
@@ -1115,10 +1145,12 @@ async fn native_wallpaper_input_guards_and_native_failures_do_not_become_image_s
     let server = ScriptedServer::start(vec![linux_version(), identity()]).await?;
     let client = Client::connect(server.options()?).await?;
     for tag in ["".to_owned(), "\r\nprivate".to_owned(), "x".repeat(1025)] {
-        assert!(matches!(
-            client.admin().native_wallpaper(Some(&tag)).await,
-            Err(Error::InvalidConfiguration { .. })
-        ));
+        let oversized = tag.len() > 1024;
+        assert!(match client.admin().native_wallpaper(Some(&tag)).await {
+            Err(Error::InvalidInput { .. }) => !oversized,
+            Err(Error::LimitExceeded { limit: 1024, .. }) => oversized,
+            _ => false,
+        });
     }
     assert_eq!(server.finish().await?.len(), 2);
     for (kind, reply) in [
@@ -1171,7 +1203,12 @@ async fn native_wallpaper_input_guards_and_native_failures_do_not_become_image_s
     ] {
         let server =
             ScriptedServer::start(vec![linux_version(), identity(), identity(), reply]).await?;
-        let client = Client::connect(server.options()?.response_limit(256)?).await?;
+        let client = Client::connect(
+            server
+                .options()?
+                .response_limit(verysync_sidecar::ResponseLimit::new(256).unwrap()),
+        )
+        .await?;
         let error = client
             .admin()
             .native_wallpaper(None)
@@ -1183,7 +1220,7 @@ async fn native_wallpaper_input_guards_and_native_failures_do_not_become_image_s
             (0, Error::InvalidResponse { .. })
                 | (1, Error::Http { .. })
                 | (2, Error::Api { .. })
-                | (3, Error::ResponseTooLarge { limit: 256 })
+                | (3, Error::LimitExceeded { limit: 256, .. })
                 | (4, Error::Authentication { .. })
         ));
         assert_eq!(server.finish().await?.len(), 4);

@@ -89,7 +89,7 @@ async fn native_business_install_exercises_preflight_response_and_live_writer_bo
             ("wrong-platform", &archive, &wrong_target),
             ("wrong-archive", &bad_file, &target),
         ] {
-            let report = core.install_kernel_upgrade(input, selection, OperationOptions::new(Duration::from_secs(12))).await?;
+            let report = core.install_kernel_upgrade(verysync_sidecar::LocalAbsolutePath::parse(input).unwrap(), selection, OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(12)).unwrap())).await?;
             assert_eq!(report.installation.receipt.dispatch(), UpgradeDispatch::Preparing);
             assert_eq!(report.installation.receipt.outcome(), UpgradeOutcome::NotSubmitted);
             assert_eq!(report.outcome, KernelInstallationOutcome::NotInstalled);
@@ -101,10 +101,10 @@ async fn native_business_install_exercises_preflight_response_and_live_writer_bo
         }
         behavior.store(ADMISSION_TIMEOUT, Ordering::SeqCst);
         let timeout = core.install_kernel_upgrade(
-            &archive, &target,
+            verysync_sidecar::LocalAbsolutePath::parse(&archive).unwrap(), &target,
             // The fixed archive and executable must be hashed before this fault
             // can reach the admission read, including on slower ARM64 workers.
-            OperationOptions::new(Duration::from_secs(45)).without_read_retry(),
+            OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(45)).unwrap()).without_read_retry(),
         ).await?;
         assert_eq!(timeout.installation.receipt.dispatch(), UpgradeDispatch::Preparing);
         assert_eq!(timeout.admission_attempts, 1);
@@ -123,14 +123,14 @@ async fn native_business_install_exercises_preflight_response_and_live_writer_bo
             behavior.store(mode, Ordering::SeqCst);
             let start = tokio::time::Instant::now();
             let total = Duration::from_secs(45);
-            let report = core.install_kernel_upgrade(&archive, &target, OperationOptions::new(total)).await?;
+            let report = core.install_kernel_upgrade(verysync_sidecar::LocalAbsolutePath::parse(&archive).unwrap(), &target, OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(total).unwrap())).await?;
             let elapsed = start.elapsed();
             expected_count += 1;
             assert_eq!(intercepted_uploads.load(Ordering::SeqCst), expected_count);
             assert_eq!(report.installation.receipt.dispatch(), UpgradeDispatch::Http {status: Some(status), complete});
             assert_eq!(report.installation.receipt.outcome(), if complete { UpgradeOutcome::Rejected } else { UpgradeOutcome::Unknown });
             match (status, complete) {
-                (401, true) => assert!(matches!(report.installation.result, Err(Error::Authentication { status: 401 }))),
+                (401, true) => assert!(matches!(report.installation.result, Err(Error::Authentication { status: 401, .. }))),
                 (403, true) => assert!(matches!(report.installation.result, Err(Error::AccessDenied { .. }))),
                 (403, false) => {
                     assert!(matches!(report.installation.result, Err(Error::MutationOutcomeUnknown { .. })));
@@ -155,7 +155,7 @@ async fn native_business_install_exercises_preflight_response_and_live_writer_bo
     behavior.store(0, Ordering::SeqCst);
     let stopped = core
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(15),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;

@@ -14,7 +14,7 @@ use verysync_sidecar::{releases::BuildVariant, DownloadOptions, OfficialProgram,
 let asset = OfficialProgram::select(&PinnedVersion::new("v2.33.2")?,
     ProgramTarget::new(ProgramOs::Linux, ProgramArchitecture::Amd64,
         BuildVariant::Standard))?;
-let prepared = DownloadOptions::new(asset, destination)?.prepare().await?;
+let prepared = DownloadOptions::new(asset, verysync_sidecar::LocalAbsolutePath::new(destination)?)?.prepare().await?;
 let local_program = prepared.program().clone();
 // Pass local_program to ManagedOptions for a separate explicit owned start.
 # let _ = local_program;

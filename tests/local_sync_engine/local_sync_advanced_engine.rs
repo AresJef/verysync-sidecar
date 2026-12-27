@@ -10,7 +10,7 @@ use verysync_sidecar::{
     sync::CreateLocalSyncJob, sync::LocalSyncActionRange, sync::LocalSyncConflictPolicy,
     sync::LocalSyncConflictResolution, sync::LocalSyncConflictSide, sync::LocalSyncJobId,
     sync::LocalSyncMode, sync::LocalSyncPreview, sync::LocalSyncRun, sync::LocalSyncRunId,
-    sync::LocalSyncSelection, sync::StorageEndpoint, *,
+    sync::LocalSyncSelection, *,
 };
 
 async fn analyze(core: &ManagedInstance, id: &LocalSyncJobId) -> TestResult<LocalSyncPreview> {
@@ -50,10 +50,28 @@ async fn finish(
     })
     .await?
 }
-fn endpoints(a: &Path, b: &Path) -> Result<(StorageEndpoint, StorageEndpoint)> {
+fn endpoints(
+    a: &Path,
+    b: &Path,
+) -> Result<(
+    verysync_sidecar::sync::StorageTarget,
+    verysync_sidecar::sync::StorageTarget,
+)> {
     Ok((
-        StorageEndpoint::local(TargetPath::local(a))?,
-        StorageEndpoint::local(TargetPath::local(b))?,
+        verysync_sidecar::sync::StorageTarget::new(
+            verysync_sidecar::sync::StorageBackend::Basic(TargetPath::local(
+                verysync_sidecar::LocalAbsolutePath::parse(a).unwrap(),
+            )),
+            1,
+            verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+        )?,
+        verysync_sidecar::sync::StorageTarget::new(
+            verysync_sidecar::sync::StorageBackend::Basic(TargetPath::local(
+                verysync_sidecar::LocalAbsolutePath::parse(b).unwrap(),
+            )),
+            1,
+            verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+        )?,
     ))
 }
 async fn shut(mut core: ManagedInstance, identity: &DeviceId) -> TestResult {
@@ -81,8 +99,15 @@ async fn public_selected_and_excluded_actions_leave_unselected_actual_files_unto
         .client()
         .local_sync()
         .create_job(
-            &CreateLocalSyncJob::new("selected actions", ea, eb, LocalSyncMode::MirrorAToB)?
-                .ignore_permissions(true),
+            &CreateLocalSyncJob::new(
+                "selected actions",
+                ea,
+                eb,
+                LocalSyncMode::MirrorAToB {
+                    delete_extraneous: false,
+                },
+            )?
+            .ignore_permissions(true),
         )
         .await?;
     let initial = analyze(&core, &job.job_id).await?;
@@ -90,7 +115,11 @@ async fn public_selected_and_excluded_actions_leave_unselected_actual_files_unto
     let actions = core
         .client()
         .local_sync()
-        .preview_actions(&job.job_id, &initial.id, 0, 100)
+        .preview_actions(
+            &job.job_id,
+            &initial.id,
+            verysync_sidecar::sync::OffsetPage::new(0, verysync_sidecar::PageSize::new(100)?)?,
+        )
         .await?;
     let chosen = actions
         .iter()
@@ -120,7 +149,7 @@ async fn public_selected_and_excluded_actions_leave_unselected_actual_files_unto
             .local_sync()
             .run_preview(&job.job_id, &initial.id, &empty)
             .await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     let outside = LocalSyncSelection::including(vec![LocalSyncActionRange::single(initial.count)])?;
     assert!(matches!(
@@ -128,7 +157,7 @@ async fn public_selected_and_excluded_actions_leave_unselected_actual_files_unto
             .local_sync()
             .run_preview(&job.job_id, &initial.id, &outside)
             .await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert!(!b.join("a.txt").exists());
     let receipt = core
@@ -152,12 +181,16 @@ async fn public_selected_and_excluded_actions_leave_unselected_actual_files_unto
             .local_sync()
             .selection_summary(&job.job_id, &initial.id, &selection)
             .await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     let actions = core
         .client()
         .local_sync()
-        .preview_actions(&job.job_id, &next.id, 0, 100)
+        .preview_actions(
+            &job.job_id,
+            &next.id,
+            verysync_sidecar::sync::OffsetPage::new(0, verysync_sidecar::PageSize::new(100)?)?,
+        )
         .await?;
     let excluded = actions
         .iter()
@@ -194,7 +227,11 @@ async fn public_selected_and_excluded_actions_leave_unselected_actual_files_unto
     let results = core
         .client()
         .local_sync()
-        .run_results(&job.job_id, &receipt.id, 0, 100)
+        .run_results(
+            &job.job_id,
+            &receipt.id,
+            verysync_sidecar::sync::OffsetPage::new(0, verysync_sidecar::PageSize::new(100)?)?,
+        )
         .await?;
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].path, "b.txt");
@@ -222,15 +259,26 @@ async fn public_reverse_mirror_copies_b_to_a_and_preserves_extraneous_data() -> 
         .client()
         .local_sync()
         .create_job(
-            &CreateLocalSyncJob::new("reverse", ea, eb, LocalSyncMode::MirrorBToA)?
-                .ignore_permissions(true),
+            &CreateLocalSyncJob::new(
+                "reverse",
+                ea,
+                eb,
+                LocalSyncMode::MirrorBToA {
+                    delete_extraneous: false,
+                },
+            )?
+            .ignore_permissions(true),
         )
         .await?;
     let preview = analyze(&core, &job.job_id).await?;
     let actions = core
         .client()
         .local_sync()
-        .preview_actions(&job.job_id, &preview.id, 0, 100)
+        .preview_actions(
+            &job.job_id,
+            &preview.id,
+            verysync_sidecar::sync::OffsetPage::new(0, verysync_sidecar::PageSize::new(100)?)?,
+        )
         .await?;
     assert!(actions.iter().any(|x| x.path == "source.bin"
         && x.from.as_deref() == Some("b")
@@ -295,10 +343,11 @@ async fn conflict(policy: LocalSyncConflictPolicy) -> TestResult {
                 "two-way actual conflict",
                 ea,
                 eb,
-                LocalSyncMode::Bidirectional,
+                LocalSyncMode::Bidirectional {
+                    conflict_policy: policy,
+                },
             )?
-            .ignore_permissions(true)
-            .conflict_policy(policy)?,
+            .ignore_permissions(true),
         )
         .await?;
     let initial = analyze(&core, &job.job_id).await?;
@@ -341,8 +390,13 @@ async fn conflict(policy: LocalSyncConflictPolicy) -> TestResult {
             assert_eq!(std::fs::read(a.join("shared.txt"))?, older_larger);
             assert_eq!(std::fs::read(b.join("shared.txt"))?, newer_smaller);
             let read_options = || {
-                LocalSyncWorkflowOptions::new(10, OperationOptions::new(Duration::from_secs(15)))
-                    .page_size(1)
+                LocalSyncWorkflowOptions::new(
+                    10,
+                    OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
+                    ),
+                )
+                .page_size(verysync_sidecar::PageSize::new(1).unwrap())
             };
             let missing = core
                 .client()
@@ -350,7 +404,10 @@ async fn conflict(policy: LocalSyncConflictPolicy) -> TestResult {
                 .resolve_conflict_and_verify(
                     &job.job_id,
                     &preview.id,
-                    &LocalSyncConflictResolution::at_path("absent.txt", LocalSyncConflictSide::A)?,
+                    &LocalSyncConflictResolution::at_path(
+                        &verysync_sidecar::RelativeSubpath::parse("absent.txt")?,
+                        LocalSyncConflictSide::A,
+                    )?,
                     read_options(),
                 )
                 .await?;
@@ -362,7 +419,10 @@ async fn conflict(policy: LocalSyncConflictPolicy) -> TestResult {
                 .resolve_conflict_and_verify(
                     &job.job_id,
                     &preview.id,
-                    &LocalSyncConflictResolution::at_path("shared.txt", LocalSyncConflictSide::A)?,
+                    &LocalSyncConflictResolution::at_path(
+                        &verysync_sidecar::RelativeSubpath::parse("shared.txt")?,
+                        LocalSyncConflictSide::A,
+                    )?,
                     read_options(),
                 )
                 .await?;
@@ -392,7 +452,7 @@ async fn conflict(policy: LocalSyncConflictPolicy) -> TestResult {
                     &job.job_id,
                     &first.id,
                     &LocalSyncConflictResolution::at_path(
-                        "separate.txt",
+                        &verysync_sidecar::RelativeSubpath::parse("separate.txt")?,
                         LocalSyncConflictSide::A,
                     )?,
                     read_options(),

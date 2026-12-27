@@ -60,7 +60,9 @@ async fn native_tracker_registers_and_exposes_controlled_disconnect() -> TestRes
             verysync_sidecar::admin::PreferenceChange::Transport(
                 &TransportPatch::default().tracker(true),
             ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?;
     crate::preferences::assert_completed(&changed);
@@ -184,7 +186,9 @@ async fn native_tracker_registers_and_exposes_controlled_disconnect() -> TestRes
             verysync_sidecar::admin::PreferenceChange::Transport(
                 &TransportPatch::default().tracker(false),
             ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?;
     crate::preferences::assert_completed(&changed);

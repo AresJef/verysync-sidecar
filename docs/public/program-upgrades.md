@@ -47,11 +47,10 @@ application-specific files or migrations separately.
 # async fn install(core: &verysync_sidecar::ManagedInstance,
 #     archive: std::path::PathBuf, target: &verysync_sidecar::OfficialProgram)
 #     -> verysync_sidecar::Result<()> {
-use std::time::Duration;
 use verysync_sidecar::OperationOptions;
 
 let report = core
-    .install_kernel_upgrade(archive, target, OperationOptions::new(Duration::from_secs(45)))
+    .install_kernel_upgrade(verysync_sidecar::LocalAbsolutePath::new(archive)?, target, OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(45)?))
     .await?;
 println!("{report}");
 # Ok(())
@@ -106,14 +105,13 @@ retry reports the state busy.
 # async fn change(core: &mut verysync_sidecar::ManagedInstance,
 #     destination: std::path::PathBuf, next: verysync_sidecar::LocalProgram)
 #     -> verysync_sidecar::Result<()> {
-use std::time::Duration;
 use verysync_sidecar::managed::StateBackupOptions;
-let stopped = core.shutdown(verysync_sidecar::OperationOptions::new(Duration::from_secs(10))).await?.original?;
+let stopped = core.shutdown(verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(10)?)).await?.original?;
 assert!(stopped.tree_stopped && stopped.state_released && !stopped.forced && stopped.code == Some(0));
-let saved = core.backup_state(StateBackupOptions::new(destination)?).await?;
+let saved = core.backup_state(StateBackupOptions::new(verysync_sidecar::LocalAbsolutePath::new(destination)?)?).await?;
 let pin = saved.info().manifest_sha256; // Retain separately in trusted storage.
 let report = core.restart(
-    Some(next), verysync_sidecar::OperationOptions::new(Duration::from_secs(45)),
+    Some(next), verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(45)?),
 ).await?;
 let Some(transition) = &report.transition else {
     eprintln!("{report}");
@@ -192,7 +190,7 @@ review.
 
 ### Inspect cached programs
 
-`ProgramCache::inventory` reads an existing cache. It lists the current
+`ProgramCache::inventory(references, limit).await` takes an `InventoryLimit` and reads an existing cache. It lists the current
 indexed generation, retained generations with verified provenance, and
 unknown directories. It reports measured executable hashes and logical bytes
 where available. You can supply a running observation from a managed handle
@@ -241,7 +239,7 @@ SDK downloader's HTTPS/full-archive-SHA guarantees. Coordinate provider policy
 and network access before calling it.
 
 `upgrades().upload_archive(absolute_archive_path, &official_program, timeout)`
-takes a `Duration` timeout. It verifies the
+takes a `NonZeroTimeout` deadline. It verifies the
 complete fixed catalog size and SHA-256 before making its modifying request,
 then streams from the same open regular file with bounded buffering. No implicit
 download/extraction occurs. Keep the input immutable until the operation ends:
@@ -263,7 +261,7 @@ check. The SDK performs no automatic fallback from a missing provider release.
 
 ## Explicit contained CLI operation
 
-`run_cli_upgrade(KernelUpgradeCommand, Option<&OfficialProgram>, Duration)`
+`run_cli_upgrade(KernelUpgradeCommand, Option<&OfficialProgram>, NonZeroTimeout)`
 requires a normally stopped owner. `Check`, `Provider` and `FromUrl` map to the actual native
 `upgrade --check-only`, `upgrade` and `upgrade --from URL` forms with an explicit
 private `--home`. URLs require HTTP(S), a host and no credentials/fragment.
@@ -320,10 +318,9 @@ configured on the connection.
 
 ```rust,no_run
 # async fn check(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
-use std::time::Duration;
 
 let attempt = client
-    .upgrades().query_provider_once(Duration::from_secs(12))
+    .upgrades().query_provider_once(verysync_sidecar::NonZeroTimeout::from_secs(12)?)
     .await?;
 eprintln!("Upgrade check: {:?}", attempt.receipt.outcome());
 let check = attempt.result?;

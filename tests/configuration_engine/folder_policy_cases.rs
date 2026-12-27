@@ -19,7 +19,15 @@ async fn typed_folder_policies_and_initial_encrypted_registration_preserve_files
     std::fs::write(data.join("sentinel.bin"), b"retained native policy data")?;
     core.client()
         .folders()
-        .create(&CreateFolderOptions::new(id.clone(), TargetPath::local(data.clone())).paused(true))
+        .create(
+            &CreateFolderOptions::new(
+                id.clone(),
+                TargetPath::local(
+                    verysync_sidecar::LocalAbsolutePath::parse(data.clone()).unwrap(),
+                ),
+            )
+            .paused(true),
+        )
         .await?;
     for kind in [
         FolderType::SendOnly,
@@ -91,9 +99,12 @@ async fn typed_folder_policies_and_initial_encrypted_registration_preserve_files
             .admin()
             .change_preferences(
                 verysync_sidecar::admin::PreferenceChange::FolderDefaults(
-                    &FolderDefaultsPatch::default().advanced_configuration(patch)?,
+                    &FolderDefaultsPatch::default().advanced_configuration(patch),
                 ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                ),
             )
             .await?,
     );
@@ -112,7 +123,11 @@ async fn typed_folder_policies_and_initial_encrypted_registration_preserve_files
         .client()
         .folders()
         .create(
-            &CreateFolderOptions::new(future.clone(), TargetPath::local(future_path)).paused(true),
+            &CreateFolderOptions::new(
+                future.clone(),
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(future_path).unwrap()),
+            )
+            .paused(true),
         )
         .await?;
     let inherited = created.advanced_configuration()?;
@@ -126,11 +141,16 @@ async fn typed_folder_policies_and_initial_encrypted_registration_preserve_files
         .client()
         .folders()
         .create(
-            &CreateFolderOptions::new(encrypted.clone(), TargetPath::local(encrypted_path))
-                .paused(true)
-                .advanced_configuration(
-                    FolderAdvancedPatch::default().folder_type(FolderType::ReceiveEncrypted),
-                )?,
+            &CreateFolderOptions::new(
+                encrypted.clone(),
+                TargetPath::local(
+                    verysync_sidecar::LocalAbsolutePath::parse(encrypted_path).unwrap(),
+                ),
+            )
+            .paused(true)
+            .advanced_configuration(
+                FolderAdvancedPatch::default().folder_type(FolderType::ReceiveEncrypted),
+            )?,
         )
         .await?;
     assert_eq!(
@@ -163,7 +183,7 @@ async fn typed_folder_policies_and_initial_encrypted_registration_preserve_files
                     &FolderAdvancedPatch::default().folder_type(kind)
                 )
                 .await,
-            Err(Error::InvalidConfiguration { .. })
+            Err(Error::InvalidInput { .. })
         ));
     }
     crate::lifecycle::restart(&mut core).await?;

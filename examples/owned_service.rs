@@ -32,9 +32,18 @@ fn options(args: &[std::ffi::OsString]) -> Option<ManagedOptions> {
         *byte = u8::from_str_radix(&hash[index * 2..index * 2 + 2], 16).ok()?;
     }
     let endpoint = loopback_endpoint(address.to_str()?)?;
-    let program = LocalProgram::new(program).ok()?.expected_sha256(digest);
+    let program = LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(program).ok()?)
+        .expected_sha256(digest);
     // Defaults require the validated engine version and caller ownership.
-    ManagedOptions::new(program, state, endpoint).ok()
+    ManagedOptions::new(
+        program,
+        verysync_sidecar::LocalAbsolutePath::parse(state).ok()?,
+        verysync_sidecar::managed::ManagedBindTarget::LoopbackHttp {
+            endpoint: verysync_sidecar::managed::LoopbackEndpoint::new(endpoint).ok()?,
+            local_api: verysync_sidecar::managed::HttpLocalApiPolicy::Preserve,
+        },
+    )
+    .ok()
 }
 
 fn clean_exit(exit: &ManagedExit, code: i32) -> bool {
@@ -44,7 +53,12 @@ fn clean_exit(exit: &ManagedExit, code: i32) -> bool {
 // Local failures do not authorize an HTTP shutdown. Terminate only this
 // caller-owned generation and keep cleanup uncertainty separate from the cause.
 async fn abort_owned(instance: &mut ManagedInstance, cause: &'static str) -> HostResult {
-    let cleanup = instance.force_stop(Duration::from_secs(15)).await;
+    let cleanup = instance
+        .force_stop(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15))
+                .map_err(|_| STOP_FAILED)?,
+        )
+        .await;
     if !cleanup.is_ok_and(|exit| exit.tree_stopped && exit.state_released) {
         eprintln!("Owned process cleanup could not be confirmed.");
     }
@@ -72,8 +86,11 @@ async fn serve(options: ManagedOptions) -> HostResult {
         match (failure.dispatch(), failure.cause()) {
             (
                 OperationDispatch::NotDispatched,
-                Error::ProgramRejected {
+                Error::InvalidArtifact {
                     reason: "executable SHA-256 differs",
+                    source: None,
+                    kind: verysync_sidecar::operation::ArtifactKind::Executable,
+                    ..
                 },
             ) => "Program digest mismatch.",
             (OperationDispatch::NotDispatched, Error::IdentityMismatch { .. }) => MISMATCH,
@@ -81,12 +98,14 @@ async fn serve(options: ManagedOptions) -> HostResult {
                 OperationDispatch::NotDispatched,
                 Error::ManagedStateInUse {
                     lock: ManagedStateLock::LibraryLease,
+                    ..
                 },
             ) => "State busy.",
             (
                 OperationDispatch::NotDispatched,
                 Error::ManagedStateInUse {
                     lock: ManagedStateLock::EngineLock,
+                    ..
                 },
             ) => ENGINE_LOCK,
             (OperationDispatch::NotDispatched, _) => "Engine startup failed.",
@@ -112,7 +131,7 @@ async fn serve(options: ManagedOptions) -> HostResult {
                     return abort_owned(&mut instance, INPUT_FAILED).await;
                 }
                 let report = instance
-                    .shutdown(OperationOptions::new(Duration::from_secs(15)))
+                    .shutdown(OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).map_err(|_| STOP_FAILED)?))
                     .await
                     .map_err(|_| STOP_FAILED)?;
                 let exit = report.confirmed_exit().ok_or(STOP_FAILED)?;
@@ -127,7 +146,10 @@ async fn serve(options: ManagedOptions) -> HostResult {
             return Err(UNEXPECTED);
         }
         restarted = true;
-        let options = OperationOptions::new(Duration::from_secs(30));
+        let options = OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30))
+                .map_err(|_| STOP_FAILED)?,
+        );
         let report = instance
             .restart(None, options)
             .await

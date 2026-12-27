@@ -48,7 +48,6 @@ pub enum UpgradeProgramUncertainty {
 /// A later observation of the selected program position. These findings say what
 /// was observed on disk. They do not identify who wrote the file or confirm
 /// another startup, a database migration, or the original response.
-#[derive(Debug)]
 #[non_exhaustive]
 pub struct UpgradeProgramObservation {
     /// The initiating receipt's correlation ID.
@@ -64,6 +63,15 @@ pub struct UpgradeProgramObservation {
     pub comparison: UpgradeProgramMatch,
     /// The underlying local error, when one caused the observation to fail.
     pub source: Option<Error>,
+}
+impl std::fmt::Debug for UpgradeProgramObservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpgradeProgramObservation")
+            .field("original_outcome", &self.original_outcome)
+            .field("observed_at", &self.observed_at)
+            .field("comparison", &self.comparison)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone)]
@@ -81,73 +89,83 @@ pub(crate) struct UpgradeObservationScope {
 /// recorded in the receipt. This only checks the current file. It cannot
 /// recover the original response, attribute the file to the earlier upload,
 /// or establish engine readiness. No program starts and no requests are sent.
+///
+/// # Errors
+///
+/// Returns an error if the managed identity or generation cannot be verified. Inspect the
+/// observation separately before assuming the process has stopped.
 pub async fn observe_current_upgrade_program(
     options: &ManagedOptions,
     receipt: &UpgradeReceipt,
-    timeout: Duration,
+    timeout: crate::NonZeroTimeout,
 ) -> Result<UpgradeProgramObservation> {
-    use UpgradeProgramMatch::Unconfirmed;
-    use UpgradeProgramUncertainty::*;
+    crate::error::at_entry!("observe_current_upgrade_program", async move {
+        let timeout = timeout.as_duration();
+        use UpgradeProgramMatch::Unconfirmed;
+        use UpgradeProgramUncertainty::*;
 
-    let deadline = read_deadline(timeout)?;
-    let mut report = UpgradeProgramObservation {
-        operation_id: receipt.operation_id(),
-        original_outcome: receipt.outcome(),
-        observed_at: SystemTime::now(),
-        current_sha256: None,
-        comparison: Unconfirmed(NoTrustedTarget),
-        source: None,
-    };
-    let (Some(previous), Some(target)) = (
-        receipt.previous_program_sha256(),
-        receipt.target_program_sha256(),
-    ) else {
-        return Ok(report);
-    };
-    if previous == target || receipt.action().is_query() {
-        return Ok(report);
-    }
-    let selected = options.program().path().to_owned();
-    let state = options.state_directory().to_owned();
-    let expected = receipt.device_id().clone();
-    let current = run_read_worker(deadline, move |cancelled| {
-        let guard = state::StoppedProgramObservation::acquire(&state)?;
-        let verify_device = || {
-            let actual = guard.device_id()?;
-            if actual == expected {
-                Ok(())
-            } else {
-                Err(Error::IdentityMismatch {
-                    expected: expected.clone(),
-                    actual,
-                })
-            }
+        let deadline = read_deadline(timeout)?;
+        let mut report = UpgradeProgramObservation {
+            operation_id: receipt.operation_id(),
+            original_outcome: receipt.outcome(),
+            observed_at: SystemTime::now(),
+            current_sha256: None,
+            comparison: Unconfirmed(NoTrustedTarget),
+            source: None,
         };
-        verify_device()?;
-        let scope = UpgradeObservationScope::at_position(&selected, previous, target)?;
-        let current = scope.read_program(&cancelled, deadline)?;
-        verify_device()?;
-        bootstrap::check_active(&cancelled, deadline)?;
-        Ok((current, scope.compare(current)))
+        let (Some(previous), Some(target)) = (
+            receipt.previous_program_sha256(),
+            receipt.target_program_sha256(),
+        ) else {
+            return Ok(report);
+        };
+        if previous == target || receipt.action().is_query() {
+            return Ok(report);
+        }
+        let selected = options.program().path().to_owned();
+        let state = options.state_directory().to_owned();
+        let expected = receipt.device_id().clone();
+        let current = run_read_worker(deadline, move |cancelled| {
+            let guard = state::StoppedProgramObservation::acquire(&state)?;
+            let verify_device = || {
+                let actual = guard.device_id()?;
+                if actual == expected {
+                    Ok(())
+                } else {
+                    Err(Error::IdentityMismatch {
+                        expected: expected.clone(),
+                        actual,
+                        context: crate::error::context!("observe_current_upgrade_program", Verify),
+                    })
+                }
+            };
+            verify_device()?;
+            let scope = UpgradeObservationScope::at_position(&selected, previous, target)?;
+            let current = scope.read_program(&cancelled, deadline)?;
+            verify_device()?;
+            bootstrap::check_active(&cancelled, deadline)?;
+            Ok((current, scope.compare(current)))
+        })
+        .await;
+        match current {
+            Ok((digest, comparison)) => {
+                report.current_sha256 = Some(digest);
+                report.comparison = comparison;
+            }
+            Err(source) => {
+                report.comparison = Unconfirmed(match source {
+                    Error::IdentityMismatch { .. } => OwnerChanged,
+                    Error::ManagedStateInUse { .. } => WriterNotFinished,
+                    Error::Timeout { .. } => TimedOut,
+                    _ => FileUnverified,
+                });
+                report.source = Some(source);
+            }
+        }
+        report.observed_at = SystemTime::now();
+        Ok(report)
     })
-    .await;
-    match current {
-        Ok((digest, comparison)) => {
-            report.current_sha256 = Some(digest);
-            report.comparison = comparison;
-        }
-        Err(source) => {
-            report.comparison = Unconfirmed(match source {
-                Error::IdentityMismatch { .. } => OwnerChanged,
-                Error::ManagedStateInUse { .. } => WriterNotFinished,
-                Error::Timeout { .. } => TimedOut,
-                _ => FileUnverified,
-            });
-            report.source = Some(source);
-        }
-    }
-    report.observed_at = SystemTime::now();
-    Ok(report)
+    .await
 }
 
 impl ManagedInstance {
@@ -168,17 +186,25 @@ impl ManagedInstance {
         let target = fixed_program_digest(target, &self.client().instance().version)?;
         let previous = self.program_info().sha256;
         if previous == target && !accept_current {
-            return Err(Error::InvalidConfiguration {
+            return Err(Error::InvalidInput {
                 reason: "the candidate executable must differ from the previous executable",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!(
+                    "ManagedInstance::observe_upgrade_program",
+                    Validate
+                ),
             });
         }
         let selected = self.selected_program().path().to_owned();
         run_read_worker(deadline, move |cancelled| {
             let scope = UpgradeObservationScope::at_position(&selected, previous, target)?;
             if scope.read_program(&cancelled, deadline)? != previous {
-                return Err(Error::ProgramRejected {
+                return Err(Error::InvalidArtifact {
                     reason:
                         "the selected program differs from the owner's last verified executable",
+                    source: None,
+                    kind: crate::ArtifactKind::Executable,
+                    context: crate::error::context!("observe_current_upgrade_program", Verify),
                 });
             }
             Ok(scope)
@@ -193,13 +219,22 @@ impl ManagedInstance {
     /// No request or process is started. The SDK opens existing private state
     /// and the executable read-only. Coordinate external writers to these
     /// directories, including other applications using the same executable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the managed identity or generation cannot be verified. Inspect the
+    /// observation separately before assuming the process has stopped.
     pub async fn observe_upgrade_program(
         &self,
         receipt: &UpgradeReceipt,
-        timeout: Duration,
+        timeout: crate::NonZeroTimeout,
     ) -> Result<UpgradeProgramObservation> {
-        self.observe_bound_upgrade_program(receipt, timeout, false)
-            .await
+        crate::error::at_entry!("ManagedInstance::observe_upgrade_program", async move {
+            let timeout = timeout.as_duration();
+            self.observe_bound_upgrade_program(receipt, timeout, false)
+                .await
+        })
+        .await
     }
 
     pub(super) async fn observe_bound_upgrade_program(
@@ -255,7 +290,12 @@ impl ManagedInstance {
             let guard = state::StoppedProgramObservation::acquire(&root)?;
             let stopped_digest = cli_program
                 .lock()
-                .map_err(|_| Error::UnmanagedState)?
+                .map_err(|_| Error::UnmanagedState {
+                    context: crate::error::context!(
+                        "ManagedInstance::observe_upgrade_program",
+                        Preflight
+                    ),
+                })?
                 .as_ref()
                 .map_or(scope.previous, |program| program.digest);
             if !guard.matches_generation(generation, stopped_digest)? {
@@ -293,8 +333,10 @@ pub(super) fn read_deadline(timeout: Duration) -> Result<Instant> {
     Instant::now()
         .checked_add(timeout)
         .filter(|_| !timeout.is_zero())
-        .ok_or(Error::InvalidConfiguration {
+        .ok_or(Error::InvalidInput {
             reason: "program observation deadline must be positive and representable",
+            issue: crate::InputIssue::OutOfRange,
+            context: crate::error::context!("ManagedInstance::observe_upgrade_program", Validate),
         })
 }
 
@@ -302,20 +344,30 @@ async fn run_read_worker<T: Send + 'static>(
     deadline: Instant,
     work: impl FnOnce(mpsc::Receiver<()>) -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    tokio::runtime::Handle::try_current().map_err(|_| Error::InvalidConfiguration {
-        reason: "program observation requires a Tokio runtime with timers",
-    })?;
+    crate::error::require_runtime(crate::error::context!(
+        "ManagedInstance::observe_upgrade_program",
+        Preflight
+    ))?;
     let (cancel, cancelled) = mpsc::channel();
-    let task = tokio::task::spawn_blocking(move || work(cancelled));
+    let task = tokio::task::spawn_blocking(super::blocking_work(
+        &const { crate::ErrorLocation::new("ManagedInstance::observe_upgrade_program", None) },
+        move || work(cancelled),
+    ));
     let result = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), task).await;
     drop(cancel);
     match result {
         Ok(Ok(value)) => value,
-        Ok(Err(_)) => Err(Error::ManagedFailure {
-            reason: "program observation worker ended without a result",
+        Ok(Err(source)) => Err(Error::TaskFailed {
+            source: Some(crate::OpaqueError::new(
+                source,
+                crate::ErrorCategory::LocalSystem,
+            )),
+            context: crate::error::context!("ManagedInstance::observe_upgrade_program", Dispatch),
         }),
         Err(_) => Err(Error::Timeout {
             operation: "observe selected upgrade program",
+            source: None,
+            context: crate::error::context!("ManagedInstance::observe_upgrade_program", Receive),
         }),
     }
 }
@@ -340,12 +392,16 @@ fn stamp(file: &fs::File) -> Result<native::FileStamp> {
 
 impl UpgradeObservationScope {
     fn at_position(selected: &Path, previous: [u8; 32], target: [u8; 32]) -> Result<Self> {
-        let parent = selected.parent().ok_or(Error::InvalidConfiguration {
+        let parent = selected.parent().ok_or(Error::InvalidInput {
             reason: "the dedicated executable must have a parent directory",
+            issue: crate::InputIssue::Format,
+            context: crate::error::context!("ManagedInstance::observe_upgrade_program", Validate),
         })?;
         let parent = canonical_position(parent)?;
-        let name = selected.file_name().ok_or(Error::InvalidConfiguration {
+        let name = selected.file_name().ok_or(Error::InvalidInput {
             reason: "the dedicated executable must have a filename",
+            issue: crate::InputIssue::Format,
+            context: crate::error::context!("ManagedInstance::observe_upgrade_program", Validate),
         })?;
         let directory = open_resource(&parent, true)?;
         Ok(Self {
@@ -370,8 +426,14 @@ impl UpgradeObservationScope {
         let scope = self.clone();
         run_read_worker(deadline, move |cancelled| {
             if scope.read_program(&cancelled, deadline)? != scope.previous {
-                return Err(Error::ProgramRejected {
+                return Err(Error::InvalidArtifact {
                     reason: "the selected executable changed before the upgrade could be submitted",
+                    source: None,
+                    kind: crate::ArtifactKind::Executable,
+                    context: crate::error::context!(
+                        "ManagedInstance::observe_upgrade_program",
+                        Verify
+                    ),
                 });
             }
             Ok(())
@@ -389,16 +451,17 @@ impl UpgradeObservationScope {
         deadline: Instant,
         before_verify: impl FnOnce() -> Result<()>,
     ) -> Result<[u8; 32]> {
-        let unstable = || Error::ProgramRejected {
+        let unstable = || Error::InvalidArtifact {
             reason: "the selected program or its containing directory changed during observation",
+            source: None,
+            kind: crate::ArtifactKind::Executable,
+            context: crate::error::context!("ManagedInstance::observe_upgrade_program", Verify),
         };
         let parent = self.position.parent().ok_or_else(unstable)?;
         for ancestor in parent.ancestors() {
             match fs::symlink_metadata(ancestor.join(super::PROGRAM_CACHE_MARKER)) {
                 Ok(_) => {
-                    return Err(Error::ProgramRejected {
-                        reason: "a shared program-cache path cannot be used for owned upgrade observation",
-                    });
+                    return Err(Error::InvalidArtifact { reason: "a shared program-cache path cannot be used for owned upgrade observation", source:None,kind:crate::ArtifactKind::Executable, context:crate::error::context!("ManagedInstance::observe_upgrade_program",Verify) });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
@@ -415,9 +478,12 @@ impl UpgradeObservationScope {
         let mut program = open_resource(&self.position, false)?;
         let before = stamp(&program)?;
         if before.links != 1 || before.bytes == 0 || before.bytes > MAX_PROGRAM_BYTES {
-            return Err(Error::ProgramRejected {
+            return Err(Error::InvalidArtifact {
                 reason:
                     "the selected program must be a single linked regular file of at most 256 MiB",
+                source: None,
+                kind: crate::ArtifactKind::Executable,
+                context: crate::error::context!("ManagedInstance::observe_upgrade_program", Verify),
             });
         }
         let mut hash = Sha256::new();
@@ -489,8 +555,10 @@ fn fixed_program_digest(
             | (Windows, Amd64, "windows", "amd64")
             | (Windows, Arm64, "windows", "arm64")
     );
-    let invalid = || Error::InvalidConfiguration {
+    let invalid = || Error::InvalidInput {
         reason: "no trusted executable digest for this release and owned engine architecture",
+        issue: crate::InputIssue::Format,
+        context: crate::error::context!("ManagedInstance::observe_upgrade_program", Validate),
     };
     if !matches_host || selected.variant() != BuildVariant::Standard {
         return Err(invalid());
@@ -553,21 +621,20 @@ pub(super) mod tests {
     }
 
     pub(crate) fn mirror_spec(program: &OfficialProgram) -> PinnedProgramSpec {
-        PinnedProgramSpec {
-            version: program.version().as_str().into(),
-            target: program.target(),
-            url: format!(
+        PinnedProgramSpec::new(
+            program.version().clone(),
+            program.target(),
+            format!(
                 "https://mirror.example.invalid/releases/{}",
                 program.archive_filename()
             )
             .parse()
             .unwrap(),
-            archive_bytes: program.archive_bytes(),
-            archive_sha256: crate::internal::hex_digest::encode_lower(&program.archive_sha256()),
-            format: program.archive_format(),
-            executable_name: program.executable_name().into(),
-            binary_sha256: None,
-        }
+            program.archive_bytes(),
+            crate::internal::hex_digest::encode_lower(&program.archive_sha256()),
+            program.archive_format(),
+            program.executable_name().into(),
+        )
     }
 
     #[test]
@@ -587,55 +654,64 @@ pub(super) mod tests {
             let program = OfficialProgram::from_pinned_manifest(spec).unwrap();
             fixed_program_digest(&program, &owner)
         };
-        for binary_sha256 in [None, Some(AMD64_DIGEST.into())] {
-            assert_eq!(
-                bind(PinnedProgramSpec {
-                    binary_sha256,
-                    ..mirror.clone()
-                })
-                .unwrap(),
-                expected
-            );
-        }
-
-        let reject = |spec| {
-            assert!(matches!(
-                bind(spec),
-                Err(Error::InvalidConfiguration { .. })
-            ))
-        };
+        assert_eq!(bind(mirror.clone()).unwrap(), expected);
+        assert_eq!(
+            bind(mirror.clone().with_binary_sha256(AMD64_DIGEST.into())).unwrap(),
+            expected
+        );
+        let reject = |spec| assert!(matches!(bind(spec), Err(Error::InvalidInput { .. })));
         let arm = mirror_spec(&linux_program(ProgramArchitecture::Arm64));
-        for binary_sha256 in [
-            None,
-            Some("7134a1d78cc45a47f6eb1455094ccd199b98a36eb05862b2ef95332538127b98".into()),
+        let variant = |bytes, digest: &str, name: &str, format, url| {
+            PinnedProgramSpec::new(
+                mirror.version().clone(),
+                mirror.target(),
+                url,
+                bytes,
+                digest.to_owned(),
+                format,
+                name.to_owned(),
+            )
+        };
+        let wrong = variant(
+            mirror.archive_bytes(),
+            arm.archive_sha256(),
+            mirror.executable_name(),
+            mirror.format(),
+            mirror.url().clone(),
+        );
+        reject(wrong.clone());
+        reject(wrong.with_binary_sha256(
+            "7134a1d78cc45a47f6eb1455094ccd199b98a36eb05862b2ef95332538127b98".into(),
+        ));
+        reject(mirror.clone().with_binary_sha256("00".repeat(32)));
+        reject(variant(
+            mirror.archive_bytes() + 1,
+            mirror.archive_sha256(),
+            mirror.executable_name(),
+            mirror.format(),
+            mirror.url().clone(),
+        ));
+        reject(variant(
+            mirror.archive_bytes(),
+            mirror.archive_sha256(),
+            "other",
+            mirror.format(),
+            mirror.url().clone(),
+        ));
+        for (format, file) in [
+            (mirror.format(), "other.tar.gz"),
+            (crate::releases::ArchiveFormat::Zip, "other.zip"),
         ] {
-            reject(PinnedProgramSpec {
-                archive_sha256: arm.archive_sha256.clone(),
-                binary_sha256,
-                ..mirror.clone()
-            });
+            reject(variant(
+                mirror.archive_bytes(),
+                mirror.archive_sha256(),
+                mirror.executable_name(),
+                format,
+                format!("https://mirror.example.invalid/releases/{file}")
+                    .parse()
+                    .unwrap(),
+            ));
         }
-        reject(PinnedProgramSpec {
-            binary_sha256: Some("00".repeat(32)),
-            ..mirror.clone()
-        });
-        reject(PinnedProgramSpec {
-            archive_bytes: mirror.archive_bytes + 1,
-            ..mirror.clone()
-        });
-        reject(PinnedProgramSpec {
-            executable_name: "other".into(),
-            ..mirror.clone()
-        });
-        reject(PinnedProgramSpec {
-            url: mirror.url.join("other.tar.gz").unwrap(),
-            ..mirror.clone()
-        });
-        reject(PinnedProgramSpec {
-            format: crate::releases::ArchiveFormat::Zip,
-            url: mirror.url.join("other.zip").unwrap(),
-            ..mirror
-        });
     }
 
     #[test]
@@ -658,13 +734,13 @@ pub(super) mod tests {
         assert_eq!(read()?, old);
         let alias = location.join("second-name");
         fs::hard_link(&position, &alias).map_err(map)?;
-        assert!(matches!(read(), Err(Error::ProgramRejected { .. })));
+        assert!(matches!(read(), Err(Error::InvalidArtifact { .. })));
         fs::remove_file(alias).map_err(map)?;
         let archived = root.path().join("original-directory");
         fs::rename(&location, archived).map_err(map)?;
         fs::create_dir(&location).map_err(map)?;
         fs::write(&position, b"original synthetic bytes").map_err(map)?;
-        assert!(matches!(read(), Err(Error::ProgramRejected { .. })));
+        assert!(matches!(read(), Err(Error::InvalidArtifact { .. })));
         Ok(())
     }
     #[test]
@@ -703,9 +779,22 @@ pub(super) mod tests {
             },
         );
         #[cfg(unix)]
-        assert!(matches!(result, Err(Error::ProgramRejected { .. })));
+        assert!(matches!(result, Err(Error::InvalidArtifact { .. })));
         #[cfg(windows)]
         assert_eq!(result?, old);
         Ok(())
     }
+}
+
+#[test]
+fn program_observation_debug_omits_digest() {
+    let observation = UpgradeProgramObservation {
+        operation_id: [0; 16],
+        original_outcome: UpgradeOutcome::Acknowledged,
+        observed_at: SystemTime::UNIX_EPOCH,
+        current_sha256: Some([171; 32]),
+        comparison: UpgradeProgramMatch::Target,
+        source: None,
+    };
+    super::assert_digest_redacted(&observation);
 }

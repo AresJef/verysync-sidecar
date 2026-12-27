@@ -5,7 +5,7 @@ pub mod host_connection;
 use host_connection::{diagnostic, run, status, stop_listener, HostResult, INPUT_FAILED};
 use std::process::ExitCode;
 use tokio::sync::{mpsc, oneshot};
-use verysync_sidecar::sync::{EventOptions, EventStreamItem, EventSubscription};
+use verysync_sidecar::sync::{EventStreamItem, EventStreamPolicy, EventSubscription};
 use verysync_sidecar::{Client, ConnectOptions, Error};
 
 const FAILED: &str = "Event subscription failed.";
@@ -62,16 +62,21 @@ async fn forward(subscription: &mut EventSubscription, view: mpsc::Sender<Update
         let item = subscription.next().await.ok_or(FAILED)?.map_err(|error| {
             // Only terminal stream errors have consumed the SDK retry budget.
             match error {
-                Error::Transport { .. } | Error::Timeout { .. } | Error::EventGenerationChanged => {
-                    "Reconnect budget exhausted."
-                }
+                Error::Transport { .. }
+                | Error::Timeout { .. }
+                | Error::StateChanged {
+                    kind: verysync_sidecar::operation::ChangeKind::Generation,
+                    ..
+                } => "Reconnect budget exhausted.",
                 other => event_error(other),
             }
         })?;
         let summary = match item {
             EventStreamItem::Gap(gap) if gap.previous == processed_cursor => Summary::Gap,
             EventStreamItem::Reconnected { .. } => Summary::Reconnected,
-            EventStreamItem::Event(event) if event.cursor.last_id > processed_cursor.last_id => {
+            EventStreamItem::Event(event)
+                if event.cursor.last_id() > processed_cursor.last_id() =>
+            {
                 Summary::Event
             }
             _ => return Err(FAILED),
@@ -85,7 +90,13 @@ async fn forward(subscription: &mut EventSubscription, view: mpsc::Sender<Update
     }
 }
 
-async fn subscribe(connection: ConnectOptions, options: EventOptions) -> HostResult {
+async fn subscribe(
+    connection: ConnectOptions,
+    (source, policy): (
+        verysync_sidecar::sync::ManagementEventSource,
+        EventStreamPolicy,
+    ),
+) -> HostResult {
     let receiver = stop_listener()?;
     let stop = async {
         receiver
@@ -97,7 +108,8 @@ async fn subscribe(connection: ConnectOptions, options: EventOptions) -> HostRes
     let connect = async {
         let client = Client::connect(connection).await.map_err(event_error)?;
         let subscription = client
-            .subscribe_events(options)
+            .sync()
+            .subscribe_events(source, policy)
             .await
             .map_err(event_error)?;
         Ok::<_, &'static str>((client, subscription))

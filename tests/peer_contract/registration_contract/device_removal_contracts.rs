@@ -45,7 +45,9 @@ async fn explicit_removal_requires_present_disconnected_peer_before_single_delet
             verysync_sidecar::devices::DeviceRemovalMode::DisconnectFirst {
                 timeout: Duration::from_secs(3),
             },
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?;
     assert!(result.configuration_absent && result.remaining_folder_associations.is_empty());
@@ -82,10 +84,13 @@ async fn explicit_removal_rejects_self_and_deadlines_before_writing() -> TestRes
                 verysync_sidecar::devices::DeviceRemovalMode::DisconnectFirst {
                     timeout: Duration::from_secs(1)
                 },
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap()
+                )
             )
             .await,
-        Err(Error::LocalDeviceProtected)
+        Err(Error::LocalDeviceProtected { .. })
     ));
     assert!(matches!(
         client
@@ -95,10 +100,13 @@ async fn explicit_removal_rejects_self_and_deadlines_before_writing() -> TestRes
                 verysync_sidecar::devices::DeviceRemovalMode::DisconnectFirst {
                     timeout: Duration::ZERO
                 },
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap()
+                )
             )
             .await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert!(matches!(
         client
@@ -108,7 +116,10 @@ async fn explicit_removal_rejects_self_and_deadlines_before_writing() -> TestRes
                 verysync_sidecar::devices::DeviceRemovalMode::DisconnectFirst {
                     timeout: Duration::from_nanos(1)
                 },
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap()
+                )
             )
             .await,
         Err(Error::Timeout { .. })
@@ -146,7 +157,9 @@ async fn failure_after_pause_preserves_unknown_outcome_and_does_not_delete_or_re
             verysync_sidecar::devices::DeviceRemovalMode::DisconnectFirst {
                 timeout: Duration::from_secs(3),
             },
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await
         .err()

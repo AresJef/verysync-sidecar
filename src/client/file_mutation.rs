@@ -23,7 +23,6 @@ impl Client {
     ) -> Result<ResourceRelocationReport> {
         use ResourceFileState as File;
         use ResourceRelocationOutcome as Outcome;
-        validate_relocation(source, destination)?;
         let context = options.start()?;
         let parent = destination
             .parent()
@@ -48,12 +47,24 @@ impl Client {
                 before = Some(file);
                 match file {
                     File::Present { .. } => {}
-                    File::Missing => return Err(Error::ResourceNotFound),
+                    File::Missing => {
+                        return Err(Error::ResourceNotFound {
+                            context: crate::error::context!(
+                                "FilesClient::create_resource_directory",
+                                Preflight
+                            ),
+                        })
+                    }
                     File::OtherKind => return Err(rejected("the source is not a regular file")),
                 }
                 let target = self.files().resource_file_state(destination).await?;
                 if conflict == ResourceConflictPolicy::RejectExisting && target != File::Missing {
-                    return Err(Error::ResourceAlreadyExists);
+                    return Err(Error::ResourceAlreadyExists {
+                        context: crate::error::context!(
+                            "FilesClient::create_resource_directory",
+                            Preflight
+                        ),
+                    });
                 }
                 if target == File::OtherKind {
                     return Err(rejected("the destination is not a regular file"));
@@ -67,14 +78,21 @@ impl Client {
                 let preserve = (keep_both && target != File::Missing).then_some(target);
                 self.check_resource_generation(&generation).await?;
                 if Instant::now() >= context.dispatch_deadline() {
-                    return Err(Error::Timeout { operation });
+                    return Err(Error::Timeout {
+                        operation,
+                        source: None,
+                        context: crate::error::context!(
+                            "FilesClient::create_resource_directory",
+                            Receive
+                        ),
+                    });
                 }
                 let request =
                     self.resource_relocation_request(source, destination, conflict, moving)?;
                 admission = Some((generation, names, preserve));
                 let response = self
                     .connection
-                    .send_workflow_write(operation, request, &context, &mut write)
+                    .send_workflow_write(operation, request, &context, &mut write, None)
                     .await?;
                 verify_mutation_ack(operation, response.status, response.body)
             })
@@ -159,7 +177,10 @@ impl Client {
 
     async fn check_resource_generation(&self, generation: &str) -> Result<()> {
         if self.system_status().await?.start_time.as_deref() != Some(generation) {
-            return Err(Error::ConfigurationChanged);
+            return Err(Error::StateChanged {
+                kind: crate::ChangeKind::Configuration,
+                context: crate::error::context!("FilesClient::create_resource_directory", Observe),
+            });
         }
         Ok(())
     }
@@ -171,7 +192,6 @@ impl Client {
         conflict: ResourceConflictPolicy,
         moving: bool,
     ) -> Result<ResourceMutation> {
-        validate_relocation(source, destination)?;
         let operation = if moving {
             "move resource"
         } else {
@@ -182,7 +202,12 @@ impl Client {
         let before = self
             .optional_resource(source)
             .await?
-            .ok_or(Error::ResourceNotFound)?;
+            .ok_or(Error::ResourceNotFound {
+                context: crate::error::context!(
+                    "FilesClient::create_resource_directory",
+                    Preflight
+                ),
+            })?;
         if before.is_dir
             && source.volume == destination.volume
             && destination.components.starts_with(&source.components)
@@ -193,7 +218,12 @@ impl Client {
         }
         let old_target = self.optional_resource(destination).await?;
         if conflict == ResourceConflictPolicy::RejectExisting && old_target.is_some() {
-            return Err(Error::ResourceAlreadyExists);
+            return Err(Error::ResourceAlreadyExists {
+                context: crate::error::context!(
+                    "FilesClient::create_resource_directory",
+                    Preflight
+                ),
+            });
         }
         if conflict == ResourceConflictPolicy::OverwriteAndMerge
             && old_target
@@ -319,13 +349,13 @@ impl Client {
                 "multiple new entries prevent generated-name reconciliation",
             ));
         }
-        parent.clone().child(name.clone())
+        parent.clone().native_child(name.clone())
     }
 
     async fn optional_resource(&self, path: &ResourcePath) -> Result<Option<ResourceInfo>> {
         match self.files().resource_info(path).await {
             Ok(info) => Ok(Some(info)),
-            Err(Error::Http { response }) if response.status() == 404 => Ok(None),
+            Err(Error::Http { response, .. }) if response.status() == 404 => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -339,7 +369,7 @@ impl Client {
         })?;
         let mut names = BTreeSet::new();
         for item in items {
-            path.clone().child(item.name.clone())?;
+            path.clone().native_child(item.name.clone())?;
             if !names.insert(item.name) {
                 return Err(rejected("parent listing contains duplicate names"));
             }
@@ -363,33 +393,55 @@ impl crate::files::FilesClient<'_> {
     /// existing resource before POST and read back an actual directory. The
     /// native operation also creates missing parents. No retry/rollback occurs;
     /// preflights do not lock against external writers.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ResourceAlreadyExists` if the destination is occupied.
+    /// Preflight failures and explicit access refusals can return directly. If dispatch leaves the
+    /// outcome uncertain, keep [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// and check the affected state before retrying.
     pub async fn create_resource_directory(self, path: &ResourcePath) -> Result<ResourceInfo> {
-        nonroot(path)?;
-        let operation = "create resource directory";
-        let _guard = self.0.connection.mutation_lock.lock().await;
-        self.0.system_status().await?;
-        if self.0.optional_resource(path).await?.is_some() {
-            return Err(Error::ResourceAlreadyExists);
-        }
-        let url = resource_directory_url(self.0.resource_url("rest/f/api/resources", path)?);
-        let request = self
-            .0
-            .connection
-            .http
-            .post(url)
-            .header("X-API-Key", self.0.connection.key.header());
-        self.0.resource_mutation_ack(operation, request).await?;
-        let info = self
-            .resource_info(path)
-            .await
-            .map_err(|e| unknown(operation, e))?;
-        if !info.is_dir {
-            return Err(unknown(
-                operation,
-                rejected("created resource is not a directory"),
-            ));
-        }
-        Ok(info)
+        crate::error::at_entry!("FilesClient::create_resource_directory", async move {
+            self.0.validate_mutation_path(
+                path,
+                crate::error::context!(
+                    "FilesClient::create_resource_directory",
+                    Validate,
+                    Some("path")
+                ),
+            )?;
+            let operation = "create resource directory";
+            let _guard = self.0.connection.mutation_lock.lock().await;
+            self.0.system_status().await?;
+            if self.0.optional_resource(path).await?.is_some() {
+                return Err(Error::ResourceAlreadyExists {
+                    context: crate::error::context!(
+                        "FilesClient::create_resource_directory",
+                        Preflight
+                    ),
+                });
+            }
+            let url = resource_directory_url(self.0.resource_url("rest/f/api/resources", path)?);
+            let request = self
+                .0
+                .connection
+                .http
+                .post(url)
+                .header("X-API-Key", self.0.connection.key.header());
+            self.0.resource_mutation_ack(operation, request).await?;
+            let info = self
+                .resource_info(path)
+                .await
+                .map_err(|e| unknown(operation, e))?;
+            if !info.is_dir {
+                return Err(unknown(
+                    operation,
+                    rejected("created resource is not a directory"),
+                ));
+            }
+            Ok(info)
+        })
+        .await
     }
 
     /// Copy one explicit resource. OverwriteAndMerge overwrites matching files
@@ -410,15 +462,33 @@ impl crate::files::FilesClient<'_> {
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// Preflight failures and explicit access refusals can return directly. If dispatch leaves the
+    /// outcome uncertain, keep [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// and check the affected state before retrying.
     pub async fn copy_resource(
         self,
         source: &ResourcePath,
         destination: &ResourcePath,
         conflict: ResourceConflictPolicy,
     ) -> Result<ResourceMutation> {
-        self.0
-            .relocate_resource(source, destination, conflict, false)
-            .await
+        crate::error::at_entry!("FilesClient::copy_resource", async move {
+            self.0.validate_mutation_path(
+                source,
+                crate::error::context!("FilesClient::copy_resource", Validate, Some("source")),
+            )?;
+            self.0.validate_mutation_path(
+                destination,
+                crate::error::context!("FilesClient::copy_resource", Validate, Some("destination")),
+            )?;
+            validate_relocation(source, destination)?;
+            self.0
+                .relocate_resource(source, destination, conflict, false)
+                .await
+        })
+        .await
     }
 
     /// Move/rename one explicit resource, verifying the old logical source is
@@ -426,20 +496,45 @@ impl crate::files::FilesClient<'_> {
     /// children. Distinct logical volume IDs are refused before requests. Within
     /// one mount, native backend behavior applies without an SDK promise of
     /// cross-filesystem atomicity, backend compatibility or rollback.
+    ///
+    /// # Errors
+    ///
+    /// Preflight failures and explicit access refusals can return directly. If dispatch leaves the
+    /// outcome uncertain, keep [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// and check the affected state before retrying.
     pub async fn move_resource(
         self,
         source: &ResourcePath,
         destination: &ResourcePath,
         conflict: ResourceConflictPolicy,
     ) -> Result<ResourceMutation> {
-        self.0
-            .relocate_resource(source, destination, conflict, true)
-            .await
+        crate::error::at_entry!("FilesClient::move_resource", async move {
+            self.0.validate_mutation_path(
+                source,
+                crate::error::context!("FilesClient::move_resource", Validate, Some("source")),
+            )?;
+            self.0.validate_mutation_path(
+                destination,
+                crate::error::context!("FilesClient::move_resource", Validate, Some("destination")),
+            )?;
+            validate_relocation(source, destination)?;
+            self.0
+                .relocate_resource(source, destination, conflict, true)
+                .await
+        })
+        .await
     }
 
     /// Copy one regular file in a native volume and verify whole-file contents
     /// at the destination and the original source. If acknowledgements are
     /// lost, the SDK reads the same paths without sending another copy.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
+    /// original result and subsequent evidence.
+    /// Distinguish preflight failures and explicit refusals from a reported
+    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
     pub async fn copy_file_and_verify(
         self,
         source: &ResourcePath,
@@ -447,13 +542,40 @@ impl crate::files::FilesClient<'_> {
         conflict: ResourceConflictPolicy,
         options: OperationOptions,
     ) -> Result<ResourceRelocationReport> {
-        self.0
-            .relocate_file_and_verify(source, destination, conflict, false, options)
-            .await
+        crate::error::at_entry!("FilesClient::copy_file_and_verify", async move {
+            self.0.validate_mutation_path(
+                source,
+                crate::error::context!(
+                    "FilesClient::copy_file_and_verify",
+                    Validate,
+                    Some("source")
+                ),
+            )?;
+            self.0.validate_mutation_path(
+                destination,
+                crate::error::context!(
+                    "FilesClient::copy_file_and_verify",
+                    Validate,
+                    Some("destination")
+                ),
+            )?;
+            validate_relocation(source, destination)?;
+            self.0
+                .relocate_file_and_verify(source, destination, conflict, false, options)
+                .await
+        })
+        .await
     }
 
     /// Move one regular file and verify the resulting bytes and absence at
     /// the original path. Coordinate other writers when using KeepBoth.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
+    /// original result and subsequent evidence.
+    /// Distinguish preflight failures and explicit refusals from a reported
+    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
     pub async fn move_file_and_verify(
         self,
         source: &ResourcePath,
@@ -461,225 +583,295 @@ impl crate::files::FilesClient<'_> {
         conflict: ResourceConflictPolicy,
         options: OperationOptions,
     ) -> Result<ResourceRelocationReport> {
-        self.0
-            .relocate_file_and_verify(source, destination, conflict, true, options)
-            .await
+        crate::error::at_entry!("FilesClient::move_file_and_verify", async move {
+            self.0.validate_mutation_path(
+                source,
+                crate::error::context!(
+                    "FilesClient::move_file_and_verify",
+                    Validate,
+                    Some("source")
+                ),
+            )?;
+            self.0.validate_mutation_path(
+                destination,
+                crate::error::context!(
+                    "FilesClient::move_file_and_verify",
+                    Validate,
+                    Some("destination")
+                ),
+            )?;
+            validate_relocation(source, destination)?;
+            self.0
+                .relocate_file_and_verify(source, destination, conflict, true, options)
+                .await
+        })
+        .await
     }
 
     /// Delete an explicit file or explicitly recursive directory, then observe
     /// absence. This removes filesystem data; it is not a sync detach or trash
     /// request. The SDK creates no backup and retries/rolls back nothing.
     /// A failure/cancel after DELETE can leave partial irreversible effects.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ResourceNotFound` if the selected resource is missing.
+    /// Preflight failures and explicit access refusals can return directly. If dispatch leaves the
+    /// outcome uncertain, keep [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// and check the affected state before retrying.
     pub async fn delete_resource(
         self,
         path: &ResourcePath,
         scope: ResourceDeleteScope,
     ) -> Result<ResourceRemoval> {
-        nonroot(path)?;
-        let operation = "delete resource";
-        let _guard = self.0.connection.mutation_lock.lock().await;
-        self.0.system_status().await?;
-        let previous = self
-            .0
-            .optional_resource(path)
-            .await?
-            .ok_or(Error::ResourceNotFound)?;
-        if previous.is_dir != (scope == ResourceDeleteScope::RecursiveDirectory) {
-            return Err(rejected(
-                "deletion intent differs from the observed resource kind",
-            ));
-        }
-        let request = self
-            .0
-            .connection
-            .http
-            .delete(self.0.resource_url("rest/f/api/resources", path)?)
-            .header("X-API-Key", self.0.connection.key.header());
-        self.0.resource_mutation_ack(operation, request).await?;
-        if self
-            .0
-            .optional_resource(path)
-            .await
-            .map_err(|e| unknown(operation, e))?
-            .is_some()
-        {
-            return Err(unknown(
-                operation,
-                rejected("deleted resource is still observed"),
-            ));
-        }
-        Ok(ResourceRemoval { previous })
+        crate::error::at_entry!("FilesClient::delete_resource", async move {
+            self.0.validate_mutation_path(
+                path,
+                crate::error::context!("FilesClient::delete_resource", Validate, Some("path")),
+            )?;
+            let operation = "delete resource";
+            let _guard = self.0.connection.mutation_lock.lock().await;
+            self.0.system_status().await?;
+            let previous =
+                self.0
+                    .optional_resource(path)
+                    .await?
+                    .ok_or(Error::ResourceNotFound {
+                        context: crate::error::context!("FilesClient::delete_resource", Preflight),
+                    })?;
+            if previous.is_dir != (scope == ResourceDeleteScope::RecursiveDirectory) {
+                return Err(rejected(
+                    "deletion intent differs from the observed resource kind",
+                ));
+            }
+            let request = self
+                .0
+                .connection
+                .http
+                .delete(self.0.resource_url("rest/f/api/resources", path)?)
+                .header("X-API-Key", self.0.connection.key.header());
+            self.0.resource_mutation_ack(operation, request).await?;
+            if self
+                .0
+                .optional_resource(path)
+                .await
+                .map_err(|e| unknown(operation, e))?
+                .is_some()
+            {
+                return Err(unknown(
+                    operation,
+                    rejected("deleted resource is still observed"),
+                ));
+            }
+            Ok(ResourceRemoval { previous })
+        })
+        .await
     }
 
     /// Ensure absence at one exact resource path with the selected deletion
     /// scope. A native 404 before dispatch completes the state goal without a
     /// DELETE. After an unanswered request, observe the same path without
     /// deleting again. A remaining folder can have lost some of its children.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
+    /// original result and subsequent evidence.
+    /// Distinguish preflight failures and explicit refusals from a reported
+    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
     pub async fn delete_resource_and_verify(
         self,
         path: &ResourcePath,
         scope: ResourceDeleteScope,
         options: OperationOptions,
     ) -> Result<ResourceRemovalReport> {
-        use ResourceRemovalOutcome as Outcome;
-        const DELETE: &str = "delete the selected resource";
-        const VERIFY: &str = "check the selected path after deletion";
-        nonroot(path)?;
-        let context = options.start()?;
-        let url = self.0.resource_url("rest/f/api/resources", path)?;
-        let mut report = ResourceRemovalReport {
-            outcome: Outcome::NotSubmitted,
-            write: Default::default(),
-            original: None,
-            before: None,
-            remaining: None,
-            direct_children_removed: None,
-            observation_error: None,
-        };
-        let mut generation = None;
-        let mut guard = None;
-        let attempted = context
-            .dispatch_write(self.0, &mut guard, DELETE, async {
-                let start = self
-                    .0
-                    .system_status()
-                    .await?
-                    .into_generation()
-                    .ok_or_else(|| rejected("VerySync did not report its start time"))?;
-                report.before = self.0.optional_resource(path).await?;
-                self.0.check_resource_generation(&start).await?;
-                let Some(current) = &report.before else {
-                    report.outcome = Outcome::AlreadyAbsent;
-                    return Ok(());
-                };
-                if current.is_dir != (scope == ResourceDeleteScope::RecursiveDirectory) {
-                    return Err(rejected(
-                        "deletion intent differs from the observed resource kind",
-                    ));
-                }
-                if Instant::now() >= context.dispatch_deadline() {
-                    return Err(Error::Timeout { operation: DELETE });
-                }
-                let request =
-                    self.0
-                        .connection
-                        .authorized_request(reqwest::Method::DELETE, url, None);
-                generation = Some(start);
-                let response = self
-                    .0
-                    .connection
-                    .send_workflow_write(DELETE, request, &context, &mut report.write)
-                    .await?;
-                verify_mutation_ack(DELETE, response.status, response.body)
-            })
-            .await;
-        if report.outcome != Outcome::AlreadyAbsent {
-            report.original = Some(workflow_write_result(DELETE, report.write, attempted));
-        }
-        if report.write.dispatched {
-            report.outcome = if report.write.response_complete
-                && matches!(
-                    report.original,
-                    Some(Err(
-                        Error::Authentication { .. } | Error::AccessDenied { .. }
-                    ))
-                ) {
-                Outcome::Rejected
-            } else {
-                Outcome::Unconfirmed
+        crate::error::at_entry!("FilesClient::delete_resource_and_verify", async move {
+            use ResourceRemovalOutcome as Outcome;
+            const DELETE: &str = "delete the selected resource";
+            const VERIFY: &str = "check the selected path after deletion";
+            self.0.validate_mutation_path(
+                path,
+                crate::error::context!(
+                    "FilesClient::delete_resource_and_verify",
+                    Validate,
+                    Some("path")
+                ),
+            )?;
+            let context = options.start()?;
+            let url = self.0.resource_url("rest/f/api/resources", path)?;
+            let mut report = ResourceRemovalReport {
+                outcome: Outcome::NotSubmitted,
+                write: Default::default(),
+                original: None,
+                before: None,
+                remaining: None,
+                direct_children_removed: None,
+                observation_error: None,
             };
-        }
-        if let Some(generation) = generation.filter(|_| report.outcome == Outcome::Unconfirmed) {
-            let observed = context
-                .verify_write(VERIFY, async {
-                    self.0.check_resource_generation(&generation).await?;
-                    let remaining = self.0.optional_resource(path).await?;
-                    self.0.check_resource_generation(&generation).await?;
-                    Ok(remaining)
+            let mut generation = None;
+            let mut guard = None;
+            let attempted = context
+                .dispatch_write(self.0, &mut guard, DELETE, async {
+                    let start = self
+                        .0
+                        .system_status()
+                        .await?
+                        .into_generation()
+                        .ok_or_else(|| rejected("VerySync did not report its start time"))?;
+                    report.before = self.0.optional_resource(path).await?;
+                    self.0.check_resource_generation(&start).await?;
+                    let Some(current) = &report.before else {
+                        report.outcome = Outcome::AlreadyAbsent;
+                        return Ok(());
+                    };
+                    if current.is_dir != (scope == ResourceDeleteScope::RecursiveDirectory) {
+                        return Err(rejected(
+                            "deletion intent differs from the observed resource kind",
+                        ));
+                    }
+                    if Instant::now() >= context.dispatch_deadline() {
+                        return Err(Error::Timeout {
+                            operation: DELETE,
+                            source: None,
+                            context: crate::error::context!(
+                                "FilesClient::delete_resource_and_verify",
+                                Receive
+                            ),
+                        });
+                    }
+                    let request =
+                        self.0
+                            .connection
+                            .authorized_request(reqwest::Method::DELETE, url, None);
+                    generation = Some(start);
+                    let response = self
+                        .0
+                        .connection
+                        .send_workflow_write(DELETE, request, &context, &mut report.write, None)
+                        .await?;
+                    verify_mutation_ack(DELETE, response.status, response.body)
                 })
                 .await;
-            match observed {
-                Ok(None) => report.outcome = Outcome::ObservedAbsent,
-                Ok(Some(remaining)) => {
-                    report.direct_children_removed = report
-                        .before
-                        .as_ref()
-                        .and_then(|previous| removed_children(previous, &remaining));
-                    report.outcome = if report
-                        .direct_children_removed
-                        .is_some_and(|count| count > 0)
-                    {
-                        Outcome::PartialDirectoryChange
-                    } else {
-                        Outcome::StillPresent
-                    };
-                    report.remaining = Some(remaining);
-                }
-                Err(error) => report.observation_error = Some(error),
+            if report.outcome != Outcome::AlreadyAbsent {
+                report.original = Some(workflow_write_result(DELETE, report.write, attempted));
             }
-        }
-        drop(guard);
-        context.phase(OperationPhase::Finished);
-        Ok(report)
+            if report.write.dispatched {
+                report.outcome = if report.write.response_complete
+                    && matches!(
+                        report.original,
+                        Some(Err(
+                            Error::Authentication { .. } | Error::AccessDenied { .. }
+                        ))
+                    ) {
+                    Outcome::Rejected
+                } else {
+                    Outcome::Unconfirmed
+                };
+            }
+            if let Some(generation) = generation.filter(|_| report.outcome == Outcome::Unconfirmed)
+            {
+                let observed = context
+                    .verify_write(VERIFY, async {
+                        self.0.check_resource_generation(&generation).await?;
+                        let remaining = self.0.optional_resource(path).await?;
+                        self.0.check_resource_generation(&generation).await?;
+                        Ok(remaining)
+                    })
+                    .await;
+                match observed {
+                    Ok(None) => report.outcome = Outcome::ObservedAbsent,
+                    Ok(Some(remaining)) => {
+                        report.direct_children_removed = report
+                            .before
+                            .as_ref()
+                            .and_then(|previous| removed_children(previous, &remaining));
+                        report.outcome = if report
+                            .direct_children_removed
+                            .is_some_and(|count| count > 0)
+                        {
+                            Outcome::PartialDirectoryChange
+                        } else {
+                            Outcome::StillPresent
+                        };
+                        report.remaining = Some(remaining);
+                    }
+                    Err(error) => report.observation_error = Some(error),
+                }
+            }
+            drop(guard);
+            context.phase(OperationPhase::Finished);
+            Ok(report)
+        })
+        .await
     }
 
     /// Destructively edit an existing file with at most 16 MiB of UTF-8 text.
     /// Refuse an absent resource or directory before PUT, then require actual
     /// size and native SHA-256 readback. Cancellation can truncate or remove the
     /// previous file; no backup, retry, transaction or rollback is implied.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ResourceNotFound` if the selected resource is missing.
+    /// Preflight failures and explicit access refusals can return directly. If dispatch leaves the
+    /// outcome uncertain, keep [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// and check the affected state before retrying.
     pub async fn write_resource_text(
         self,
         path: &ResourcePath,
-        text: &str,
+        text: impl Into<String>,
     ) -> Result<ResourceInfo> {
-        nonroot(path)?;
-        if text.len() > 16 * 1024 * 1024 {
-            return Err(rejected("text edit exceeds the explicit 16 MiB bound"));
-        }
-        let operation = "write existing resource text";
-        let _guard = self.0.connection.mutation_lock.lock().await;
-        self.0.system_status().await?;
-        let before = self
-            .0
-            .optional_resource(path)
-            .await?
-            .ok_or(Error::ResourceNotFound)?;
-        if before.is_dir {
-            return Err(rejected("text editing requires an existing file"));
-        }
-        let request = self
-            .0
-            .connection
-            .http
-            .put(self.0.resource_url("rest/f/api/resources", path)?)
-            .header("X-API-Key", self.0.connection.key.header())
-            .header("Content-Type", "text/plain; charset=utf-8")
-            .body(text.to_owned());
-        self.0.resource_mutation_ack(operation, request).await?;
-        let info = self
-            .resource_info(path)
-            .await
-            .map_err(|e| unknown(operation, e))?;
-        let digest = self
-            .resource_checksum(path, crate::ResourceChecksum::Sha256)
-            .await
-            .map_err(|e| unknown(operation, e))?;
-        if info.is_dir
-            || info.size != text.len() as u64
-            || !digest.eq_ignore_ascii_case(&format!("{:x}", Sha256::digest(text.as_bytes())))
-        {
-            return Err(unknown(
-                operation,
-                rejected("edited file metadata or digest differs from requested text"),
-            ));
-        }
-        Ok(info)
+        crate::error::at_entry!("FilesClient::write_resource_text", async move {
+            self.0.validate_mutation_path(
+                path,
+                crate::error::context!("FilesClient::write_resource_text", Validate, Some("path")),
+            )?;
+            let text = bounded_text(text)?;
+            let size = text.len() as u64;
+            let expected = format!("{:x}", Sha256::digest(text.as_bytes()));
+            let operation = "write existing resource text";
+            let _guard = self.0.connection.mutation_lock.lock().await;
+            self.0.system_status().await?;
+            let before = self
+                .0
+                .optional_resource(path)
+                .await?
+                .ok_or(Error::ResourceNotFound {
+                    context: crate::error::context!("FilesClient::write_resource_text", Preflight),
+                })?;
+            if before.is_dir {
+                return Err(rejected("text editing requires an existing file"));
+            }
+            let request = self
+                .0
+                .connection
+                .http
+                .put(self.0.resource_url("rest/f/api/resources", path)?)
+                .header("X-API-Key", self.0.connection.key.header())
+                .header("Content-Type", "text/plain; charset=utf-8")
+                .body(text);
+            self.0.resource_mutation_ack(operation, request).await?;
+            let info = self
+                .resource_info(path)
+                .await
+                .map_err(|e| unknown(operation, e))?;
+            let digest = self
+                .resource_checksum(path, crate::ResourceChecksum::Sha256)
+                .await
+                .map_err(|e| unknown(operation, e))?;
+            if info.is_dir || info.size != size || !digest.eq_ignore_ascii_case(&expected) {
+                return Err(unknown(
+                    operation,
+                    rejected("edited file metadata or digest differs from requested text"),
+                ));
+            }
+            Ok(info)
+        })
+        .await
     }
 }
 
 fn validate_relocation(source: &ResourcePath, destination: &ResourcePath) -> Result<()> {
-    nonroot(source)?;
-    nonroot(destination)?;
     // The native handler resolves both paths within the source mount.
     if source.volume != destination.volume {
         return Err(rejected(
@@ -737,23 +929,72 @@ pub(super) fn verify_mutation_ack(
             operation,
             Error::InvalidResponse {
                 operation,
-                response: ResponseDiagnostic::new(status, body),
+                response: Some(ResponseDiagnostic::new(status, body)),
+                issue: crate::ResponseIssue::Decode,
+                source: None,
+                context: crate::error::context!("FilesClient::write_resource_text", Receive),
             },
         ))
     }
 }
-fn nonroot(path: &ResourcePath) -> Result<()> {
-    if path.components.is_empty() {
-        Err(Error::InvalidPath {
-            reason: "a resource mutation cannot target a volume root",
-        })
-    } else {
-        Ok(())
+impl Client {
+    fn validate_mutation_path(
+        &self,
+        path: &ResourcePath,
+        context: crate::ErrorContext,
+    ) -> Result<()> {
+        if path.components.is_empty() {
+            return Err(Error::invalid_input(
+                "a resource mutation cannot target a volume root",
+                context,
+            ));
+        }
+        self.validate_resource_path(path, context)
     }
 }
 fn rejected(reason: &'static str) -> Error {
-    Error::ResourceMutationRejected { reason }
+    Error::PreconditionFailed {
+        reason,
+        condition: crate::Precondition::TargetResourceKind,
+        context: crate::error::context!("FilesClient::write_resource_text", Preflight),
+    }
 }
 fn unknown(operation: &'static str, error: Error) -> Error {
     mutation_error(operation, true, error)
+}
+
+fn bounded_text(text: impl Into<String>) -> Result<String> {
+    let text = text.into();
+    const LIMIT: usize = 16 * 1024 * 1024;
+    if text.len() > LIMIT {
+        return Err(Error::LimitExceeded {
+            resource: crate::LimitResource::InputBytes,
+            limit: LIMIT,
+            context: crate::error::context!(
+                "FilesClient::write_resource_text",
+                Validate,
+                Some("text")
+            ),
+        });
+    }
+    Ok(text)
+}
+
+#[test]
+fn text_edit_preserves_owned_buffer_and_enforces_byte_limit() -> Result<()> {
+    let mut text = "x".repeat(16 * 1024 * 1024);
+    let original = text.as_ptr();
+    text = bounded_text(text)?;
+    assert_eq!(text.as_ptr(), original);
+    text.push('x');
+    assert!(matches!(
+        bounded_text(text),
+        Err(Error::LimitExceeded {
+            resource: crate::LimitResource::InputBytes,
+            limit: 16_777_216,
+            ..
+        })
+    ));
+    assert_eq!(bounded_text("borrowed")?, "borrowed");
+    Ok(())
 }

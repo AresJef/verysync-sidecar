@@ -39,7 +39,7 @@ async fn native_same_attempt_observes_replacement_after_upload_reply_loss() -> T
         ConnectOptions::new(proxy, key)
             .version_policy(VersionPolicy::AllowUnverified)
             .expected_device_id(identity.clone())
-            .request_timeout(Duration::from_secs(30))?,
+            .request_timeout(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap()),
     )
     .await?;
     receipt_event(
@@ -48,9 +48,9 @@ async fn native_same_attempt_observes_replacement_after_upload_reply_loss() -> T
         serde_json::json!({"old_sha256":hex(old), "target_sha256":hex(target), "owned_device":identity}),
     )?;
     let pending = core.upload_kernel_upgrade(
-        archive,
+        verysync_sidecar::LocalAbsolutePath::parse(archive).unwrap(),
         &asset,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+        verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap()),
     );
     let attempt = tokio::select! {
         result = pending => result?,
@@ -91,9 +91,10 @@ async fn native_same_attempt_observes_replacement_after_upload_reply_loss() -> T
     .await?;
     drop(core);
     let mut updated = ManagedInstance::start(ManagedOptions::new(
-        LocalProgram::new(&program)?.expected_sha256(target),
-        settings.state_directory(),
-        settings.management_endpoint().clone(),
+        LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(&program)?)
+            .expected_sha256(target),
+        verysync_sidecar::LocalAbsolutePath::parse(settings.state_directory()).unwrap(),
+        crate::test_net::managed_bind_target(settings.state_directory(), settings.management_endpoint())?,
     )?)
     .await?;
     assert_eq!(updated.program_info().version, "v2.33.2");
@@ -102,12 +103,12 @@ async fn native_same_attempt_observes_replacement_after_upload_reply_loss() -> T
         .run_cli_upgrade(
             KernelUpgradeCommand::Provider,
             Some(&asset),
-            Duration::from_secs(2),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(2)).unwrap(),
         )
         .await?;
     assert!(matches!(
         equal.result,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert_eq!(equal.receipt.dispatch(), UpgradeDispatch::Preparing);
     assert_eq!(equal.receipt.outcome(), UpgradeOutcome::NotSubmitted);
@@ -118,7 +119,7 @@ async fn native_same_attempt_observes_replacement_after_upload_reply_loss() -> T
     )?;
     let exit = updated
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;

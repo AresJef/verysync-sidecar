@@ -53,7 +53,10 @@ async fn native_general_signed_integer_domains_survive_partial_full_saves_and_re
                 .admin()
                 .change_preferences(
                     verysync_sidecar::admin::PreferenceChange::General(&patch),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap(),
+                    ),
                 )
                 .await?;
             assert!(matches!(receipt.original, Ok(Some(_))));
@@ -156,7 +159,10 @@ async fn native_general_signed_integer_domains_survive_partial_full_saves_and_re
             .admin()
             .change_preferences(
                 verysync_sidecar::admin::PreferenceChange::General(&restore),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                ),
             )
             .await?,
     );

@@ -4,8 +4,8 @@ use crate::managed_fixture;
 use managed_fixture::{options, TestResult};
 use std::time::Duration;
 use verysync_sidecar::{
-    sync::CreateLocalSyncJob, sync::LocalSyncJobPatch, sync::LocalSyncMode, sync::StorageEndpoint,
-    ManagedInstance, TargetPath,
+    sync::CreateLocalSyncJob, sync::LocalSyncJobPatch, sync::LocalSyncMode, ManagedInstance,
+    TargetPath,
 };
 
 #[tokio::test]
@@ -31,16 +31,16 @@ async fn local_sync_business_native_executes_reviewed_preview_and_reads_exact_ru
         let registration = core.client().local_sync().create_job_and_verify(
             &CreateLocalSyncJob::new(
                 "one explicit synthetic preview",
-                StorageEndpoint::local(TargetPath::local(&source))?,
-                StorageEndpoint::local(TargetPath::local(&target))?,
-                LocalSyncMode::MirrorAToB,
+                verysync_sidecar::sync::StorageTarget::new(verysync_sidecar::sync::StorageBackend::Basic(TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap())),1,verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault)?,
+                verysync_sidecar::sync::StorageTarget::new(verysync_sidecar::sync::StorageBackend::Basic(TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&target).unwrap())),1,verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault)?,
+                LocalSyncMode::MirrorAToB { delete_extraneous:false },
             )?.ignore_permissions(true),
-            OperationOptions::new(Duration::from_secs(12)),
+            OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(12)).unwrap()),
         ).await?;
         assert_eq!(registration.outcome, LocalSyncRegistrationOutcome::CurrentMatches, "{registration:?}");
         assert!(registration.write.dispatched && registration.write.response_complete);
         let job = registration.observed.ok_or("the exact native job was not read back")?;
-        let bounds = || LocalSyncWorkflowOptions::new(10, OperationOptions::new(Duration::from_secs(24))).page_size(1);
+        let bounds = || LocalSyncWorkflowOptions::new(10, OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(24)).unwrap())).page_size(verysync_sidecar::PageSize::new(1).unwrap());
         let plan = core.client().local_sync().preview_and_verify(&job.job_id, bounds()).await?;
         assert_eq!(plan.completion(), OperationCompletion::Completed, "{plan:?}");
         assert_eq!(plan.actions.len(), 2);
@@ -126,7 +126,7 @@ async fn local_sync_business_native_executes_reviewed_preview_and_reads_exact_ru
     }.await;
     let exit = core
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(15),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
@@ -153,8 +153,20 @@ async fn public_local_sync_preview_execution_and_registration_changes_preserve_a
     let payload = b"synthetic public Local Sync payload";
     std::fs::write(source.join("nested").join("file %.txt"), payload)?;
     std::fs::write(target.join("keep.bin"), b"target-only sentinel")?;
-    let a = StorageEndpoint::local(TargetPath::local(&source))?;
-    let b = StorageEndpoint::local(TargetPath::local(&target))?;
+    let a = verysync_sidecar::sync::StorageTarget::new(
+        verysync_sidecar::sync::StorageBackend::Basic(TargetPath::local(
+            verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap(),
+        )),
+        1,
+        verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+    )?;
+    let b = verysync_sidecar::sync::StorageTarget::new(
+        verysync_sidecar::sync::StorageBackend::Basic(TargetPath::local(
+            verysync_sidecar::LocalAbsolutePath::parse(&target).unwrap(),
+        )),
+        1,
+        verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+    )?;
     let mut core = ManagedInstance::start(options(&root.join("core"))?).await?;
     let identity = core.client().instance().device_id.clone();
     assert!(core.client().local_sync().health().await?.available);
@@ -170,7 +182,7 @@ async fn public_local_sync_preview_execution_and_registration_changes_preserve_a
     let listing = core
         .client()
         .local_sync()
-        .browse_storage_endpoint(&a, "")
+        .browse_storage_endpoint(&a, &verysync_sidecar::folders::FolderScope::Root)
         .await?;
     assert!(listing
         .entries
@@ -184,10 +196,14 @@ async fn public_local_sync_preview_execution_and_registration_changes_preserve_a
             .create_directory_and_verify(
                 DirectoryTarget::LocalSync {
                     endpoint: &a,
-                    parent: "nested",
-                    name: "created 中文 %",
+                    parent: &verysync_sidecar::folders::FolderScope::Subpath(
+                        verysync_sidecar::RelativeSubpath::parse("nested")?,
+                    ),
+                    name: &verysync_sidecar::files::PathSegment::parse("created 中文 %").unwrap(),
                 },
-                OperationOptions::new(Duration::from_secs(10)),
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+                ),
             )
             .await?;
         assert_eq!(
@@ -204,7 +220,9 @@ async fn public_local_sync_preview_execution_and_registration_changes_preserve_a
         "explicit synthetic job",
         a.clone(),
         b.clone(),
-        LocalSyncMode::MirrorAToB,
+        LocalSyncMode::MirrorAToB {
+            delete_extraneous: false,
+        },
     )?
     .ignore_permissions(true);
     let job = core.client().local_sync().create_job(&options).await?;
@@ -243,7 +261,11 @@ async fn public_local_sync_preview_execution_and_registration_changes_preserve_a
     let actions = core
         .client()
         .local_sync()
-        .preview_actions(&job.job_id, &preview.id, 0, 100)
+        .preview_actions(
+            &job.job_id,
+            &preview.id,
+            verysync_sidecar::sync::OffsetPage::new(0, verysync_sidecar::PageSize::new(100)?)?,
+        )
         .await?;
     assert_eq!(actions.len() as u64, preview.count);
     assert!(actions.iter().any(|action| action.id == 0));
@@ -261,7 +283,7 @@ async fn public_local_sync_preview_execution_and_registration_changes_preserve_a
                 &verysync_sidecar::sync::LocalSyncSelection::all()
             )
             .await,
-        Err(verysync_sidecar::Error::InvalidConfiguration { .. })
+        Err(verysync_sidecar::Error::InvalidInput { .. })
     ));
     assert!(!target.join("nested").exists());
     let run = core
@@ -302,7 +324,11 @@ async fn public_local_sync_preview_execution_and_registration_changes_preserve_a
     let results = core
         .client()
         .local_sync()
-        .run_results(&job.job_id, &run.id, 0, 100)
+        .run_results(
+            &job.job_id,
+            &run.id,
+            verysync_sidecar::sync::OffsetPage::new(0, verysync_sidecar::PageSize::new(100)?)?,
+        )
         .await?;
     assert_eq!(results.len() as u64, preview.count);
     assert!(results
@@ -311,12 +337,12 @@ async fn public_local_sync_preview_execution_and_registration_changes_preserve_a
     let history = core
         .client()
         .local_sync()
-        .history(Some(&job.job_id), 1, 100)
+        .history(Some(&job.job_id), verysync_sidecar::ListPage::new(1, 100)?)
         .await?;
     assert_eq!(history.total, preview.count);
     assert!(history.records.iter().all(|r| r.job_id == job.job_id));
     let original = serde_json::to_value(&job)?;
-    let patch = LocalSyncJobPatch::default().label("renamed explicit job")?;
+    let patch = LocalSyncJobPatch::default().label("renamed explicit job");
     let change = LocalSyncRegistrationChange::Update {
         expected: &job,
         patch: &patch,
@@ -324,7 +350,12 @@ async fn public_local_sync_preview_execution_and_registration_changes_preserve_a
     let updated = core
         .client()
         .local_sync()
-        .change_registration_and_verify(change, OperationOptions::new(Duration::from_secs(15)))
+        .change_registration_and_verify(
+            change,
+            OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
+            ),
+        )
         .await?;
     assert_eq!(
         updated.completion(),
@@ -346,7 +377,9 @@ async fn public_local_sync_preview_execution_and_registration_changes_preserve_a
                 expected: &updated,
                 patch: &patch,
             },
-            OperationOptions::new(Duration::from_secs(15)),
+            OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
+            ),
         )
         .await?;
     assert!(!current.write.dispatched && current.original?.is_none());
@@ -356,10 +389,18 @@ async fn public_local_sync_preview_execution_and_registration_changes_preserve_a
         .local_sync()
         .change_registration_and_verify(
             LocalSyncRegistrationChange::Remove(&job),
-            OperationOptions::new(Duration::from_secs(15)),
+            OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
+            ),
         )
         .await?;
-    assert!(matches!(stale.original, Err(Error::ConfigurationChanged)));
+    assert!(matches!(
+        stale.original,
+        Err(Error::StateChanged {
+            kind: verysync_sidecar::operation::ChangeKind::Configuration,
+            ..
+        })
+    ));
     assert!(!stale.write.dispatched);
     assert_eq!(
         serde_json::to_value(core.client().local_sync().job(&job.job_id).await?)?,
@@ -370,7 +411,7 @@ async fn public_local_sync_preview_execution_and_registration_changes_preserve_a
         .local_sync()
         .update_job(
             &job.job_id,
-            &LocalSyncJobPatch::default().group("explicit group")?,
+            &LocalSyncJobPatch::default().group("explicit group"),
         )
         .await?;
     assert!(grouped.requested_fields_match);
@@ -379,7 +420,7 @@ async fn public_local_sync_preview_execution_and_registration_changes_preserve_a
     let ungrouped = core
         .client()
         .local_sync()
-        .update_job(&job.job_id, &LocalSyncJobPatch::default().group("")?)
+        .update_job(&job.job_id, &LocalSyncJobPatch::default().clear_group())
         .await?;
     assert!(ungrouped.requested_fields_match && ungrouped.configuration.group.is_none());
     expected
@@ -395,7 +436,9 @@ async fn public_local_sync_preview_execution_and_registration_changes_preserve_a
             .local_sync()
             .change_registration_and_verify(
                 LocalSyncRegistrationChange::Remove(&ungrouped.configuration),
-                OperationOptions::new(Duration::from_secs(15)),
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
+                ),
             )
             .await?;
         assert_eq!(result.write.dispatched, dispatch);

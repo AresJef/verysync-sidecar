@@ -60,7 +60,7 @@ async fn gui_session_uses_scoped_csrf_cookies_without_api_keys_and_verifies_logo
     ));
     let requests = server.finish().await?;
     assert_eq!(requests.len(), 9);
-    assert!(requests[0].starts_with("GET /prefix/ "));
+    assert!(requests[0].starts_with("GET /prefix "));
     assert!(requests[1].starts_with("POST /prefix/rest/noauth/auth/password "));
     let body: serde_json::Value = serde_json::from_str(
         requests[1]
@@ -165,6 +165,49 @@ async fn gui_session_redacts_cookie_and_password_echoes_from_version_errors() ->
 }
 
 #[tokio::test]
+async fn key_rotation_deadline_retains_only_pending_patch_headers() -> TestResult {
+    use verysync_sidecar::{admin::ReplacementApiKey, operation::OperationReply, NonZeroTimeout};
+
+    for headers_sent in [true, false] {
+        let replies = vec![linux_version(), identity(), identity(), Reply::status(503)];
+        let (ready, arrived) = tokio::sync::oneshot::channel();
+        let (release, waiting) = tokio::sync::oneshot::channel();
+        let gate = (4, ready, waiting);
+        let server = if headers_sent {
+            ScriptedServer::with_controls(replies, None, Some(gate)).await?
+        } else {
+            ScriptedServer::with_deferred_reply(replies, gate).await?
+        };
+        let options = server
+            .options()?
+            .request_timeout(NonZeroTimeout::from_secs(10)?);
+        let client = Client::connect(options).await?;
+        let rotation = client.admin().rotate_management_api_key(
+            ReplacementApiKey::parse("synthetic-next-management-key")?,
+            NonZeroTimeout::from_secs(1)?,
+        );
+        let (result, observed) = tokio::join!(rotation, arrived);
+        observed?;
+        release.send(()).map_err(|_| "PATCH gate closed")?;
+        let error = result.unwrap_err();
+        assert!(matches!(
+            &error,
+            Error::MutationOutcomeUnknown { source, .. } if matches!(**source, Error::Timeout { .. })
+        ));
+        assert_eq!(error.http_status(), headers_sent.then_some(503));
+        assert_eq!(
+            error.reply(),
+            headers_sent.then_some(OperationReply::HttpHeaders { status: 503 })
+        );
+        let requests = server.finish().await?;
+        assert_eq!(requests.len(), 4);
+        assert!(requests[2].starts_with("GET /prefix/rest/system/status "));
+        assert!(requests[3].starts_with("PATCH /prefix/rest/config/gui "));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn key_rotation_cancel_after_write_releases_lock_and_allows_explicit_recovery() -> TestResult
 {
     use verysync_sidecar::admin::FolderDefaultsPatch;
@@ -179,9 +222,10 @@ async fn key_rotation_cancel_after_write_releases_lock_and_allows_explicit_recov
 generation_status(),generation_status(),Reply::json(serde_json::json!({"configInSync":true})),generation_status()],Some((5,sent))).await?;
     let client = Client::connect(server.options()?).await?;
     {
-        let operation = client
-            .admin()
-            .rotate_api_key(ApiKey::new(NEXT)?, Duration::from_secs(5));
+        let operation = client.admin().rotate_management_api_key(
+            verysync_sidecar::admin::ReplacementApiKey::parse(NEXT)?,
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(5)).unwrap(),
+        );
         tokio::pin!(operation);
         tokio::select! {
             event=received => event?,
@@ -189,9 +233,11 @@ generation_status(),generation_status(),Reply::json(serde_json::json!({"configIn
         }
         let blocked = client
             .admin()
-            .rotate_api_key(
-                ApiKey::new("synthetic-other-management-key")?,
-                Duration::from_millis(50),
+            .rotate_management_api_key(
+                verysync_sidecar::admin::ReplacementApiKey::parse(
+                    "synthetic-other-management-key",
+                )?,
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_millis(50)).unwrap(),
             )
             .await;
         assert!(matches!(blocked, Err(Error::Timeout { .. })));
@@ -208,7 +254,9 @@ generation_status(),generation_status(),Reply::json(serde_json::json!({"configIn
             verysync_sidecar::admin::PreferenceChange::FolderDefaults(
                 &FolderDefaultsPatch::default().paused(true),
             ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            ),
         ),
     )
     .await??;
@@ -256,9 +304,9 @@ async fn key_rotation_new_identity_mismatch_is_unknown_and_never_retried() -> Te
         let client = Client::connect(server.options()?).await?;
         client
             .admin()
-            .rotate_api_key(
-                ApiKey::new("synthetic-next-management-key")?,
-                Duration::from_secs(1),
+            .rotate_management_api_key(
+                verysync_sidecar::admin::ReplacementApiKey::parse("synthetic-next-management-key")?,
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(1)).unwrap(),
             )
             .await
     }
@@ -331,7 +379,10 @@ async fn key_rotation_writes_once_reconciles_unknown_ack_and_preserves_version_p
         let client = Client::connect(options).await?;
         let rotation = client
             .admin()
-            .rotate_api_key(ApiKey::new(NEXT)?, Duration::from_secs(2))
+            .rotate_management_api_key(
+                verysync_sidecar::admin::ReplacementApiKey::parse(NEXT)?,
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(2)).unwrap(),
+            )
             .await?;
         assert_eq!(rotation.write_acknowledged, acknowledged);
         assert!(rotation.requested_key_matches);
@@ -381,14 +432,14 @@ async fn invalid_key_rotation_inputs_send_no_request() -> TestResult {
         ("short", Duration::from_secs(1)),
         ("synthetic-next-management-key", Duration::ZERO),
     ] {
-        let result = client
-            .admin()
-            .rotate_api_key(ApiKey::new(key)?, timeout)
-            .await;
-        assert!(matches!(
-            result,
-            Err(Error::InvalidCredential { .. }) | Err(Error::InvalidConfiguration { .. })
-        ));
+        let result = match (
+            verysync_sidecar::admin::ReplacementApiKey::parse(key),
+            verysync_sidecar::NonZeroTimeout::new(timeout),
+        ) {
+            (Ok(key), Ok(timeout)) => client.admin().rotate_management_api_key(key, timeout).await,
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        };
+        assert!(matches!(result, Err(Error::InvalidInput { .. })));
     }
     assert_eq!(server.finish().await?.len(), 2);
     Ok(())

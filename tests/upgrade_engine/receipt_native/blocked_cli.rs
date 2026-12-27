@@ -8,14 +8,14 @@ async fn stopped_cli_blocked_check_preserves_actual_nonzero_exit_with_no_install
     let original = core.client().instance().device_id.clone();
     let ended = core
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(ended.tree_stopped && ended.state_released && !ended.forced && ended.code == Some(0));
     let before = hash(&settings.state_directory().join("setting.dat"))?;
     let attempt = core
-        .run_cli_upgrade(KernelUpgradeCommand::Check, None, Duration::from_secs(20))
+        .run_cli_upgrade(KernelUpgradeCommand::Check, None, verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(20)).unwrap())
         .await?;
     let exit = attempt.result?;
     assert_eq!(exit.code, Some(1));
@@ -35,7 +35,7 @@ async fn stopped_cli_blocked_check_preserves_actual_nonzero_exit_with_no_install
         before
     );
     let refused = core
-        .run_cli_upgrade(KernelUpgradeCommand::Provider, None, Duration::from_secs(3))
+        .run_cli_upgrade(KernelUpgradeCommand::Provider, None, verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap())
         .await?;
     assert_eq!(refused.receipt.outcome(), UpgradeOutcome::NotSubmitted);
     assert!(matches!(refused.result, Err(Error::ManagedFailure { .. })));
@@ -50,7 +50,7 @@ async fn stopped_cli_blocked_check_preserves_actual_nonzero_exit_with_no_install
     )?;
     core.restart(
         None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(25)),
+        verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(25)).unwrap()),
     )
     .await?
     .transition
@@ -58,7 +58,7 @@ async fn stopped_cli_blocked_check_preserves_actual_nonzero_exit_with_no_install
     assert_eq!(core.client().instance().device_id, original);
     let exit = core
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;

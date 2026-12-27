@@ -4,33 +4,56 @@ pub(crate) mod file_history;
 pub(crate) mod file_mutations;
 pub(crate) mod file_transfers;
 
-use crate::{Error, PathStyle, Result, TargetPath};
+use crate::{Error, PathStyle, RelativeSubpath, Result};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{collections::BTreeMap, fmt};
 
 /// An opaque file-manager mount ID, distinct from a synchronization FolderId.
-#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct ResourceVolumeId(String);
 impl ResourceVolumeId {
     /// Preserve one nonempty bounded mount ID; never accept path separators.
-    pub fn parse(value: impl Into<String>) -> Result<Self> {
-        let value = value.into();
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the identifier is empty, a dot component or contains separators
+    /// or control characters. Returns `LimitExceeded` when input exceeds its size budget.
+    pub fn parse(value: &str) -> Result<Self> {
+        if value.len() > 1024 {
+            return Err(Error::LimitExceeded {
+                resource: crate::LimitResource::IdentifierBytes,
+                limit: 1024,
+                context: crate::error::context!("ResourceVolumeId::parse", Validate, Some("value")),
+            });
+        }
         if value.is_empty()
-            || value.len() > 1024
-            || matches!(value.as_str(), "." | "..")
+            || matches!(value, "." | "..")
             || value
                 .chars()
                 .any(|c| c.is_control() || matches!(c, '/' | '\\'))
         {
-            return Err(Error::InvalidPath {
+            return Err(Error::InvalidInput {
                 reason: "file-manager volume ID must be one bounded non-dot component",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!("ResourceVolumeId::parse", Validate, Some("value")),
             });
         }
-        Ok(Self(value))
+        Ok(Self(value.to_owned()))
     }
     /// Borrow the exact upstream mount identifier.
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+impl std::str::FromStr for ResourceVolumeId {
+    type Err = Error;
+    fn from_str(value: &str) -> Result<Self> {
+        Self::parse(value).map_err(|error| {
+            crate::core::validation_at(
+                error,
+                crate::error::context!("ResourceVolumeId::from_str", Validate, Some("value")),
+            )
+        })
     }
 }
 impl fmt::Debug for ResourceVolumeId {
@@ -40,7 +63,7 @@ impl fmt::Debug for ResourceVolumeId {
 }
 impl<'de> Deserialize<'de> for ResourceVolumeId {
     fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        Self::parse(String::deserialize(d)?)
+        Self::parse(&String::deserialize(d)?)
             .map_err(|_| serde::de::Error::custom("invalid resource volume ID"))
     }
 }
@@ -82,27 +105,54 @@ impl ResourcePath {
             components: Vec::new(),
         }
     }
-    /// Split an explicitly relative target path using its own syntax. Local
-    /// callers can pass TargetPath::local with a native Path/PathBuf. Dot/parent,
-    /// empty and rooted components are refused rather than normalized.
-    pub fn relative(volume: ResourceVolumeId, path: &TargetPath) -> Result<Self> {
-        let style = path.style();
-        let value = path.to_protocol()?;
-        let mut result = Self::root(volume, style);
-        let parts: Vec<_> = match style {
-            PathStyle::Unix => value.split('/').collect(),
-            PathStyle::Windows => value.split(['/', '\\']).collect(),
+    /// Resolve a logical slash-delimited path using the selected target syntax.
+    ///
+    /// # Errors
+    ///
+    /// Returns `LimitExceeded` above 128 components or 4,096 bytes per component. Returns
+    /// `InvalidInput` for a component incompatible with the target syntax.
+    pub fn relative(
+        volume: ResourceVolumeId,
+        style: PathStyle,
+        path: &RelativeSubpath,
+    ) -> Result<Self> {
+        let at_path = |error| {
+            crate::core::validation_at(
+                error,
+                crate::error::context!("ResourcePath::relative", Validate, Some("path")),
+            )
         };
-        for component in parts {
-            result = result.child(component)?;
-        }
-        Ok(result)
+        let logical = crate::selective::logical_target_path(path, style).map_err(at_path)?;
+        logical
+            .split('/')
+            .try_fold(Self::root(volume, style), |parent, component| {
+                parent.native_child(component).map_err(at_path)
+            })
     }
     /// Append exactly one native target filename, preserving percent/Unicode
     /// characters. Windows separators, drive/stream syntax and invalid native
     /// filename characters are refused on Windows targets only.
-    pub fn child(mut self, name: impl Into<String>) -> Result<Self> {
+    ///
+    /// # Errors
+    ///
+    /// Returns `LimitExceeded` above 128 components or 4,096 bytes per component.
+    pub fn child(self, name: &PathSegment) -> Result<Self> {
+        self.native_child(name.as_str())
+    }
+    pub(crate) fn native_child(mut self, name: impl Into<String>) -> Result<Self> {
         let name = name.into();
+        if name.len() > 4096 || self.components.len() >= 128 {
+            let (resource, limit) = if name.len() > 4096 {
+                (crate::LimitResource::PathBytes, 4096)
+            } else {
+                (crate::LimitResource::InputItems, 128)
+            };
+            return Err(Error::LimitExceeded {
+                resource,
+                limit,
+                context: crate::error::context!("ResourcePath::child", Validate, Some("name")),
+            });
+        }
         let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
         let reserved_windows = matches!(
             stem.as_str(),
@@ -111,7 +161,17 @@ impl ResourcePath {
             stem.strip_prefix(prefix).is_some_and(|tail| {
                 matches!(
                     tail,
-                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                    "1" | "2"
+                        | "3"
+                        | "4"
+                        | "5"
+                        | "6"
+                        | "7"
+                        | "8"
+                        | "9"
+                        | "\u{b9}"
+                        | "\u{b2}"
+                        | "\u{b3}"
                 )
             })
         });
@@ -125,11 +185,11 @@ impl ResourcePath {
             || name.contains('/')
             || name.contains('\0')
             || invalid_windows
-            || self.components.len() >= 128
-            || name.len() > 4096
         {
-            return Err(Error::InvalidPath {
+            return Err(Error::InvalidInput {
                 reason: "resource path requires bounded non-dot target filename components",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!("ResourcePath::child", Validate, Some("name")),
             });
         }
         self.components.push(name);
@@ -211,7 +271,7 @@ impl fmt::Debug for ResourceInfo {
 }
 
 /// A file-content observation for a selected native resource.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ResourceFileState {
@@ -226,6 +286,18 @@ pub enum ResourceFileState {
     Missing,
     /// A resource of a different kind occupied the path.
     OtherKind,
+}
+impl std::fmt::Debug for ResourceFileState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Present { bytes, .. } => f
+                .debug_struct("Present")
+                .field("bytes", bytes)
+                .finish_non_exhaustive(),
+            Self::Missing => f.write_str("Missing"),
+            Self::OtherKind => f.write_str("OtherKind"),
+        }
+    }
 }
 
 /// Explicit native checksum request; MD5/SHA-1 are compatibility checksums, not
@@ -287,6 +359,7 @@ impl fmt::Debug for ResourcePreview {
 
 pub use crate::directory_creation::DirectoryCreationReport;
 pub use crate::directory_creation::DirectoryTarget;
+pub use crate::directory_creation::PathSegment;
 pub use crate::file_history::ArchivedFileVersion;
 pub use crate::file_history::AuditHistoryPage;
 pub use crate::file_history::AuditHistoryResetOutcome;
@@ -307,9 +380,9 @@ pub use crate::file_history::RestoreFileObservation;
 pub use crate::file_history::VerifiedRestoreReport;
 pub use crate::file_history::VerifiedRestoreSelection;
 pub use crate::file_history::VersionArchiveLocation;
-pub use crate::file_history::VersionedDirectory;
 pub use crate::file_history::VersioningChangeReport;
 pub use crate::file_history::VersioningTarget;
+pub use crate::file_history::{ArchiveRemoteUri, AuditHistoryPolicy};
 pub use crate::file_mutations::ResourceConflictPolicy;
 pub use crate::file_mutations::ResourceDeleteScope;
 pub use crate::file_mutations::ResourceMutation;
@@ -324,14 +397,46 @@ pub use crate::file_transfers::ResourceDownload;
 pub use crate::file_transfers::ResourceTransferOptions;
 pub use crate::file_transfers::ResourceUpload;
 pub use crate::file_transfers::ResourceUploadConflict;
-pub use crate::file_transfers::VerifiedDownloadOptions;
 pub use crate::file_transfers::VerifiedDownloadReport;
 pub use crate::file_transfers::VerifiedUploadOutcome;
 pub use crate::file_transfers::VerifiedUploadReport;
-pub use crate::managed::{
-    discard_download_checkpoint, DownloadCheckpoint, DownloadCheckpointRejection,
-};
+pub use crate::file_transfers::{ResumableDownloadOptions, VerifiedDownloadOptions};
+pub use crate::file_transfers::{StagingAutoCleanup, StagingQuota};
+pub use crate::managed::{discard_download_checkpoint, DownloadCheckpoint};
+
+crate::internal::redact::private_debug!(FilesClient<'_>);
 
 /// Borrowed files operations sharing the connection and mutation lock.
 #[derive(Clone, Copy)]
 pub struct FilesClient<'a>(pub(crate) &'a crate::Client);
+
+#[test]
+fn relative_paths_report_target_rejections_at_the_public_path() -> Result<()> {
+    let volume: ResourceVolumeId = "volume".parse()?;
+    for name in [r"a\b", "NUL"] {
+        let path = RelativeSubpath::parse(name)?;
+        let error = ResourcePath::relative(volume.clone(), PathStyle::Windows, &path).unwrap_err();
+        assert!(matches!(
+            error,
+            Error::InvalidInput {
+                issue: crate::InputIssue::Format,
+                ..
+            }
+        ));
+        assert_eq!(error.location().entry(), "ResourcePath::relative");
+        assert_eq!(error.location().parameter(), Some("path"));
+    }
+    let path = RelativeSubpath::parse(&["a"; 129].join("/"))?;
+    let error = ResourcePath::relative(volume, PathStyle::Unix, &path).unwrap_err();
+    assert!(matches!(
+        error,
+        Error::LimitExceeded {
+            resource: crate::LimitResource::InputItems,
+            limit: 128,
+            ..
+        }
+    ));
+    assert_eq!(error.location().entry(), "ResourcePath::relative");
+    assert_eq!(error.location().parameter(), Some("path"));
+    Ok(())
+}

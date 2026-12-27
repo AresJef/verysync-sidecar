@@ -10,9 +10,9 @@ use std::{
 };
 use verysync_sidecar::{
     sync::CreateLocalSyncJob, sync::LocalSyncActionRange, sync::LocalSyncMode,
-    sync::LocalSyncRunReceipt, sync::LocalSyncSelection, sync::LocalSyncWorkflowOptions,
-    sync::StorageEndpoint, ApiKey, Client, ConnectOptions, DeviceId, ManagementEndpoint,
-    OperationCompletion, OperationOptions, TargetPath,
+    sync::LocalSyncRunReceipt, sync::LocalSyncSelection, sync::LocalSyncWorkflowOptions, ApiKey,
+    Client, ConnectOptions, DeviceId, ManagementEndpoint, OperationCompletion, OperationOptions,
+    TargetPath,
 };
 
 const USAGE: &str = "Usage: first_delivery <copy|observe> LOOPBACK_URL DEVICE_ID PRIVATE_WORKSPACE";
@@ -73,7 +73,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let receipt = LocalSyncRunReceipt::decode(&bytes)?;
         let report = client
             .local_sync()
-            .observe_execution(&receipt, workflow())
+            .observe_execution(&receipt, workflow()?)
             .await?;
         println!("Read the original run from its saved receipt.");
         report
@@ -93,12 +93,28 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .create_job_and_verify(
                 &CreateLocalSyncJob::new(
                     "First synthetic delivery",
-                    StorageEndpoint::local(TargetPath::local(source))?,
-                    StorageEndpoint::local(TargetPath::local(&received))?,
-                    LocalSyncMode::MirrorAToB,
+                    verysync_sidecar::sync::StorageTarget::new(
+                        verysync_sidecar::sync::StorageBackend::Basic(TargetPath::local(
+                            verysync_sidecar::LocalAbsolutePath::parse(source)?,
+                        )),
+                        1,
+                        verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+                    )?,
+                    verysync_sidecar::sync::StorageTarget::new(
+                        verysync_sidecar::sync::StorageBackend::Basic(TargetPath::local(
+                            verysync_sidecar::LocalAbsolutePath::parse(&received)?,
+                        )),
+                        1,
+                        verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+                    )?,
+                    LocalSyncMode::MirrorAToB {
+                        delete_extraneous: false,
+                    },
                 )?
                 .ignore_permissions(true),
-                OperationOptions::new(Duration::from_secs(20)),
+                OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(
+                    20,
+                ))?),
             )
             .await?;
         let job = registration
@@ -106,7 +122,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .ok_or("The new Local Sync job could not be read back.")?;
         let preview = client
             .local_sync()
-            .preview_and_verify(&job.job_id, workflow())
+            .preview_and_verify(&job.job_id, workflow()?)
             .await?;
         if preview.completion() != OperationCompletion::Completed
             || received.join(SELECTED).exists()
@@ -136,7 +152,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             LocalSyncSelection::including(vec![LocalSyncActionRange::single(action.id)])?;
         let report = client
             .local_sync()
-            .execute_preview(&job.job_id, preview_id, &selection, workflow())
+            .execute_preview(&job.job_id, preview_id, &selection, workflow()?)
             .await?;
         if let Some(receipt) = &report.receipt {
             save_receipt(&receipt_path, receipt)?;
@@ -155,8 +171,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     verify_files(workspace)
 }
 
-fn workflow() -> LocalSyncWorkflowOptions {
-    LocalSyncWorkflowOptions::new(10, OperationOptions::new(Duration::from_secs(30)))
+fn workflow() -> verysync_sidecar::Result<LocalSyncWorkflowOptions> {
+    Ok(LocalSyncWorkflowOptions::new(
+        10,
+        OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(
+            30,
+        ))?),
+    ))
 }
 
 fn save_receipt(

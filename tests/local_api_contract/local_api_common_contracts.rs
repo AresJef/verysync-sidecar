@@ -16,13 +16,13 @@ async fn local_history_preserves_signed_native_timestamps_missing_fields_and_pri
     replies.push(Reply::json(serde_json::json!({"error":null,"total":9,"data":[{"idx":3,"modified":-1,"event_time":0,"action":"future-action","name":KEY,"device_name":KEY,"future":KEY}]})));
     let server = ScriptedServer::start(replies).await?;
     let client = LocalApiClient::connect(options(&server)?).await?;
-    let filter = LocalApiHistoryFilter {
-        name: Some("a &b".into()),
-        folder: Some(FolderId::parse("selected")?),
-        start: Some("2026-11-15T20:00:00+08:00".into()),
-        end: Some("2026-11-16T20:00:00+08:00".into()),
-        ..Default::default()
-    };
+    let filter = LocalApiHistoryFilter::new(
+        Some("a &b".into()),
+        Some(FolderId::parse("selected")?),
+        None,
+        Some("2026-11-15T20:00:00+08:00".into()),
+        Some("2026-11-16T20:00:00+08:00".into()),
+    )?;
     let page = client
         .folder_history(ListPage::new(2, 20)?, &filter)
         .await?;
@@ -96,26 +96,24 @@ async fn local_history_backend_errors_and_malformed_pages_are_not_empty_successe
 #[tokio::test]
 async fn local_history_invalid_filters_stop_before_any_query() -> TestResult {
     let server = ScriptedServer::start(vec![linux_version(), identity()]).await?;
-    let client = LocalApiClient::connect(options(&server)?).await?;
-    for filter in [
-        LocalApiHistoryFilter {
-            start: Some("not-a-time".into()),
-            ..Default::default()
-        },
-        LocalApiHistoryFilter {
-            start: Some("2026-11-16T00:00:00Z".into()),
-            end: Some("2026-11-15T00:00:00Z".into()),
-            ..Default::default()
-        },
-        LocalApiHistoryFilter {
-            name: Some("invalid\nfilter".into()),
-            ..Default::default()
-        },
-    ] {
-        assert!(matches!(
-            client.folder_history(ListPage::new(1, 10)?, &filter).await,
-            Err(Error::InvalidConfiguration { .. })
-        ));
+    let _client = LocalApiClient::connect(options(&server)?).await?;
+    for (parameter, filter) in ["start", "end", "name", "action"].into_iter().zip([
+        LocalApiHistoryFilter::new(None, None, None, Some("not-a-time".into()), None),
+        LocalApiHistoryFilter::new(
+            None,
+            None,
+            None,
+            Some("2026-11-16T00:00:00Z".into()),
+            Some("2026-11-15T00:00:00Z".into()),
+        ),
+        LocalApiHistoryFilter::new(Some("invalid\nfilter".into()), None, None, None, None),
+        LocalApiHistoryFilter::new(None, None, Some("bad\n".into()), None, None),
+    ]) {
+        let error = filter.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert_eq!(error.location().entry(), "LocalApiHistoryFilter::new");
+        assert_eq!(error.location().parameter(), Some(parameter));
+        assert_eq!(error.location().field(), None);
     }
     assert_eq!(server.finish().await?.len(), 2);
     Ok(())
@@ -139,7 +137,7 @@ async fn local_secret_validation_reuses_typed_keys_preserves_native_error_object
     assert!(share.read_write_key().is_none());
     let error = client.validate_share_key(&key).await.unwrap_err();
     match error {
-        Error::ShareKeyRejected { response } => assert_eq!(
+        Error::ShareKeyRejected { response, .. } => assert_eq!(
             serde_json::from_slice::<serde_json::Value>(response.body_bytes())?["error"],
             serde_json::json!({})
         ),

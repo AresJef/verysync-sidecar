@@ -21,7 +21,7 @@ readback leaves `completion()` unconfirmed. Inspect `observation_error`.
 use verysync_sidecar::network::TransportPatch;
 let changed = client.admin().change_preferences(verysync_sidecar::admin::PreferenceChange::Transport(&TransportPatch::default()
         .tracker(false).udp(false).nat_mapping(false)
-        .relay_client(false).tcp_punching(false)), verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))).await?;
+        .relay_client(false).tcp_punching(false)), verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(30)?)).await?;
 assert!(changed.completion().eq(&verysync_sidecar::OperationCompletion::Completed));
 let status = client.network().transport_status().await?;
 # let _ = status;

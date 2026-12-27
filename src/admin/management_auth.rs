@@ -47,8 +47,17 @@ pub struct GuiAuthenticationConfig {
 }
 impl GuiAuthenticationConfig {
     /// Explicitly obtain the reported management credential as a redacted value.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the reported key cannot be used as an API key.
     pub fn api_key(&self) -> Result<ApiKey> {
-        ApiKey::new(&self.key)
+        ApiKey::new(&self.key).map_err(|error| {
+            crate::core::validation_at(
+                error,
+                crate::error::context!("GuiAuthenticationConfig::api_key", Validate),
+            )
+        })
     }
     /// Whether the native configuration contains a password value.
     /// This does not verify a supplied password or an LDAP authentication result.

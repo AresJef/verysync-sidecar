@@ -4,7 +4,7 @@ use super::{workflow_write_result, Client};
 use crate::internal::retry::{FirstRead, ReadRetryExecutor};
 use crate::{
     Error, OperationOptions, OperationPhase, PreferenceChange, PreferenceReadback,
-    PreferenceReport, PreferenceRuntime, ResponseDiagnostic, Result,
+    PreferenceReport, PreferenceRuntime, Result,
 };
 use reqwest::Method;
 use serde::{de::DeserializeOwned, Serialize};
@@ -147,12 +147,23 @@ impl crate::admin::AdminClient<'_> {
     /// GUI readback alone can retry once after 200 ms on a transient reload
     /// failure within the operation deadline. Disable that default with
     /// [OperationOptions::without_read_retry].
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
+    /// original result and subsequent evidence.
+    /// Distinguish preflight failures and explicit refusals from a reported
+    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
     pub async fn change_preferences(
         self,
         change: PreferenceChange<'_>,
         options: OperationOptions,
     ) -> Result<PreferenceReport> {
-        Box::pin(self.apply_preferences(change, options)).await
+        Box::pin(crate::error::at_entry!(
+            "AdminClient::change_preferences",
+            self.apply_preferences(change, options)
+        ))
+        .await
     }
 
     async fn apply_preferences(
@@ -163,13 +174,24 @@ impl crate::admin::AdminClient<'_> {
         const WRITE: &str = "change selected native preferences";
 
         let style = self.0.folder_path_style()?;
-        let (section, body) = encode_change(change, style)?;
-        let fields =
-            body.as_object()
-                .filter(|m| !m.is_empty())
-                .ok_or(Error::InvalidConfiguration {
-                    reason: "select at least one preference to change",
-                })?;
+        let (section, body) = encode_change(change, style).map_err(|error| {
+            crate::core::validation_at(
+                error,
+                crate::error::context!("AdminClient::change_preferences", Validate, Some("change")),
+            )
+        })?;
+        let fields = body
+            .as_object()
+            .filter(|m| !m.is_empty())
+            .ok_or(Error::InvalidInput {
+                reason: "select at least one preference to change",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!(
+                    "AdminClient::change_preferences",
+                    Validate,
+                    Some("change")
+                ),
+            })?;
         let route = section.route();
         let url = self.0.connection.management_url(route, &[])?;
         let context = options.start()?;
@@ -180,8 +202,12 @@ impl crate::admin::AdminClient<'_> {
         let attempted = boxed_phase(|| {
             context.dispatch_write(self.0, &mut guard, WRITE, async {
                 let generation = self.0.system_status().await?.into_generation().ok_or(
-                    Error::InvalidConfiguration {
-                        reason: "the selected instance did not report its start time",
+                    Error::InvalidResponse {
+                        issue: crate::ResponseIssue::MissingGeneration,
+                        response: None,
+                        source: None,
+                        operation: "read engine generation",
+                        context: crate::error::context!("AdminClient::change_preferences", Receive),
                     },
                 )?;
                 let current: Value = self.0.connection.get_json(READ, route).await?;
@@ -193,7 +219,11 @@ impl crate::admin::AdminClient<'_> {
                     return Ok(None);
                 }
                 if Instant::now() >= context.dispatch_deadline() {
-                    return Err(Error::Timeout { operation: WRITE });
+                    return Err(Error::Timeout {
+                        operation: WRITE,
+                        source: None,
+                        context: crate::error::context!("AdminClient::change_preferences", Receive),
+                    });
                 }
                 chosen = Some(generation);
                 let request = self
@@ -203,9 +233,9 @@ impl crate::admin::AdminClient<'_> {
                 let reply = self
                     .0
                     .connection
-                    .send_workflow_write(WRITE, request, &context, &mut write)
+                    .send_workflow_write(WRITE, request, &context, &mut write, Some(&body))
                     .await?;
-                Ok(Some(ResponseDiagnostic::new(reply.status, reply.body)))
+                Ok(Some(crate::ResponseReceipt::new(reply.status, reply.body)))
             })
         })
         .await;
@@ -349,18 +379,18 @@ fn encode_change(
         PreferenceChange::FolderDefaults(patch) => {
             (Section::FolderDefaults, encode(patch, patch.validate())?)
         }
-        PreferenceChange::DeviceDefaults(patch) => (
-            Section::DeviceDefaults,
-            encode(patch, patch.validate(true))?,
-        ),
+        PreferenceChange::DeviceDefaults(patch) => {
+            (Section::DeviceDefaults, encode(patch, patch.validate())?)
+        }
         PreferenceChange::Ldap(patch) => (Section::Ldap, encode(patch, patch.validate())?),
         PreferenceChange::Network(patch) => (Section::Network, encode(patch, patch.validate())?),
         PreferenceChange::Transport(patch) => {
             (Section::Transport, encode(patch, patch.validate())?)
         }
-        PreferenceChange::Bandwidth(patch) => {
-            (Section::Bandwidth, encode(patch, patch.validate())?)
-        }
+        PreferenceChange::Bandwidth(patch) => (
+            Section::Bandwidth,
+            encode(patch, patch.validate_for_write())?,
+        ),
         PreferenceChange::RelayServer(patch) => {
             (Section::RelayServer, encode(patch, patch.validate())?)
         }
@@ -369,14 +399,25 @@ fn encode_change(
 
 fn encode(patch: &impl Serialize, validation: Result<()>) -> Result<Value> {
     validation?;
-    serde_json::to_value(patch).map_err(|_| Error::InvalidConfiguration {
-        reason: "selected preferences cannot be encoded",
+    serde_json::to_value(patch).map_err(|source| crate::Error::EncodingFailed {
+        source: crate::OpaqueError::new(source, crate::ErrorCategory::LocalSystem),
+        context: crate::error::context!(
+            "AdminClient::change_preferences",
+            Validate,
+            Some("change")
+        ),
     })
 }
 
 fn decode<T: DeserializeOwned>(value: Value) -> Result<T> {
-    serde_json::from_value(value).map_err(|_| Error::InvalidConfiguration {
+    serde_json::from_value(value).map_err(|_| Error::InvalidInput {
         reason: "selected preferences do not match the native schema",
+        issue: crate::InputIssue::Format,
+        context: crate::error::context!(
+            "AdminClient::change_preferences",
+            Validate,
+            Some("change")
+        ),
     })
 }
 

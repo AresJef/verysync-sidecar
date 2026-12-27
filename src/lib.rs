@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 //! Asynchronous management of the official VerySync program.
 //!
 //! Connect to an official VerySync instance to read its status or change its
@@ -36,7 +38,9 @@
 //! [local_api] for the alternate protocol, [capabilities] for supported actions
 //! and [raw] for explicit low-level requests.
 //!
-//! Read the [0.1 to 0.2 migration guide](https://github.com/AresJef/verysync-sidecar/blob/main/docs/public/migration-0.1-to-0.2.md).
+//! Read the [0.1 to 0.2 migration guide](https://github.com/AresJef/verysync-sidecar/blob/main/docs/public/migration-0.1-to-0.2.md),
+//! the [0.2 to 0.3 migration guide](https://github.com/AresJef/verysync-sidecar/blob/main/docs/public/migration-0.2-to-0.3.md)
+//! and the [error handling guide](https://github.com/AresJef/verysync-sidecar/blob/main/docs/public/error-handling.md).
 
 // Linux MIPS uses the reverse of the generic Linux stream/datagram values.
 // An incorrect libc architecture selection otherwise becomes a runtime
@@ -77,18 +81,19 @@ use managed::{upgrade_receipt, upgrades};
 use network::{relay, remote_management, transports};
 use sync::{events, local_sync, local_sync_events, local_sync_workflows, sync_observation};
 
-pub use crate::managed::{
-    discard_download_checkpoint, DownloadCheckpoint, DownloadCheckpointRejection,
-};
+pub use crate::managed::{discard_download_checkpoint, DownloadCheckpoint};
 pub use auth::{ApiKey, DeviceId};
 pub use client::local_api;
 pub use client::{
     Client, ConnectOptions, EngineVersion, InstanceInfo, VersionCompatibility, VersionPolicy,
 };
-pub use core::{capabilities, raw};
+pub use core::{
+    capabilities, raw, ByteLimit, ListPage, LocalAbsolutePath, NonZeroPort, NonZeroTimeout,
+    PageSize, RelativeSubpath, ResponseLimit,
+};
 pub use endpoint::{EndpointKind, ManagementEndpoint};
 pub use engine_source::LocalProgram;
-pub use error::{Error, Result};
+pub use error::{Error, ErrorCategory, Result};
 #[cfg(feature = "download")]
 pub use managed::DownloadOptions;
 #[cfg(feature = "download")]
@@ -102,13 +107,6 @@ pub use releases::{OfficialProgram, PinnedVersion, ProgramTarget};
 pub use status::FolderId;
 /// Operation budgets, observations, approval, and durable evidence.
 pub mod operation {
-    /// Persist an owned checkpoint before a control operation proceeds.
-    pub type CheckpointSink<'a> = &'a mut (dyn FnMut(
-        ControlOperationReceipt,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + 'a>,
-    > + Send);
-
     pub use crate::client::ControlIdentityObservation;
     pub use crate::client::SettingsChange;
     pub use crate::client::SettingsCommit;
@@ -138,7 +136,13 @@ pub mod operation {
     pub use crate::control_operation::ControlSubmission;
     pub use crate::control_operation::DeviceRemovalProgress;
     pub use crate::control_operation::PreparedControlOperation;
-    pub use crate::error::ResponseDiagnostic;
+    pub use crate::error::{
+        ArtifactKind, CallbackError, CallbackKind, ChangeKind, ErrorContext, ErrorLocation,
+        ErrorStage, InputIssue, LimitResource, ObservationIssue, OpaqueError, Precondition,
+        ResponseDiagnostic, ResponseIssue, ResponseReceipt, RuntimeUnavailableKind, SafetyRule,
+        TransportKind, UnsupportedTransportKind, VersionDiagnostic,
+    };
+    pub use crate::internal::redact::{PayloadState, SafeTextPreview};
     pub use crate::operation_diagnostics::DownloadStagingToken;
     pub use crate::operation_diagnostics::OperationDiagnosticCause;
     pub use crate::operation_diagnostics::OperationDiagnosticEvent;
@@ -146,6 +150,7 @@ pub mod operation {
     pub use crate::operation_diagnostics::OperationDiagnosticSnapshot;
     pub use crate::operation_diagnostics::OperationDiagnosticWrite;
     pub use crate::operation_diagnostics::OperationDiagnostics;
+    pub use crate::operation_options::CheckpointSink;
     pub use crate::operation_options::ManagementWriteEvidence;
     pub use crate::operation_options::OperationPhase;
     pub use crate::operation_options::ReadRetryDecision;
@@ -169,6 +174,7 @@ pub(crate) use files::*;
 pub(crate) use folders::*;
 pub(crate) use local_api::*;
 pub(crate) use managed::*;
+pub use network::RateLimitKibPerSecond;
 pub(crate) use network::*;
 pub(crate) use operation::*;
 pub(crate) use raw::*;

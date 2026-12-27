@@ -1,8 +1,6 @@
 //! One private owner thread holds native process containment and the state lease.
 
 use std::fmt;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -27,7 +25,7 @@ use crate::{
 #[derive(Debug)]
 pub struct ManagedStartError {
     dispatch: OperationDispatch,
-    source: Error,
+    cause: Error,
 }
 
 impl ManagedStartError {
@@ -39,7 +37,7 @@ impl ManagedStartError {
 
     /// The same error returned by [ManagedInstance::start].
     pub fn cause(&self) -> &Error {
-        &self.source
+        &self.cause
     }
 }
 
@@ -54,18 +52,18 @@ impl fmt::Display for ManagedStartError {
             )?,
             _ => {}
         }
-        fmt::Display::fmt(&self.source, f)
+        fmt::Display::fmt(&self.cause, f)
     }
 }
 
 impl From<ManagedStartError> for Error {
     fn from(error: ManagedStartError) -> Self {
-        error.source
+        error.cause
     }
 }
 impl std::error::Error for ManagedStartError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.source)
+        Some(&self.cause)
     }
 }
 
@@ -96,7 +94,7 @@ impl StartupTracking {
 }
 
 /// Observed exit of this managed program and its native containment.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct ManagedExit {
     /// Actual normal exit code, absent when terminated by a Unix signal.
     pub code: Option<i32>,
@@ -111,6 +109,59 @@ pub struct ManagedExit {
     pub state_released: bool,
     /// Bounded private output, excluded from ordinary Debug text.
     pub diagnostic: ProcessDiagnostic,
+    /// Failure encountered while retaining the private output.
+    pub diagnostic_error: Option<Arc<Error>>,
+}
+
+impl PartialEq for ManagedExit {
+    fn eq(&self, other: &Self) -> bool {
+        let failure = |exit: &ManagedExit| {
+            exit.diagnostic_error.as_ref().map(|error| {
+                (
+                    error.category(),
+                    error.io_error().map(|io| (io.kind(), io.raw_os_error())),
+                )
+            })
+        };
+        self.code == other.code
+            && self.signal == other.signal
+            && self.forced == other.forced
+            && self.tree_stopped == other.tree_stopped
+            && self.state_released == other.state_released
+            && self.diagnostic == other.diagnostic
+            && failure(self) == failure(other)
+    }
+}
+impl Eq for ManagedExit {}
+
+impl ManagedExit {
+    fn startup_failure(self) -> Error {
+        // The exit watch retains its own Arc. Reconstruct only the audited OS
+        // leaf when the published diagnostic is still shared.
+        let secondary = self
+            .diagnostic_error
+            .map(|error| match Arc::try_unwrap(error) {
+                Ok(error) => error,
+                Err(error) => match error.io_error() {
+                    Some(io) => io_error(
+                        "retain private core diagnostics",
+                        io.raw_os_error()
+                            .map_or_else(|| io.kind().into(), std::io::Error::from_raw_os_error),
+                    ),
+                    None => Error::TaskFailed {
+                        source: None,
+                        context: crate::error::context!("ManagedInstance::start", Observe),
+                    },
+                },
+            });
+        Error::ManagedProcessExited {
+            operation: "reach authenticated managed readiness",
+            code: self.code,
+            diagnostic: Some(self.diagnostic),
+            context: crate::error::context!("ManagedInstance::start", Dispatch),
+        }
+        .secondary(secondary)
+    }
 }
 
 /// A library-owned local program, distinct from a borrowed management `Client`.
@@ -148,6 +199,19 @@ struct ReadyContext {
     pid: u32,
 }
 
+fn owned_argument(error: Error, location: &'static crate::ErrorLocation) -> Error {
+    if error.stage() == crate::ErrorStage::Validate
+        && error.location().parameter() == location.parameter()
+    {
+        crate::core::validation_at(
+            error,
+            crate::ErrorContext::new(location, crate::ErrorStage::Validate),
+        )
+    } else {
+        error
+    }
+}
+
 impl ManagedInstance {
     pub(super) fn exit_snapshot(&self) -> Option<ManagedExit> {
         self.exit.borrow().as_ref().cloned()
@@ -156,6 +220,7 @@ impl ManagedInstance {
     pub(super) fn request_force_cleanup(&self) -> Result<()> {
         self._owner.send(()).map_err(|_| Error::ManagedFailure {
             reason: "owned control thread is no longer available",
+            context: crate::error::context!("ManagedStartError::cause", Dispatch),
         })
     }
 
@@ -173,14 +238,22 @@ impl ManagedInstance {
     /// Dropping a Tokio task's JoinHandle alone does not cancel that task.
     /// On failure, normal ownership cleanup still applies. The error does not
     /// establish that the old process has exited or its state lease was released.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ManagedStartError` if state acquisition, launch or readiness fails. Inspect its
+    /// dispatch evidence and cause before another start.
     pub async fn start(options: ManagedOptions) -> std::result::Result<Self, ManagedStartError> {
-        let tracking = Arc::new(StartupTracking::default());
-        Self::start_tracked(options, None, None, tracking.clone())
-            .await
-            .map_err(|source| ManagedStartError {
-                dispatch: tracking.take_dispatch_on_error(),
-                source,
-            })
+        crate::error::at_entry!("ManagedInstance::start", async move {
+            let tracking = Arc::new(StartupTracking::default());
+            Self::start_tracked(options, None, None, tracking.clone())
+                .await
+                .map_err(|source| ManagedStartError {
+                    dispatch: tracking.take_dispatch_on_error(),
+                    cause: source,
+                })
+        })
+        .await
     }
 
     pub(super) async fn start_bound(
@@ -197,15 +270,18 @@ impl ManagedInstance {
         workflow_deadline: Option<Instant>,
         tracking: Arc<StartupTracking>,
     ) -> Result<Self> {
-        tokio::runtime::Handle::try_current().map_err(|_| Error::InvalidConfiguration {
-            reason: "managed startup requires a Tokio runtime with I/O and timers",
-        })?;
-        let deadline =
-            Instant::now()
-                .checked_add(options.timeout)
-                .ok_or(Error::InvalidConfiguration {
-                    reason: "managed startup deadline is not representable",
-                })?;
+        crate::error::require_runtime(crate::error::context!("ManagedInstance::start", Preflight))?;
+        let deadline = Instant::now()
+            .checked_add(options.timeout)
+            .ok_or(Error::InvalidInput {
+                reason: "managed startup deadline is not representable",
+                issue: crate::InputIssue::OutOfRange,
+                context: crate::error::context!(
+                    "ManagedInstance::start",
+                    Validate,
+                    Some("options")
+                ),
+            })?;
         let deadline = workflow_deadline.map_or(deadline, |workflow| deadline.min(workflow));
         let (owner, cancel) = mpsc::channel();
         let (ready_sender, ready) = oneshot::channel();
@@ -216,35 +292,36 @@ impl ManagedInstance {
         let worker_admission = Arc::clone(&shutdown_admission);
         std::thread::Builder::new()
             .name("verysync-sidecar-owner".to_owned())
-            .spawn(move || {
-                owner_thread(
-                    (worker_options, origin),
-                    cancel,
-                    ready_sender,
-                    exit_sender,
-                    deadline,
-                    worker_tracking,
-                    worker_admission,
-                )
-            })
+            .spawn(super::blocking_work(
+                &const { crate::ErrorLocation::new("ManagedInstance::start", None) },
+                move || {
+                    owner_thread(
+                        (worker_options, origin),
+                        cancel,
+                        ready_sender,
+                        exit_sender,
+                        deadline,
+                        worker_tracking,
+                        worker_admission,
+                    );
+                    Ok(())
+                },
+            ))
             .map_err(|e| io_error("create private owner thread", e))?;
         let startup = async {
             let context = ready.await.map_err(|_| Error::ManagedFailure {
                 reason: "owner ended before startup metadata",
+                context: crate::error::context!("ManagedInstance::start", Dispatch),
             })??;
             let client = loop {
                 if let Some(report) = exit.borrow().as_ref().cloned() {
-                    return Err(Error::ManagedProcessExited {
-                        operation: "reach authenticated managed readiness",
-                        code: report.code,
-                        diagnostic: Some(report.diagnostic),
-                    });
+                    return Err(report.startup_failure());
                 }
                 let connection = ConnectOptions::new(options.endpoint.clone(), context.key.clone())
                     .transport(options.transport.clone())
                     .expected_device_id(context.identity.clone())
                     .version_policy(options.version_policy)
-                    .request_timeout(options.request_timeout)?;
+                    .request_timeout(crate::NonZeroTimeout::new(options.request_timeout)?);
                 match Client::connect(connection).await {
                     Ok(client) => break client,
                     Err(Error::Transport { .. } | Error::Timeout { .. }) => {
@@ -254,15 +331,14 @@ impl ManagedInstance {
                 }
             };
             if let Some(report) = exit.borrow().as_ref().cloned() {
-                return Err(Error::ManagedProcessExited {
-                    operation: "reach authenticated managed readiness",
-                    code: report.code,
-                    diagnostic: Some(report.diagnostic),
-                });
+                return Err(report.startup_failure());
             }
             if client.instance().version.version != context.info.version {
-                return Err(Error::ProgramRejected {
+                return Err(Error::InvalidArtifact {
                     reason: "management version differs from the selected program's CLI version",
+                    source: None,
+                    kind: crate::ArtifactKind::Executable,
+                    context: crate::error::context!("ManagedInstance::start", Verify),
                 });
             }
             let client = if options.transient_read_retries {
@@ -291,24 +367,46 @@ impl ManagedInstance {
             .await
             .map_err(|_| Error::Timeout {
                 operation: "start managed instance",
+                source: None,
+                context: crate::error::context!("ManagedInstance::start", Receive),
             })?
     }
     /// Apply one preference change and adopt a verified replacement connection
     /// after GUI reload. The write workflow owns the mutation lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
+    /// original result and subsequent evidence. An unconfirmed outcome does not establish
+    /// success.
     pub async fn change_preferences(
         &mut self,
         change: crate::PreferenceChange<'_>,
         options: crate::OperationOptions,
     ) -> Result<crate::PreferenceReport> {
-        let report = self
-            .client
-            .admin()
-            .change_preferences(change, options)
-            .await?;
-        if let Some(fresh) = &report.client {
-            self.client = fresh.clone();
-        }
-        Ok(report)
+        crate::error::at_entry!("ManagedInstance::change_preferences", async move {
+            let report = self
+                .client
+                .admin()
+                .change_preferences(change, options)
+                .await
+                .map_err(|error| {
+                    owned_argument(
+                        error,
+                        &const {
+                            crate::ErrorLocation::new(
+                                "ManagedInstance::change_preferences",
+                                Some("change"),
+                            )
+                        },
+                    )
+                })?;
+            if let Some(fresh) = &report.client {
+                self.client = fresh.clone();
+            }
+            Ok(report)
+        })
+        .await
     }
 
     /// Borrow management access; cloning the Client never takes ownership.
@@ -317,31 +415,75 @@ impl ManagedInstance {
     }
     /// Select a native GUI authentication mode once and adopt the API-key
     /// connection after GUI reload. Actual LDAP login is verified separately.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Transport` or `Timeout` if communication fails. If dispatch leaves the effect
+    /// uncertain, inspect `MutationOutcomeUnknown` and read back the affected state before
+    /// another write.
     pub async fn set_gui_auth_mode(
         &mut self,
         mode: &crate::GuiAuthMode,
-        timeout: Duration,
+        timeout: crate::NonZeroTimeout,
     ) -> Result<crate::GuiAuthModeUpdate> {
-        let update = self.client.admin().set_gui_auth_mode(mode, timeout).await?;
-        self.client = update.client.clone();
-        Ok(update)
+        crate::error::at_entry!("ManagedInstance::set_gui_auth_mode", async move {
+            let update = self
+                .client
+                .admin()
+                .set_gui_auth_mode(mode, timeout)
+                .await
+                .map_err(|error| {
+                    owned_argument(
+                        error,
+                        &const {
+                            crate::ErrorLocation::new(
+                                "ManagedInstance::set_gui_auth_mode",
+                                Some("mode"),
+                            )
+                        },
+                    )
+                })?;
+            self.client = update.client.clone();
+            Ok(update)
+        })
+        .await
     }
 
     /// Set local GUI credentials once and adopt the authenticated API-key
     /// connection after native GUI reload. No core restart or force is used.
     /// A separate GUI login verifies the supplied password.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Transport` or `Timeout` if communication fails. If dispatch leaves the effect
+    /// uncertain, inspect `MutationOutcomeUnknown` and read back the affected state before
+    /// another write.
     pub async fn set_local_gui_credentials(
         &mut self,
         credentials: &crate::GuiCredentials,
-        timeout: Duration,
+        timeout: crate::NonZeroTimeout,
     ) -> Result<crate::GuiCredentialUpdate> {
-        let update = self
-            .client
-            .admin()
-            .set_local_gui_credentials(credentials, timeout)
-            .await?;
-        self.client = update.client.clone();
-        Ok(update)
+        crate::error::at_entry!("ManagedInstance::set_local_gui_credentials", async move {
+            let update = self
+                .client
+                .admin()
+                .set_local_gui_credentials(credentials, timeout)
+                .await
+                .map_err(|error| {
+                    owned_argument(
+                        error,
+                        &const {
+                            crate::ErrorLocation::new(
+                                "ManagedInstance::set_local_gui_credentials",
+                                Some("credentials"),
+                            )
+                        },
+                    )
+                })?;
+            self.client = update.client.clone();
+            Ok(update)
+        })
+        .await
     }
 
     /// Rotate the management key once and adopt the freshly authenticated
@@ -349,23 +491,55 @@ impl ManagedInstance {
     /// is not restarted. Old borrowed clients retain their previous credential.
     /// Check the returned readback/refusal flags. After cancellation or unknown
     /// outcome, explicitly reconnect with the retained proposed key.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Transport` or `Timeout` if communication fails. If dispatch leaves the effect
+    /// uncertain, inspect `MutationOutcomeUnknown` and read back the affected state before
+    /// another write.
     pub async fn rotate_api_key(
         &mut self,
-        key: ApiKey,
-        timeout: Duration,
+        key: crate::admin::ReplacementApiKey,
+        timeout: crate::NonZeroTimeout,
     ) -> Result<crate::ApiKeyRotation> {
-        let rotation = self.client.admin().rotate_api_key(key, timeout).await?;
-        self.client = rotation.client.clone();
-        Ok(rotation)
+        crate::error::at_entry!("ManagedInstance::rotate_api_key", async move {
+            let rotation = self
+                .client
+                .admin()
+                .rotate_management_api_key(key, timeout)
+                .await
+                .map_err(|error| {
+                    owned_argument(
+                        error,
+                        &const {
+                            crate::ErrorLocation::new(
+                                "ManagedInstance::rotate_api_key",
+                                Some("key"),
+                            )
+                        },
+                    )
+                })?;
+            self.client = rotation.client.clone();
+            Ok(rotation)
+        })
+        .await
     }
 
     /// Read-only credential recovery for this same owned identity. A failed
     /// authentication leaves the owner and its original connection intact.
     /// Performs no key change, restart or process termination.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Authentication` for rejected credentials, `IdentityMismatch` for a different
+    /// device or a transport error if the handshake fails.
     pub async fn reconnect_with_api_key(&mut self, key: ApiKey) -> Result<()> {
-        let client = self.client.admin().reconnect_with_api_key(key).await?;
-        self.client = client;
-        Ok(())
+        crate::error::at_entry!("ManagedInstance::reconnect_with_api_key", async move {
+            let client = self.client.admin().reconnect_with_api_key(key).await?;
+            self.client = client;
+            Ok(())
+        })
+        .await
     }
 
     /// Explicitly authenticate and adopt a new direct local management endpoint
@@ -375,58 +549,116 @@ impl ManagedInstance {
     /// starts. Active connection request limits come from the supplied options;
     /// configured managed-start deadlines keep their independent selections.
     /// Failure leaves the old client and startup selections intact.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Authentication` for rejected credentials, `IdentityMismatch` for a different
+    /// device or a transport error if the handshake fails.
     pub async fn reconnect_management(&mut self, options: ConnectOptions) -> Result<()> {
-        if self.exit_snapshot().is_some() {
-            return Err(Error::ManagedFailure {
-                reason: "cannot adopt a management connection after owned exit",
-            });
-        }
-        if options
-            .expected_device_id
-            .as_ref()
-            .is_some_and(|id| id != &self.client.instance().device_id)
-        {
-            return Err(Error::InvalidConfiguration {
-                reason: "replacement management options conflict with the owned identity",
-            });
-        }
-        let state = if options.endpoint.socket_path()
-            == Some(self.options.state.join("gui.sock").as_path())
-        {
-            self.options.state.clone()
-        } else {
-            self.state.clone()
-        };
-        // Reuse the same local ownership address constraints before connecting;
-        // remote/prefixed endpoints cannot become a managed startup selection.
-        let selected = ManagedOptions::new(
-            self.options.program.clone(),
-            state,
-            options.endpoint.clone(),
-        )?;
-        let endpoint = options.endpoint.clone();
-        let transport = options.transport.clone();
-        let client = self
-            .client
-            .connect_management_replacement(
-                options.expected_device_id(self.client.instance().device_id.clone()),
-            )
-            .await?;
-        if self.exit_snapshot().is_some() {
-            return Err(Error::ManagedFailure {
-                reason: "owned instance exited during management reconnection",
-            });
-        }
-        if client.instance().version.version != self.info.version {
-            return Err(Error::ProgramRejected {
-                reason: "replacement management version differs from the owned program",
-            });
-        }
-        self.options.state = selected.state;
-        self.options.endpoint = endpoint;
-        self.options.transport = transport;
-        self.client = client;
-        Ok(())
+        crate::error::at_entry!("ManagedInstance::reconnect_management", async move {
+            if self.exit_snapshot().is_some() {
+                return Err(Error::ManagedFailure {
+                    reason: "cannot adopt a management connection after owned exit",
+                    context: crate::error::context!(
+                        "ManagedInstance::reconnect_management",
+                        Dispatch
+                    ),
+                });
+            }
+            if options
+                .expected_device_id
+                .as_ref()
+                .is_some_and(|id| id != &self.client.instance().device_id)
+            {
+                return Err(Error::InvalidInput {
+                    reason: "replacement management options conflict with the owned identity",
+                    issue: crate::InputIssue::Format,
+                    context: crate::error::context!(
+                        "ManagedInstance::reconnect_management",
+                        Validate,
+                        Some("options")
+                    ),
+                });
+            }
+            let state = if options.endpoint.socket_path()
+                == Some(self.options.state.join("gui.sock").as_path())
+            {
+                self.options.state.clone()
+            } else {
+                self.state.clone()
+            };
+            // Reuse the same local ownership address constraints before connecting;
+            // remote/prefixed endpoints cannot become a managed startup selection.
+            let selected = ManagedOptions::new(
+                self.options.program.clone(),
+                crate::LocalAbsolutePath::new(state)?,
+                if options.endpoint.socket_path().is_some() {
+                    super::ManagedBindTarget::UnixSocket {
+                        local_api: super::UnixLocalApiPolicy::Preserve,
+                    }
+                } else {
+                    super::ManagedBindTarget::LoopbackHttp {
+                        endpoint: super::LoopbackEndpoint::new(options.endpoint.clone()).map_err(
+                            |error| {
+                                crate::core::validation_at(
+                                    error,
+                                    crate::error::context!(
+                                        "ManagedInstance::reconnect_management",
+                                        Validate,
+                                        Some("options")
+                                    ),
+                                )
+                            },
+                        )?,
+                        local_api: super::HttpLocalApiPolicy::Preserve,
+                    }
+                },
+            )?;
+            if selected.endpoint.socket_path() != options.endpoint.socket_path() {
+                return Err(Error::invalid_input(
+                    "managed socket must be gui.sock in the owned state",
+                    crate::error::context!(
+                        "ManagedInstance::reconnect_management",
+                        Validate,
+                        Some("options")
+                    ),
+                ));
+            }
+            let endpoint = options.endpoint.clone();
+            let transport = options.transport.clone();
+            let client = self
+                .client
+                .connect_management_replacement(
+                    options.expected_device_id(self.client.instance().device_id.clone()),
+                )
+                .await?;
+            if self.exit_snapshot().is_some() {
+                return Err(Error::ManagedFailure {
+                    reason: "owned instance exited during management reconnection",
+                    context: crate::error::context!(
+                        "ManagedInstance::reconnect_management",
+                        Dispatch
+                    ),
+                });
+            }
+            if client.instance().version.version != self.info.version {
+                return Err(Error::InvalidArtifact {
+                    reason: "replacement management version differs from the owned program",
+                    source: None,
+                    kind: crate::ArtifactKind::Executable,
+                    context: crate::error::context!(
+                        "ManagedInstance::reconnect_management",
+                        Verify
+                    ),
+                });
+            }
+            self.options.state = selected.state;
+            self.options.endpoint = endpoint;
+            self.options.transport = transport;
+            self.client = client;
+            Ok(())
+        })
+        .await
     }
 
     /// Read the latest bounded log health for this caller-owned generation.
@@ -464,6 +696,11 @@ impl ManagedInstance {
     ///
     /// This does not send a shutdown request. Place a caller-selected timeout
     /// around this future if needed; cancelling the wait does not stop the owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns a managed process error if the owned child cannot be observed. A nonzero exit is
+    /// evidence to inspect in the returned status.
     pub async fn wait_for_exit(&mut self) -> Result<ManagedExit> {
         self.observe_exit().await
     }
@@ -473,14 +710,19 @@ impl ManagedInstance {
         loop {
             if let Some(report) = exit.borrow().as_ref().cloned() {
                 if !report.tree_stopped || !report.state_released {
+                    if let Some(error) = self.shutdown_admission.cleanup_error() {
+                        return Err(error);
+                    }
                     return Err(Error::ManagedFailure {
                         reason: "owned process-tree or state cleanup could not be confirmed",
+                        context: crate::error::context!("ManagedInstance::wait_for_exit", Dispatch),
                     });
                 }
                 return Ok(report);
             }
             exit.changed().await.map_err(|_| Error::ManagedFailure {
                 reason: "owner ended without an exit report",
+                context: crate::error::context!("ManagedInstance::wait_for_exit", Dispatch),
             })?;
         }
     }
@@ -506,6 +748,18 @@ fn owner_thread(
     shutdown_admission: Arc<super::ShutdownAdmission>,
 ) {
     let (options, origin) = startup;
+    #[cfg(unix)]
+    let slot = if options.lifetime == super::ManagedLifetime::Persistent {
+        match super::process::reaper::SHARED.reserve() {
+            Ok(slot) => Some(slot),
+            Err(error) => {
+                let _ = ready.send(Err(error));
+                return;
+            }
+        }
+    } else {
+        None
+    };
     let mut prepared = match bootstrap::prepare_bound(&options, &cancel, deadline, origin.as_ref())
     {
         Ok(prepared) => prepared,
@@ -562,10 +816,9 @@ fn owner_thread(
         .store(StartupTracking::STARTED, Ordering::Release);
     let generation = prepared.generation;
     let program_digest = prepared.info.sha256;
-    let log_health = (options.lifetime != super::ManagedLifetime::Persistent)
-        .then(|| Arc::new(Mutex::new(ManagedLogHealth::default())));
+    let log_health = capture.as_ref().map(log_health::Capture::health);
     let context = ReadyContext {
-        log_health: log_health.clone(),
+        log_health,
         generation,
         info: prepared.info,
         key: prepared.key,
@@ -578,7 +831,7 @@ fn owner_thread(
     let _ = ready.send(Ok(context));
     let mut forced = false;
     let status = loop {
-        log_health::check_capture(&mut capture, log_health.as_deref());
+        let received = capture.as_mut().is_some_and(log_health::Capture::drain);
         match process.try_wait() {
             Ok(Some(status)) => break Some(status),
             Err(_) => {
@@ -588,15 +841,24 @@ fn owner_thread(
             }
             Ok(None) => {}
         }
-        match cancel.recv_timeout(Duration::from_millis(10)) {
+        match cancel.recv_timeout(if received {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(10)
+        }) {
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected)
                 if options.lifetime == super::ManagedLifetime::Persistent
                     && tracking.committed.load(Ordering::Acquire) =>
             {
-                // Keep the exact child/lease on this existing owner thread.
-                // Abrupt caller exit releases OS handles without a service.
-                std::thread::sleep(Duration::from_millis(100));
+                shutdown_admission.retire();
+                shutdown_admission.wait_for_dispatch();
+                drop(lease);
+                process.detach(
+                    #[cfg(unix)]
+                    slot.expect("persistent startup reserved a reaper slot"),
+                );
+                return;
             }
             _ => {
                 forced = true;
@@ -606,14 +868,54 @@ fn owner_thread(
         }
     };
     shutdown_admission.retire();
+    let (diagnostic, diagnostic_error) = match capture {
+        Some(capture) => {
+            let health = capture.health();
+            let bytes = capture.finish();
+            let health = *health.lock().unwrap_or_else(|e| e.into_inner());
+            let error = health.last_failure.map(|failure| {
+                let source = failure
+                    .native_code
+                    .map_or_else(|| failure.kind.into(), std::io::Error::from_raw_os_error);
+                Arc::new(io_error("retain private core diagnostics", source))
+            });
+            (health.diagnostic(&bytes), error)
+        }
+        None => (
+            ProcessDiagnostic::tail(&[], 0, None, crate::PayloadState::Unavailable),
+            None,
+        ),
+    };
     // Process status and upstream resource release are separate observations.
     // Both checks share the caller budget, with a five-second cleanup floor.
     let cleanup_started = Instant::now();
     let mut deadline = shutdown_admission.cleanup_deadline(cleanup_started);
     let (tree_stopped, state_released) = loop {
-        let tree_stopped =
-            process.finish_before(deadline).is_ok() && process.tree_stopped().unwrap_or(false);
-        let state_released = tree_stopped && lease.confirm_engine_released(deadline).is_ok();
+        let tree_stopped = match process
+            .finish_before(deadline)
+            .and_then(|()| process.tree_stopped())
+        {
+            Ok(stopped) => stopped,
+            Err(source) => {
+                // The containment poll synthesizes TimedOut when the budget expires.
+                if source.kind() != std::io::ErrorKind::TimedOut || source.raw_os_error().is_some()
+                {
+                    shutdown_admission.record_cleanup_failure(io_error(
+                        "confirm owned process tree exit",
+                        source,
+                    ));
+                }
+                false
+            }
+        };
+        let state_released = tree_stopped
+            && match lease.confirm_engine_released(deadline) {
+                Ok(()) => true,
+                Err(error) => {
+                    shutdown_admission.record_cleanup_failure(error);
+                    false
+                }
+            };
         if state_released || Instant::now() < deadline {
             break (tree_stopped, state_released);
         }
@@ -624,18 +926,14 @@ fn owner_thread(
         }
         deadline = extended;
     };
-    let _ = capture.seek(SeekFrom::Start(0));
-    let mut diagnostic = Vec::new();
-    let _ = Read::by_ref(&mut capture)
-        .take(65536)
-        .read_to_end(&mut diagnostic);
     let report = ManagedExit {
         code: status.as_ref().and_then(ExitStatus::code),
         signal: exit_signal(status.as_ref()),
         forced,
         tree_stopped,
         state_released,
-        diagnostic: ProcessDiagnostic::new(diagnostic),
+        diagnostic,
+        diagnostic_error,
     };
     drop(process);
     shutdown_admission.wait_for_dispatch();
@@ -649,9 +947,6 @@ fn owner_thread(
         );
     }
     drop(lease);
-    // Publish only after releasing the diagnostic handle as well. On Windows
-    // this private handle denies rename/delete while it remains open.
-    drop(capture);
     let _ = exit.send(Some(report));
 }
 
@@ -662,15 +957,22 @@ fn spawn_core(
     lifetime: super::ManagedLifetime,
     upgrade_checks: super::ManagedUpgradeChecks,
     outbound_proxy: Option<&str>,
-) -> Result<(OwnedProcess, File)> {
-    let mut capture = super::native::open_private(&state.join(".verysync-sidecar-core.log"), false)
-        .map_err(|e| io_error("open private core diagnostics", e))?;
-    capture
-        .set_len(0)
-        .map_err(|e| io_error("reset private core diagnostics", e))?;
-    capture
-        .seek(SeekFrom::Start(0))
-        .map_err(|e| io_error("position private core diagnostics", e))?;
+) -> Result<(OwnedProcess, Option<log_health::Capture>)> {
+    let (capture, io) = match lifetime {
+        super::ManagedLifetime::CallerOwned => {
+            let (capture, io) = log_health::Capture::open(state)
+                .map_err(|e| io_error("open private core diagnostics", e))?;
+            (Some(capture), io)
+        }
+        super::ManagedLifetime::Persistent => (
+            None,
+            super::process::ProcessIo {
+                stdin_pipe: false,
+                stdout: None,
+                stderr: None,
+            },
+        ),
+    };
     let mut command = bootstrap::command(binary, state);
     command
         .arg("serve")
@@ -688,33 +990,15 @@ fn spawn_core(
             .env("ALL_PROXY_NO_FALLBACK", "1");
     }
     lease.release_engine_lock_for_spawn();
-    let retained = lifetime == super::ManagedLifetime::CallerOwned;
-    let io = super::process::ProcessIo {
-        stdin_pipe: false,
-        stdout: if retained {
-            Some(
-                capture
-                    .try_clone()
-                    .map_err(|e| io_error("capture core output", e))?,
-            )
-        } else {
-            None
-        },
-        stderr: if retained {
-            Some(
-                capture
-                    .try_clone()
-                    .map_err(|e| io_error("capture core errors", e))?,
-            )
-        } else {
-            None
-        },
-    };
-    Ok((
-        OwnedProcess::spawn(command, false, lifetime, io)
-            .map_err(|e| io_error("spawn owned program", e))?,
-        capture,
-    ))
+    match OwnedProcess::spawn(command, false, lifetime, io) {
+        Ok(process) => Ok((process, capture)),
+        Err(error) => {
+            if let Some(capture) = capture {
+                capture.finish();
+            }
+            Err(io_error("spawn owned program", error))
+        }
+    }
 }
 
 fn exit_signal(status: Option<&ExitStatus>) -> Option<i32> {
@@ -736,3 +1020,43 @@ mod instance_regressions;
 
 #[cfg(test)]
 mod retry_tests;
+
+#[test]
+fn early_exit_preserves_shared_diagnostic_failure() {
+    use std::error::Error as _;
+    let exit = ManagedExit {
+        code: Some(1),
+        signal: None,
+        forced: false,
+        tree_stopped: true,
+        state_released: true,
+        diagnostic: ProcessDiagnostic::new(b"private output".to_vec()),
+        diagnostic_error: Some(Arc::new(io_error(
+            "read private output",
+            std::io::Error::from_raw_os_error(2),
+        ))),
+    };
+    let failure = ManagedStartError {
+        cause: exit.clone().startup_failure(),
+        dispatch: OperationDispatch::Dispatched,
+    };
+    assert!(std::ptr::eq(
+        failure.cause(),
+        failure.source().unwrap().downcast_ref::<Error>().unwrap()
+    ));
+    assert!(!format!("{failure:?}").contains("private output"));
+    let cause = Error::from(failure);
+    assert_eq!(
+        cause.process_diagnostic().unwrap().body_bytes(),
+        b"private output"
+    );
+    assert_eq!(
+        cause
+            .secondary_error()
+            .unwrap()
+            .io_error()
+            .unwrap()
+            .raw_os_error(),
+        Some(2)
+    );
+}

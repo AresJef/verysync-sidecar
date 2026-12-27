@@ -21,7 +21,7 @@ concurrency:
 jobs:
   hygiene:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -33,6 +33,12 @@ jobs:
         run: python3 -B -S .github/scripts/run-python-tests.py --start-dir .github/scripts --pattern 'test_*.py' -v
       - name: Check test inventory
         run: python3 -B -S .github/scripts/check-test-inventory.py
+      - name: Check public input and error contracts
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          cargo +1.99.1 fetch --locked
+          python3 -B -S .github/scripts/check-public-inputs.py --export-index "$RUNNER_TEMP/public-index.json"
+          python3 -B -S .github/scripts/check-error-contracts.py --index "$RUNNER_TEMP/public-index.json"
       - name: Check repository tree
         run: |
           python3 -B -S .github/scripts/check-repo-hygiene.py

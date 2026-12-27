@@ -71,14 +71,26 @@ async fn native_receiver_permission_selection_controls_actual_file_modes() -> Te
         let src = sender
             .client()
             .folders()
-            .join(&JoinFolderOptions::new(rw, TargetPath::local(&from)).paused(true))
+            .join(
+                &JoinFolderOptions::new(
+                    rw,
+                    TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&from).unwrap()),
+                )
+                .paused(true),
+            )
             .await?
             .configuration
             .id;
         let dst = receiver
             .client()
             .folders()
-            .join(&JoinFolderOptions::new(receiver_key, TargetPath::local(&to)).paused(true))
+            .join(
+                &JoinFolderOptions::new(
+                    receiver_key,
+                    TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&to).unwrap()),
+                )
+                .paused(true),
+            )
             .await?
             .configuration
             .id;

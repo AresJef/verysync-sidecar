@@ -20,19 +20,33 @@ impl ControlOperationReceipt {
     /// Supply fresh credentials and verification settings. The receipt never
     /// supplies an endpoint or starts a process. A successful observation
     /// confirms the current fields, independent of the original submission.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the observation cannot be initialized for the selected identity.
+    /// Inspect the report for incomplete reads or changed state.
     pub async fn observe_gui_listener(
         &self,
         options: ConnectOptions,
     ) -> Result<GuiListenerRecovery> {
-        let patch = self.gui_listener_patch()?;
-        let reader =
-            ReadOnlyControl::connect(options, self.target_device_id(), self.version_fingerprint())
+        crate::error::at_entry!(
+            "ControlOperationReceipt::observe_gui_listener",
+            async move {
+                let patch = self.gui_listener_patch()?;
+                let reader = ReadOnlyControl::connect(
+                    options,
+                    self.target_device_id(),
+                    self.version_fingerprint(),
+                )
                 .await?;
-        let (identity, current_configuration) = reader.gui_listener().await?;
-        Ok(GuiListenerRecovery {
-            requested_fields_match: patch.matches(&current_configuration),
-            identity,
-            current_configuration,
-        })
+                let (identity, current_configuration) = reader.gui_listener().await?;
+                Ok(GuiListenerRecovery {
+                    requested_fields_match: patch.matches(&current_configuration),
+                    identity,
+                    current_configuration,
+                })
+            }
+        )
+        .await
     }
 }

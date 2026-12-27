@@ -24,13 +24,13 @@ async fn bounded_snapshot(client: &Client, peer: &DeviceId) -> Value {
 async fn snapshot(client: &Client, peer: &DeviceId) -> crate::managed_fixture::TestResult<Value> {
     let response = client
         .raw_request(
-            &RawRequest::new(RawMethod::Get, ["rest", "events"], RequestEffect::ReadOnly)?
+            RawRequest::new(RawMethod::Get, ["rest", "events"], RequestEffect::ReadOnly)?
                 // Even with since=0&timeout=0&limit=256, VerySync v2.33.2 collects
                 // for up to two seconds below the limit. The three-second client
                 // bound lets collection finish while still bounding the request.
-                .query("since", "0")
-                .query("timeout", "0")
-                .query("limit", "256"),
+                .query("since", "0")?
+                .query("timeout", "0")?
+                .query("limit", "256")?,
         )
         .await?;
     if response.status() != 200 {

@@ -1,6 +1,10 @@
 //! Explicit scheduling for owned reconnect fixtures, never a library default.
 use verysync_sidecar::{network::NetworkPatch, Client};
 /// Set and verify the isolated fixture's explicit redial interval.
+///
+/// # Errors
+///
+/// Returns an error if reading or updating the fixture network preferences fails.
 pub async fn configure(client: &Client) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let previous = client
         .network()
@@ -13,7 +17,9 @@ pub async fn configure(client: &Client) -> Result<(), Box<dyn std::error::Error 
             verysync_sidecar::admin::PreferenceChange::Network(
                 &NetworkPatch::default().reconnection_interval_seconds(5),
             ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?;
     crate::preferences::assert_completed(&actual);
@@ -31,6 +37,10 @@ pub async fn configure(client: &Client) -> Result<(), Box<dyn std::error::Error 
 
 /// Resume both registered peers after association. Pass the listener first
 /// so it can accept the first dial when only one address is concrete.
+///
+/// # Errors
+///
+/// Returns an error if either peer rejects the resume request or the request fails.
 pub async fn resume_pair(
     a: &verysync_sidecar::ManagedInstance,
     b: &verysync_sidecar::ManagedInstance,

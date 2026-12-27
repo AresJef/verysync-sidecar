@@ -34,9 +34,12 @@ async fn official_fixed_archive_prepares_and_runs_the_exact_native_program(
         .tempdir()?
         .keep();
     let destination = root.join("downloaded program");
-    let prepared = DownloadOptions::new(asset.clone(), &destination)?
-        .prepare()
-        .await?;
+    let prepared = DownloadOptions::new(
+        asset.clone(),
+        verysync_sidecar::LocalAbsolutePath::parse(&destination).unwrap(),
+    )?
+    .prepare()
+    .await?;
     assert_eq!(prepared.asset().archive_sha256(), asset.archive_sha256());
     let actual_hex = prepared
         .executable_sha256()
@@ -62,14 +65,20 @@ async fn official_fixed_archive_prepares_and_runs_the_exact_native_program(
     }
     let state = root.join("private state");
     #[cfg(unix)]
-    let endpoint = ManagementEndpoint::unix_socket(state.join("gui.sock"))?;
+    let endpoint = ManagementEndpoint::unix_socket(
+        verysync_sidecar::LocalAbsolutePath::parse(state.join("gui.sock")).unwrap(),
+    )?;
     #[cfg(windows)]
     let endpoint = {
         let listener = crate::test_net::bind_loopback_excluding_default()?;
         ManagementEndpoint::http(&format!("http://{}/", listener.local_addr()?))?
     };
-    let options = ManagedOptions::new(prepared.program().clone(), &state, endpoint)?
-        .startup_timeout(Duration::from_secs(25))?;
+    let options = ManagedOptions::new(
+        prepared.program().clone(),
+        verysync_sidecar::LocalAbsolutePath::parse(&state).unwrap(),
+        crate::test_net::managed_bind_target(&state, &endpoint)?,
+    )?
+    .startup_timeout(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(25)).unwrap());
     let mut instance = ManagedInstance::start(options).await?;
     assert_eq!(instance.program_info().sha256, prepared.executable_sha256());
     assert_eq!(instance.program_info().version, "v2.33.2");

@@ -1,36 +1,9 @@
 //! Reported synchronization snapshots, independent of business-batch completion.
-use crate::{Error, FolderId, Result};
+use crate::FolderId;
+pub use crate::ListPage;
 use serde::{Deserialize, Deserializer};
 use std::{collections::BTreeMap, fmt};
 
-/// One explicit bounded page. No method silently follows additional pages.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ListPage {
-    pub(crate) number: u32,
-    pub(crate) per_page: u16,
-}
-impl ListPage {
-    /// Select a nonzero page and 1..=1000 items, keeping the item offset within
-    /// signed 32-bit range for the baseline's smaller official architectures.
-    pub fn new(number: u32, per_page: u16) -> Result<Self> {
-        if number == 0
-            || per_page == 0
-            || per_page > 1000
-            || u64::from(number) * u64::from(per_page) > i32::MAX as u64
-        {
-            return Err(Error::InvalidConfiguration{reason:"page and item count must be nonzero, at most 1000 items, with a signed 32-bit item offset"});
-        }
-        Ok(Self { number, per_page })
-    }
-    /// Requested one-based page number.
-    pub fn number(self) -> u32 {
-        self.number
-    }
-    /// Requested item limit, independent of actual response length.
-    pub fn per_page(self) -> u16 {
-        self.per_page
-    }
-}
 fn percent<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<f64, D::Error> {
     let value = f64::deserialize(d)?;
     if value.is_finite() && (0.0..=100.0).contains(&value) {

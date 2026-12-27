@@ -51,14 +51,15 @@ fn replies(data: &[u8], full: bool) -> Vec<Reply> {
 fn remote() -> TestResult<ResourcePath> {
     Ok(
         ResourcePath::root(ResourceVolumeId::parse("test-volume")?, PathStyle::Unix)
-            .child("item")?,
+            .child(&verysync_sidecar::files::PathSegment::parse("item").unwrap())?,
     )
 }
 
 fn limits(budget: Duration, diagnostics: &OperationDiagnostics) -> VerifiedDownloadOptions {
-    VerifiedDownloadOptions::new(
-        1024,
-        OperationOptions::new(budget).with_diagnostics(diagnostics.clone()),
+    VerifiedDownloadOptions::with_operation(
+        verysync_sidecar::ByteLimit::new(1024).unwrap(),
+        OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(budget).unwrap())
+            .with_diagnostics(diagnostics.clone()),
     )
 }
 
@@ -168,7 +169,11 @@ async fn download_receipt_retains_a_real_error_before_the_body_assertion() -> Te
     let receipt = ControlReceipt::begin("missing-parent", budget)?;
     let result = client
         .files()
-        .download_file_and_verify(&remote()?, &output, limits(budget, &diagnostics))
+        .download_file_and_verify(
+            &remote()?,
+            &verysync_sidecar::LocalAbsolutePath::parse(&output).unwrap(),
+            limits(budget, &diagnostics),
+        )
         .await;
     let (row, requests) = receipt
         .end(server, root.path(), &output, &result, &diagnostics)
@@ -224,10 +229,12 @@ async fn download_receipt_retains_real_timeouts_before_and_during_body() -> Test
             budget,
         )?;
         let path = remote()?;
-        let transfer =
-            client
-                .files()
-                .download_file_and_verify(&path, &output, limits(budget, &diagnostics));
+        let destination = verysync_sidecar::LocalAbsolutePath::parse(&output)?;
+        let transfer = client.files().download_file_and_verify(
+            &path,
+            &destination,
+            limits(budget, &diagnostics),
+        );
         tokio::pin!(transfer);
         let result = if during {
             tokio::select! {
@@ -271,7 +278,11 @@ async fn download_receipt_distinguishes_response_length_from_bytes_written_and_s
     let receipt = ControlReceipt::begin("truncated-body", budget)?;
     let result = client
         .files()
-        .download_file_and_verify(&remote()?, &output, limits(budget, &diagnostics))
+        .download_file_and_verify(
+            &remote()?,
+            &verysync_sidecar::LocalAbsolutePath::parse(&output).unwrap(),
+            limits(budget, &diagnostics),
+        )
         .await;
     let (row, requests) = receipt
         .end(server, root.path(), &output, &result, &diagnostics)
@@ -312,10 +323,12 @@ async fn download_receipt_retains_success_and_cleanup_failure_separately() -> Te
         let budget = Duration::from_secs(4);
         let path = remote()?;
         let receipt = ControlReceipt::begin(label, budget)?;
-        let download =
-            client
-                .files()
-                .download_file_and_verify(&path, &output, limits(budget, &diagnostics));
+        let destination = verysync_sidecar::LocalAbsolutePath::parse(&output)?;
+        let download = client.files().download_file_and_verify(
+            &path,
+            &destination,
+            limits(budget, &diagnostics),
+        );
         tokio::pin!(download);
         let obstacle = if obstruction {
             tokio::select! {
@@ -398,7 +411,7 @@ async fn download_receipt_preserves_an_outer_validation_error_and_unknown_sdk_co
         .files()
         .download_file_and_verify(
             &remote()?,
-            Path::new("relative-out"),
+            &verysync_sidecar::LocalAbsolutePath::parse(root.path().join("relative-out/"))?,
             limits(budget, &diagnostics),
         )
         .await;
@@ -411,14 +424,8 @@ async fn download_receipt_preserves_an_outer_validation_error_and_unknown_sdk_co
             &diagnostics,
         )
         .await?;
-    assert!(matches!(
-        result,
-        Err(Error::ResourceTransferRejected { .. })
-    ));
-    assert_eq!(
-        row["outer_error"]["sdk_variant"],
-        "ResourceTransferRejected"
-    );
+    assert!(matches!(result, Err(Error::InvalidInput { .. })));
+    assert_eq!(row["outer_error"]["sdk_variant"], "InvalidInput");
     assert!(row["sdk_body_attempts"].is_null());
     assert_eq!(row["service_body_arrivals"], 0);
     Ok(())
@@ -455,7 +462,8 @@ fn windows_witness_self_birth() -> Option<u64> {
 async fn download_receipt_windows_real_handle_refusal_before_body() -> TestResult {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_WRITE,
+        FILE_ADD_FILE, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
     };
     let external =
         std::env::var_os("VERYSYNC_DOWNLOAD_WITNESS_LOCK_ROOT").map(std::path::PathBuf::from);
@@ -476,8 +484,9 @@ async fn download_receipt_windows_real_handle_refusal_before_body() -> TestResul
         fs::write(&sentinel, SENTINEL)?;
         Some(
             fs::OpenOptions::new()
-                .read(true)
-                .share_mode(FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                // Inventory shares writes, but registration shares only reads.
+                .access_mode(FILE_ADD_FILE)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
                 .open(root)?,
         )
@@ -489,7 +498,11 @@ async fn download_receipt_windows_real_handle_refusal_before_body() -> TestResul
     let receipt = ControlReceipt::begin("native-windows-os32-before-body", budget)?;
     let result = client
         .files()
-        .download_file_and_verify(&remote()?, &output, limits(budget, &diagnostics))
+        .download_file_and_verify(
+            &remote()?,
+            &verysync_sidecar::LocalAbsolutePath::parse(&output)?,
+            limits(budget, &diagnostics),
+        )
         .await;
     let sentinel_intact = fs::read(&sentinel)
         .ok()
@@ -594,7 +607,11 @@ async fn download_receipt_witness_ordinary_baseline() -> TestResult {
     let receipt = ControlReceipt::begin("windows-witness-ordinary", budget)?;
     let result = client
         .files()
-        .download_file_and_verify(&remote()?, &target, limits(budget, &diagnostics))
+        .download_file_and_verify(
+            &remote()?,
+            &verysync_sidecar::LocalAbsolutePath::parse(&target).unwrap(),
+            limits(budget, &diagnostics),
+        )
         .await;
     let (row, requests) = receipt
         .end(server, root.path(), &target, &result, &diagnostics)
@@ -655,8 +672,13 @@ async fn download_receipt_public_download_succeeds_with_diagnostics_disabled() -
         .files()
         .download_file_and_verify(
             &remote()?,
-            &target,
-            VerifiedDownloadOptions::new(1024, OperationOptions::new(Duration::from_secs(8))),
+            &verysync_sidecar::LocalAbsolutePath::parse(&target).unwrap(),
+            VerifiedDownloadOptions::with_operation(
+                verysync_sidecar::ByteLimit::new(1024).unwrap(),
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(8)).unwrap(),
+                ),
+            ),
         )
         .await?;
     let wire = server.wire.clone();
@@ -759,7 +781,7 @@ async fn download_receipt_recovery_prefix_reads_the_same_rolled_back_operation()
         .files()
         .download_file_and_verify(
             &remote()?,
-            &output,
+            &verysync_sidecar::LocalAbsolutePath::parse(&output).unwrap(),
             limits(Duration::from_secs(8), &diagnostics),
         )
         .await?;
@@ -906,9 +928,10 @@ async fn download_receipt_windows_same_call_recovery_after_rollback() -> TestRes
     let remote_path = remote()?;
     let receipt = ControlReceipt::begin("native-windows-same-call-recovery", budget)?;
     let deadline = Instant::now() + budget;
+    let local_output = verysync_sidecar::LocalAbsolutePath::parse(&output)?;
     let download = client.files().download_file_and_verify(
         &remote_path,
-        &output,
+        &local_output,
         limits(budget, &diagnostics),
     );
     tokio::pin!(download);

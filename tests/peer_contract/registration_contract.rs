@@ -128,7 +128,24 @@ async fn persistent_folder_ignore_preserves_other_entries_and_only_patches_that_
     use verysync_sidecar::{DeviceId, FolderId};
     let peer = DeviceId::parse("BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB")?;
     let folder = FolderId::parse("remote ?/#%")?;
-    let other = serde_json::json!({"id":"other","label":"keep","time":"2025-01-01T00:00:00Z","unknown":{"preserved":7}});
+    let other = serde_json::json!({"id":"other","label":"keep","time":"2025-01-01T00:00:00Z"});
+    let mut unknown = other.clone();
+    unknown["unknown"] = serde_json::json!({"preserved":7});
+    let refused = ScriptedServer::start(vec![
+        version("v2.33.2"),identity(),identity(),
+        Reply::json(serde_json::json!({folder.as_str():{"offeredBy":{peer.as_str():{"time":"2026-01-01T00:00:00Z","label":"offered","receiveEncrypted":false,"remoteEncrypted":false}}}})),
+        Reply::json(serde_json::json!({"devices":[{"deviceID":peer.as_str(),"ignoredFolders":[unknown]}]})),
+    ]).await?;
+    let client = Client::connect(refused.options()?).await?;
+    assert!(matches!(
+        client.folders().ignore_offer(&folder, &peer).await,
+        Err(verysync_sidecar::Error::InvalidInput { .. })
+    ));
+    assert!(refused
+        .finish()
+        .await?
+        .iter()
+        .all(|request| request.starts_with("GET ")));
     let new =
         serde_json::json!({"id":folder.as_str(),"label":"offered","time":"2026-01-01T00:00:00Z"});
     let server=ScriptedServer::start(vec![
@@ -229,7 +246,10 @@ async fn device_patch_reports_stale_values_and_rejects_wrong_target_before_write
             .remove(
                 &peer,
                 verysync_sidecar::devices::DeviceRemovalMode::Direct,
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap()
+                )
             )
             .await,
         Err(Error::IdentityMismatch { .. })
@@ -240,10 +260,13 @@ async fn device_patch_reports_stale_values_and_rejects_wrong_target_before_write
             .remove(
                 &DeviceId::parse(ID)?,
                 verysync_sidecar::devices::DeviceRemovalMode::Direct,
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap()
+                )
             )
             .await,
-        Err(Error::LocalDeviceProtected)
+        Err(Error::LocalDeviceProtected { .. })
     ));
     let requests = server.finish().await?;
     let patches: Vec<_> = requests
@@ -284,7 +307,7 @@ async fn device_delete_readback_failure_is_unknown_without_retry_or_file_flags()
     .await?;
     let client = Client::connect(server.options()?).await?;
     assert!(
-        matches!(client.devices().remove(&peer, verysync_sidecar::devices::DeviceRemovalMode::Direct, verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))).await,Err(Error::MutationOutcomeUnknown { source,.. }) if matches!(*source,Error::InvalidResponse { .. }))
+        matches!(client.devices().remove(&peer, verysync_sidecar::devices::DeviceRemovalMode::Direct, verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap())).await,Err(Error::MutationOutcomeUnknown { source,.. }) if matches!(*source,Error::InvalidResponse { .. }))
     );
     let requests = server.finish().await?;
     let deletes: Vec<_> = requests
@@ -425,7 +448,7 @@ async fn modifying_request_failure_has_an_explicit_unknown_outcome_without_retry
             identity(),
             identity(),
             Reply::json(serde_json::json!({"folders":[]})),
-            Reply::json(serde_json::json!({"vendorDefault":true})),
+            Reply::json(serde_json::json!({"vendorDefault":true,"paused":false,"label":""})),
             Reply {
                 status: 500,
                 body: KEY.as_bytes().to_vec(),
@@ -510,7 +533,7 @@ async fn folder_update_sends_only_requested_fields_and_reports_stale_readback() 
     ));
     assert!(matches!(
         client.folders().update(&id, &FolderPatch::default()).await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     for unsafe_segment in [".", ".."] {
         assert!(matches!(
@@ -518,7 +541,7 @@ async fn folder_update_sends_only_requested_fields_and_reports_stale_readback() 
                 .folders()
                 .set_paused(&FolderId::parse(unsafe_segment)?, true)
                 .await,
-            Err(Error::InvalidConfiguration { .. })
+            Err(Error::InvalidInput { .. })
         ));
     }
     let requests = server.finish().await?;
@@ -700,12 +723,13 @@ async fn unregister_reports_unknown_when_either_readback_identity_check_finds_a_
         let Error::MutationOutcomeUnknown {
             operation: "read back unregistered folder",
             source,
+            ..
         } = &error
         else {
             return Err("changed readback identity must remain an unknown mutation".into());
         };
         assert!(matches!(source.as_ref(),
-            Error::IdentityMismatch { expected, actual }
+            Error::IdentityMismatch { expected, actual, .. }
             if *expected == DeviceId::parse(ID)? && *actual == DeviceId::parse(REPLACEMENT)?
         ));
         bridge.await??;
@@ -775,8 +799,8 @@ async fn unregister_readback_failure_remains_unknown_without_a_second_delete() -
             "unregister folder"
         };
         assert!(
-            matches!(&error, Error::MutationOutcomeUnknown { operation: actual, source }
-            if *actual == operation && matches!(source.as_ref(), Error::Http { response } if response.status() == 503))
+            matches!(&error, Error::MutationOutcomeUnknown { operation: actual, source, .. }
+            if *actual == operation && matches!(source.as_ref(), Error::Http { response, .. } if response.status() == 503))
         );
         let shown = format!(
             "{error} {error:?} {}",

@@ -11,6 +11,8 @@ use crate::{
     OperationSummary, Result,
 };
 
+crate::internal::redact::private_debug!(LocalSyncRegistrationChange<'_>);
+
 /// Apply one change to a reviewed exact Local Sync registration.
 #[non_exhaustive]
 pub enum LocalSyncRegistrationChange<'a> {
@@ -33,7 +35,7 @@ pub struct LocalSyncRegistrationChangeReport {
     /// Original PUT or DELETE dispatch facts.
     pub write: ManagementWriteEvidence,
     /// Original result. An empty reply means the registration already matched.
-    pub original: Result<Option<crate::ResponseDiagnostic>>,
+    pub original: Result<Option<crate::ResponseReceipt>>,
     /// Whether the exact job ID is currently registered on the original engine.
     pub registration_present: Option<bool>,
     /// Whether the selected update fields match, when applicable.
@@ -294,8 +296,8 @@ impl LocalSyncWorkflowOptions {
 
     /// Select a native page size from 1 through 1,000. Smaller pages are
     /// useful for management connections with a small response bound.
-    pub fn page_size(mut self, page_size: u16) -> Self {
-        self.page_size = page_size;
+    pub fn page_size(mut self, page_size: crate::PageSize) -> Self {
+        self.page_size = page_size.get();
         self
     }
 
@@ -328,10 +330,6 @@ pub enum LocalSyncRunOutcome {
     /// The original run or its result cannot be established from available evidence.
     Unconfirmed,
 }
-
-const LEGACY_RECEIPT_BYTES: usize = 32 * 1024;
-// 10,000 ranges with two 20-digit endpoints, plus the escaped bounded IDs.
-const RECEIPT_BYTES: usize = 448 * 1024;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -375,8 +373,7 @@ impl ReceiptSelection {
 /// An application-owned reference to one acknowledged run. Store the encoded
 /// form in a private location. It contains IDs but no credentials or authority
 /// to submit another run. A later observer uses an independently selected client.
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Serialize)]
 #[must_use]
 pub struct LocalSyncRunReceipt {
     pub(crate) schema: u16,
@@ -412,43 +409,34 @@ impl LocalSyncRunReceipt {
     ///
     /// A new version-2 receipt carries the original selection as ranges.
     /// A decoded version-1 receipt can still be encoded in its original format.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EncodingFailed` if serialization fails or `LimitExceeded` if the encoded data
+    /// exceeds its byte budget.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        self.verify()?;
-        let bytes = serde_json::to_vec(self).map_err(|_| {
-            crate::local_sync::invalid("could not encode the Local Sync run receipt")
-        })?;
-        self.verify_size(bytes.len())?;
-        Ok(bytes)
+        self.encode_bounded().map_err(|error| {
+            crate::core::validation_at(
+                error,
+                crate::error::context!("LocalSyncRunReceipt::encode", Persist),
+            )
+        })
     }
 
-    /// Read a version-1 or version-2 receipt. Version 1 retained counts only.
-    /// A subset of a preview cannot be confirmed from a version-1 receipt.
+    /// Decode a v1 receipt up to 32 KiB or a v2 receipt up to 448 KiB.
+    /// A v1 receipt retains counts only and cannot confirm a subset.
+    ///
+    /// # Errors
+    ///
+    /// Returns `LimitExceeded` for oversized input or `InvalidInput` if the receipt is malformed,
+    /// unsupported or internally inconsistent.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > RECEIPT_BYTES {
-            return Err(crate::local_sync::invalid(
-                "the Local Sync run receipt exceeds its size limit",
-            ));
-        }
-        let receipt: Self = serde_json::from_slice(bytes).map_err(|_| {
-            crate::local_sync::invalid("the Local Sync run receipt has an invalid format")
-        })?;
-        receipt.verify_size(bytes.len())?;
-        receipt.verify()?;
-        Ok(receipt)
-    }
-
-    fn verify_size(&self, size: usize) -> Result<()> {
-        let limit = if self.schema == 1 {
-            LEGACY_RECEIPT_BYTES
-        } else {
-            RECEIPT_BYTES
-        };
-        if size > limit {
-            return Err(crate::local_sync::invalid(
-                "the Local Sync run receipt exceeds its size limit",
-            ));
-        }
-        Ok(())
+        Self::decode_bounded(bytes).map_err(|error| {
+            crate::core::validation_at(
+                error,
+                crate::error::context!("LocalSyncRunReceipt::decode", Validate, Some("bytes")),
+            )
+        })
     }
 
     pub(crate) fn verify(&self) -> Result<()> {
@@ -650,7 +638,7 @@ impl fmt::Display for LocalSyncRunReport {
                 run.summary.completed, run.summary.failed, run.summary.skipped
             )?;
         }
-        if let Some(Error::InvalidConfiguration { reason }) = &self.observation_error {
+        if let Some(Error::InvalidInput { reason, .. }) = &self.observation_error {
             write!(f, " The check stopped because {reason}.")?;
         }
         if self.outcome == LocalSyncRunOutcome::NotSubmitted {

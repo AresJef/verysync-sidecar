@@ -78,8 +78,9 @@ async fn protocol_effects(protocol: StorageProtocol) -> TestResult {
     } else {
         10
     };
-    let settings = options(&root.join("core"))?
-        .management_request_timeout(Duration::from_secs(request_seconds))?;
+    let settings = options(&root.join("core"))?.management_request_timeout(
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(request_seconds)).unwrap(),
+    );
     let mut core = ManagedInstance::start(settings).await?;
     let identity = core.client().instance().device_id.clone();
     let authentication_started = std::time::Instant::now();
@@ -111,24 +112,39 @@ async fn protocol_effects(protocol: StorageProtocol) -> TestResult {
     assert!(!probe.time_precision.is_empty());
     core.client()
         .local_sync()
-        .create_storage_directory(&server.endpoint, "", "created 中文 %")
+        .create_storage_directory(
+            &server.endpoint,
+            &verysync_sidecar::folders::FolderScope::Root,
+            &verysync_sidecar::files::PathSegment::parse("created \u{4e2d}\u{6587} %")?,
+        )
         .await?;
     assert!(server.share.join("created 中文 %").is_dir());
     let listed = core
         .client()
         .local_sync()
-        .browse_storage_endpoint(&server.endpoint, "")
+        .browse_storage_endpoint(
+            &server.endpoint,
+            &verysync_sidecar::folders::FolderScope::Root,
+        )
         .await?;
     assert!(listed
         .entries
         .iter()
         .any(|e| e.path == "created 中文 %" && e.directory));
-    let local = StorageEndpoint::local(TargetPath::local(&source))?;
+    let local = verysync_sidecar::sync::StorageTarget::new(
+        verysync_sidecar::sync::StorageBackend::Basic(TargetPath::local(
+            verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap(),
+        )),
+        1,
+        verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+    )?;
     let options = CreateLocalSyncJob::new(
         "Explicit synthetic protocol job",
         local,
         server.endpoint.clone(),
-        LocalSyncMode::MirrorAToB,
+        LocalSyncMode::MirrorAToB {
+            delete_extraneous: false,
+        },
     )?
     .ignore_permissions(true);
     let job = core.client().local_sync().create_job(&options).await?;
@@ -136,7 +152,7 @@ async fn protocol_effects(protocol: StorageProtocol) -> TestResult {
         Ok(run) => run,
         Err(error) => {
             if let Some(native) = error.downcast_ref::<verysync_sidecar::Error>() {
-                storage_diagnostic::native_rejection(native, &server.endpoint, &root);
+                storage_diagnostic::native_rejection(native, server.endpoint.endpoint(), &root);
             }
             return Err(error);
         }
@@ -156,7 +172,11 @@ async fn protocol_effects(protocol: StorageProtocol) -> TestResult {
     let results = core
         .client()
         .local_sync()
-        .run_results(&job.job_id, &completed.id, 0, 100)
+        .run_results(
+            &job.job_id,
+            &completed.id,
+            verysync_sidecar::sync::OffsetPage::new(0, verysync_sidecar::PageSize::new(100)?)?,
+        )
         .await?;
     assert!(results
         .iter()
@@ -221,7 +241,10 @@ async fn public_ftp_anonymous_authentication_has_actual_refusal_and_data_effects
     let denied = core
         .client()
         .local_sync()
-        .browse_storage_endpoint(&peer.bad_endpoint, "")
+        .browse_storage_endpoint(
+            &peer.bad_endpoint,
+            &verysync_sidecar::folders::FolderScope::Root,
+        )
         .await
         .expect_err("anonymous-only peer must refuse an ordinary named user");
     let cause = match &denied {
@@ -242,7 +265,10 @@ async fn public_ftp_anonymous_authentication_has_actual_refusal_and_data_effects
     let listing = core
         .client()
         .local_sync()
-        .browse_storage_endpoint(&peer.endpoint, "")
+        .browse_storage_endpoint(
+            &peer.endpoint,
+            &verysync_sidecar::folders::FolderScope::Root,
+        )
         .await?;
     assert!(listing.entries.iter().any(|x| x.path == "sentinel.bin"));
     let job = core
@@ -251,9 +277,17 @@ async fn public_ftp_anonymous_authentication_has_actual_refusal_and_data_effects
         .create_job(
             &CreateLocalSyncJob::new(
                 "explicit anonymous FTP",
-                StorageEndpoint::local(TargetPath::local(&source))?,
+                verysync_sidecar::sync::StorageTarget::new(
+                    verysync_sidecar::sync::StorageBackend::Basic(TargetPath::local(
+                        verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap(),
+                    )),
+                    1,
+                    verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+                )?,
                 peer.endpoint.clone(),
-                LocalSyncMode::MirrorAToB,
+                LocalSyncMode::MirrorAToB {
+                    delete_extraneous: false,
+                },
             )?
             .ignore_permissions(true),
         )
@@ -324,7 +358,10 @@ async fn public_https_webdav_rejects_untrusted_certificate_and_requires_explicit
     std::fs::write(peer.share.join("sentinel.bin"), b"TLS target-only")?;
     let mut core = ManagedInstance::start(options(&root.join("core"))?).await?;
     let identity = core.client().instance().device_id.clone();
-    let checked = peer.endpoint.clone().insecure_tls(false)?;
+    let checked = storage_service::configured_target(
+        peer.endpoint.endpoint(),
+        serde_json::json!({"insecureTls":false}),
+    )?;
     let refused = core
         .client()
         .local_sync()
@@ -338,7 +375,7 @@ async fn public_https_webdav_rejects_untrusted_certificate_and_requires_explicit
         return Err("expected a completed native TLS refusal, not a management timeout".into());
     };
     let response = match refusal.as_ref() {
-        Error::Api { response, .. } | Error::Http { response } => response,
+        Error::Api { response, .. } | Error::Http { response, .. } => response,
         error => return Err(format!("expected native TLS response, observed {error:?}").into()),
     };
     let text = String::from_utf8_lossy(response.body_bytes()).to_ascii_lowercase();
@@ -347,7 +384,10 @@ async fn public_https_webdav_rejects_untrusted_certificate_and_requires_explicit
             && (text.contains("unknown authority") || text.contains("untrusted"))
     );
     assert!(!peer.share.join("tls-payload.bin").exists());
-    let permitted = checked.insecure_tls(true)?;
+    let permitted = storage_service::configured_target(
+        checked.endpoint(),
+        serde_json::json!({"insecureTls":true}),
+    )?;
     core.client()
         .local_sync()
         .probe_storage_endpoint(&permitted)
@@ -355,7 +395,10 @@ async fn public_https_webdav_rejects_untrusted_certificate_and_requires_explicit
     let credentials_error = core
         .client()
         .local_sync()
-        .probe_storage_endpoint(&peer.bad_endpoint.clone().insecure_tls(true)?)
+        .probe_storage_endpoint(&storage_service::configured_target(
+            peer.bad_endpoint.endpoint(),
+            serde_json::json!({"insecureTls":true}),
+        )?)
         .await
         .expect_err("TLS bypass must not bypass authentication");
     let credentials_cause = match &credentials_error {
@@ -375,9 +418,17 @@ async fn public_https_webdav_rejects_untrusted_certificate_and_requires_explicit
         .create_job(
             &CreateLocalSyncJob::new(
                 "explicit synthetic TLS",
-                StorageEndpoint::local(TargetPath::local(&source))?,
+                verysync_sidecar::sync::StorageTarget::new(
+                    verysync_sidecar::sync::StorageBackend::Basic(TargetPath::local(
+                        verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap(),
+                    )),
+                    1,
+                    verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+                )?,
                 permitted,
-                LocalSyncMode::MirrorAToB,
+                LocalSyncMode::MirrorAToB {
+                    delete_extraneous: false,
+                },
             )?
             .ignore_permissions(true),
         )
@@ -425,9 +476,15 @@ async fn public_smb_domain_ntlm_and_guest_selection_have_actual_peer_and_data_ef
         let mut core = ManagedInstance::start(options(&root.join("core"))?).await?;
         let identity = core.client().instance().device_id.clone();
         let bad = if mode == "domain" {
-            peer.endpoint.clone().smb_domain("WRONG-SYNTHETIC")?
+            storage_service::configured_target(
+                peer.endpoint.endpoint(),
+                serde_json::json!({"domain":"WRONG-SYNTHETIC"}),
+            )?
         } else {
-            peer.bad_endpoint.clone().smb_guest(false)?
+            storage_service::configured_target(
+                peer.bad_endpoint.endpoint(),
+                serde_json::json!({"guest":false}),
+            )?
         };
         let refusal = core
             .client()
@@ -447,7 +504,10 @@ async fn public_smb_domain_ntlm_and_guest_selection_have_actual_peer_and_data_ef
             "expected native refusal rather than timeout: {cause:?}"
         );
         if mode == "domain" {
-            let wrong_password = peer.bad_endpoint.clone().smb_domain("VS-SYNTHETIC")?;
+            let wrong_password = storage_service::configured_target(
+                peer.bad_endpoint.endpoint(),
+                serde_json::json!({"domain":"VS-SYNTHETIC"}),
+            )?;
             let error = core
                 .client()
                 .local_sync()
@@ -473,9 +533,17 @@ async fn public_smb_domain_ntlm_and_guest_selection_have_actual_peer_and_data_ef
             .create_job(
                 &CreateLocalSyncJob::new(
                     "explicit SMB authentication",
-                    StorageEndpoint::local(TargetPath::local(&source))?,
+                    verysync_sidecar::sync::StorageTarget::new(
+                        verysync_sidecar::sync::StorageBackend::Basic(TargetPath::local(
+                            verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap(),
+                        )),
+                        1,
+                        verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+                    )?,
                     peer.endpoint.clone(),
-                    LocalSyncMode::MirrorAToB,
+                    LocalSyncMode::MirrorAToB {
+                        delete_extraneous: false,
+                    },
                 )?
                 .ignore_permissions(true),
             )
@@ -539,26 +607,43 @@ async fn public_sftp_inline_key_copies_real_bytes_and_preserves_native_probe_bou
         peer.share.join("sentinel.bin"),
         b"retained destination bytes",
     )?;
-    let user = peer.endpoint.extra()["user"]
+    let user = peer.endpoint.endpoint().extra()["user"]
         .as_str()
         .ok_or("synthetic user absent")?;
-    let base = peer.endpoint.clone().credentials(user, "")?;
-    let good = base.clone().private_key_pem(std::fs::read_to_string(
-        root.join("synthetic-client-key.pem"),
-    )?)?;
-    let wrong = base.private_key_pem(std::fs::read_to_string(
-        root.join("synthetic-host-key.pem"),
-    )?)?;
-    let mut core = ManagedInstance::start(
-        options(&root.join("core"))?.management_request_timeout(Duration::from_secs(30))?,
-    )
+    let key_target = |name: &str| -> TestResult<verysync_sidecar::sync::StorageTarget> {
+        use verysync_sidecar::sync::{
+            NativeTimeoutOverride, SftpPrivateKey, StorageBackend, StorageRemoteUri, StorageTarget,
+        };
+        Ok(StorageTarget::new(
+            StorageBackend::Sftp {
+                uri: StorageRemoteUri::parse(
+                    StorageProtocol::Sftp,
+                    peer.endpoint.endpoint().uri(),
+                )?,
+                key: Some(SftpPrivateKey::InlinePem(std::fs::read_to_string(
+                    root.join(name),
+                )?)),
+                channels: None,
+                compression: None,
+                insecure_tls: Some(true),
+            },
+            1,
+            NativeTimeoutOverride::Seconds(std::num::NonZeroU16::new(6).unwrap()),
+        )?
+        .credentials(user, "")?)
+    };
+    let good = key_target("synthetic-client-key.pem")?;
+    let wrong = key_target("synthetic-host-key.pem")?;
+    let mut core = ManagedInstance::start(options(&root.join("core"))?.management_request_timeout(
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
+    ))
     .await?;
     let identity = core.client().instance().device_id.clone();
     let started = std::time::Instant::now();
     let bad = core
         .client()
         .local_sync()
-        .browse_storage_endpoint(&wrong, "")
+        .browse_storage_endpoint(&wrong, &verysync_sidecar::folders::FolderScope::Root)
         .await
         .unwrap_err();
     assert!(
@@ -579,7 +664,7 @@ async fn public_sftp_inline_key_copies_real_bytes_and_preserves_native_probe_bou
         return Err("expected native probe outcome boundary".into());
     };
     let response = match *cause {
-        Error::Api { response, .. } | Error::Http { response } => response,
+        Error::Api { response, .. } | Error::Http { response, .. } => response,
         _ => return Err("expected actual native probe error, not request timeout".into()),
     };
     let native: serde_json::Value = serde_json::from_slice(response.body_bytes())?;
@@ -590,7 +675,7 @@ async fn public_sftp_inline_key_copies_real_bytes_and_preserves_native_probe_bou
     let listing = core
         .client()
         .local_sync()
-        .browse_storage_endpoint(&good, "")
+        .browse_storage_endpoint(&good, &verysync_sidecar::folders::FolderScope::Root)
         .await?;
     assert!(listing
         .entries
@@ -602,9 +687,17 @@ async fn public_sftp_inline_key_copies_real_bytes_and_preserves_native_probe_bou
         .create_job(
             &CreateLocalSyncJob::new(
                 "explicit inline key",
-                StorageEndpoint::local(TargetPath::local(&source))?,
+                verysync_sidecar::sync::StorageTarget::new(
+                    verysync_sidecar::sync::StorageBackend::Basic(TargetPath::local(
+                        verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap(),
+                    )),
+                    1,
+                    verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+                )?,
                 good,
-                LocalSyncMode::MirrorAToB,
+                LocalSyncMode::MirrorAToB {
+                    delete_extraneous: false,
+                },
             )?
             .ignore_permissions(true),
         )
@@ -622,7 +715,7 @@ async fn public_sftp_inline_key_copies_real_bytes_and_preserves_native_probe_bou
     assert_eq!(core.client().system_status().await?.device_id, identity);
     let exit = core
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(15),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
@@ -655,13 +748,13 @@ async fn private_ca_https_webdav_trusted_chain_hostname_credentials_and_data_are
         std::fs::write(source.join("trusted TLS %.bin"), &payload)?;
         let mut peer = storage_service::Service::start_private_ca_https(&root)?;
         std::fs::write(peer.share.join("sentinel.bin"), b"trusted TLS target-only")?;
-        let uri = peer.endpoint.uri();
+        let uri = peer.endpoint.endpoint().uri();
         isolated_case_child::handoff(
             &root,
             &serde_json::json!({
             "uri":uri,"wrong":uri.replacen("localhost","127.0.0.1",1),
-            "user":peer.endpoint.extra()["user"],"password":peer.endpoint.extra()["password"],
-            "bad":peer.bad_endpoint.extra()["password"],"share":peer.share,"source":source,
+            "user":peer.endpoint.endpoint().extra()["user"],"password":peer.endpoint.endpoint().extra()["password"],
+            "bad":peer.bad_endpoint.endpoint().extra()["password"],"share":peer.share,"source":source,
             "ca":peer.ca_sha256,"leaf":peer.leaf_sha256}),
         )?;
         let result = isolated_case_child::exact(
@@ -710,15 +803,17 @@ async fn dav_child(root: std::path::PathBuf, payload: Vec<u8>, prefix: &str) -> 
     let share = root.join("synthetic-share");
     assert_eq!(PathBuf::from(field("source")?), source);
     assert_eq!(PathBuf::from(field("share")?), share);
-    let endpoint = |uri: &str, password: &str| -> TestResult<StorageEndpoint> {
-        Ok(
-            StorageEndpoint::remote(StorageProtocol::WebDav, field(uri)?)?
-                .credentials(field("user")?, field(password)?)?
-                .insecure_tls(false)?,
-        )
-    };
+    let endpoint =
+        |uri: &str, password: &str| -> TestResult<verysync_sidecar::sync::StorageTarget> {
+            let target = storage_service::remote_target(StorageProtocol::WebDav, field(uri)?)?
+                .credentials(field("user")?, field(password)?)?;
+            storage_service::configured_target(
+                target.endpoint(),
+                serde_json::json!({"insecureTls":false}),
+            )
+        };
     let checked = endpoint("uri", "password")?;
-    assert!(checked.uri().starts_with("https://localhost:"));
+    assert!(checked.endpoint().uri().starts_with("https://localhost:"));
     let wrong_host = endpoint("wrong", "password")?;
     let bad = endpoint("uri", "bad")?;
     let mut core = ManagedInstance::start(options(&root.join("core"))?).await?;
@@ -738,7 +833,7 @@ async fn dav_child(root: std::path::PathBuf, payload: Vec<u8>, prefix: &str) -> 
         error => error,
     };
     let response = match cause {
-        Error::Api { response, .. } | Error::Http { response } => response,
+        Error::Api { response, .. } | Error::Http { response, .. } => response,
         error => {
             return Err(
                 format!("expected completed native hostname refusal, observed {error:?}").into(),
@@ -774,9 +869,17 @@ async fn dav_child(root: std::path::PathBuf, payload: Vec<u8>, prefix: &str) -> 
         .create_job(
             &CreateLocalSyncJob::new(
                 "strict trusted HTTPS",
-                StorageEndpoint::local(TargetPath::local(&source))?,
+                verysync_sidecar::sync::StorageTarget::new(
+                    verysync_sidecar::sync::StorageBackend::Basic(TargetPath::local(
+                        verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap(),
+                    )),
+                    1,
+                    verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+                )?,
                 checked,
-                LocalSyncMode::MirrorAToB,
+                LocalSyncMode::MirrorAToB {
+                    delete_extraneous: false,
+                },
             )?
             .ignore_permissions(true),
         )
@@ -790,7 +893,10 @@ async fn dav_child(root: std::path::PathBuf, payload: Vec<u8>, prefix: &str) -> 
     assert_disabled_insecure_tls_readback(&retained.side_b);
     core.client()
         .local_sync()
-        .probe_storage_endpoint(&retained.side_b)
+        .probe_storage_endpoint(&verysync_sidecar::sync::StorageTarget::from_snapshot(
+            &retained.side_b,
+            verysync_sidecar::PathStyle::Unix,
+        )?)
         .await?;
     let next_payload = vec![0x93; 131072];
     std::fs::write(source.join("after-restart.bin"), &next_payload)?;
@@ -853,8 +959,11 @@ async fn public_strict_storage_tls_flag_survives_create_update_and_restart() -> 
             peer.share.join("sentinel.bin"),
             b"destination-only TLS configuration sentinel",
         )?;
-        let selected = peer.endpoint.clone().insecure_tls(false)?;
-        let mut other_fields = selected.extra().clone();
+        let selected = storage_service::configured_target(
+            peer.endpoint.endpoint(),
+            serde_json::json!({"insecureTls":false}),
+        )?;
+        let mut other_fields = selected.endpoint().extra().clone();
         other_fields.remove("insecureTls");
         let mut core = ManagedInstance::start(options(&root.join("core"))?).await?;
         let identity = core.client().instance().device_id.clone();
@@ -864,9 +973,17 @@ async fn public_strict_storage_tls_flag_survives_create_update_and_restart() -> 
             .create_job(
                 &CreateLocalSyncJob::new(
                     "explicit strict TLS flag",
-                    StorageEndpoint::local(TargetPath::local(&source))?,
+                    verysync_sidecar::sync::StorageTarget::new(
+                        verysync_sidecar::sync::StorageBackend::Basic(TargetPath::local(
+                            verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap(),
+                        )),
+                        1,
+                        verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+                    )?,
                     selected.clone(),
-                    LocalSyncMode::MirrorAToB,
+                    LocalSyncMode::MirrorAToB {
+                        delete_extraneous: false,
+                    },
                 )?
                 .enabled(false)
                 .ignore_permissions(true),
@@ -879,7 +996,10 @@ async fn public_strict_storage_tls_flag_survives_create_update_and_restart() -> 
             .local_sync()
             .update_job(
                 &job.job_id,
-                &LocalSyncJobPatch::default().side_b(peer.endpoint.clone().insecure_tls(true)?),
+                &LocalSyncJobPatch::default().target_b(storage_service::configured_target(
+                    peer.endpoint.endpoint(),
+                    serde_json::json!({"insecureTls":true}),
+                )?),
             )
             .await?;
         assert!(bypass.requested_fields_match);
@@ -892,7 +1012,7 @@ async fn public_strict_storage_tls_flag_survives_create_update_and_restart() -> 
             .local_sync()
             .update_job(
                 &job.job_id,
-                &LocalSyncJobPatch::default().side_b(selected.clone()),
+                &LocalSyncJobPatch::default().target_b(selected.clone()),
             )
             .await?;
         assert!(strict.requested_fields_match);
@@ -900,7 +1020,7 @@ async fn public_strict_storage_tls_flag_survives_create_update_and_restart() -> 
         crate::lifecycle::restart(&mut core).await?;
         let retained = core.client().local_sync().job(&job.job_id).await?;
         assert!(!retained.enabled);
-        assert_eq!(retained.side_b.uri(), selected.uri());
+        assert_eq!(retained.side_b.uri(), selected.endpoint().uri());
         assert_disabled_insecure_tls_readback(&retained.side_b);
         for (name, value) in &other_fields {
             assert!(
@@ -912,7 +1032,10 @@ async fn public_strict_storage_tls_flag_survives_create_update_and_restart() -> 
             let refusal = core
                 .client()
                 .local_sync()
-                .probe_storage_endpoint(&retained.side_b)
+                .probe_storage_endpoint(&verysync_sidecar::sync::StorageTarget::from_snapshot(
+                    &retained.side_b,
+                    verysync_sidecar::PathStyle::Unix,
+                )?)
                 .await
                 .expect_err("omitted false default must not bypass untrusted certificates");
             let cause = match &refusal {
@@ -920,7 +1043,7 @@ async fn public_strict_storage_tls_flag_survives_create_update_and_restart() -> 
                 error => error,
             };
             let response = match cause {
-                Error::Api { response, .. } | Error::Http { response } => response,
+                Error::Api { response, .. } | Error::Http { response, .. } => response,
                 error => {
                     return Err(format!("native certificate refusal required: {error:?}").into())
                 }
@@ -943,7 +1066,7 @@ async fn public_strict_storage_tls_flag_survives_create_update_and_restart() -> 
         assert_eq!(core.client().system_status().await?.device_id, identity);
         let exit = core
             .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(15),
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
             ))
             .await
             .and_then(crate::lifecycle::confirmed_exit)?;

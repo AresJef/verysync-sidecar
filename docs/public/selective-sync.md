@@ -7,7 +7,7 @@ destination for already received files. Verify the selected files after they
 appear on disk.
 
 `folders().browse_selective` reads one actual tree for an exact configured folder. Choose
-`SelectiveScope::FolderRoot` or an explicit target-relative file/directory path.
+`FolderScope::Root` or an explicit target-relative file/directory path.
 `SelectiveBrowseOptions` defaults to one level and bounds depth to 1..=32.
 Directory filtering is sent only when enabled: the fixed engine treats the
 presence of `dirsonly`, including the string `false`, as a directory-only request.
@@ -31,11 +31,11 @@ changed-identity errors do not become empty trees/pages.
 
 ```no_run
 # async fn example(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::{folders::SelectiveBrowseOptions, folders::SelectiveScope, folders::SelectiveSearchOptions};
+use verysync_sidecar::{folders::SelectiveBrowseOptions, folders::FolderScope, folders::SelectiveSearchOptions};
 let tree = client.folders().browse_selective(folder,
-    &SelectiveBrowseOptions::new(SelectiveScope::FolderRoot).levels(2)).await?;
+    &SelectiveBrowseOptions::new(FolderScope::Root).levels(2)).await?;
 let page = client.folders().search_selective(folder,
-    &SelectiveSearchOptions::new("sample")?.limit(20)).await?;
+    &SelectiveSearchOptions::new("sample")?.limit(verysync_sidecar::PageSize::new(20)?)).await?;
 # let _ = (tree, page);
 # Ok(()) }
 ```

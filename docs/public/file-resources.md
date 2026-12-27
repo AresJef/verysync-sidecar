@@ -7,9 +7,8 @@ filesystem path or storage-backend address. It is never opened automatically
 on the controller. Errors and unknown schemas are not converted to empty lists.
 
 `ResourcePath` binds a logical relative path to one volume with explicit target
-syntax. Use `TargetPath::local` with native `Path`/`PathBuf` operations for a
-matching local engine, or `TargetPath::remote` for a remote target. Windows
-separators are interpreted using Windows rules even on a Unix controller.
+syntax. Parse a `RelativeSubpath` and pass the volume and target `PathStyle`
+to `ResourcePath::relative`. Append individual names with a `PathSegment`.
 Windows device names, drive/stream syntax and invalid filename characters are
 refused; Unix backslashes and non-NUL control filenames are retained. Dot,
 parent, rooted and empty components are refused without lexical normalization.
@@ -18,9 +17,9 @@ URL components are encoded once, retaining literal percent signs and Unicode.
 ```rust,no_run
 # async fn inspect(client: &verysync_sidecar::Client,
 #     volume: verysync_sidecar::files::ResourceVolumeId) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::{PathStyle, files::ResourceChecksum, files::ResourcePath, TargetPath};
-let relative = TargetPath::remote(PathStyle::Unix, "reports/二 空格 %.txt")?;
-let path = ResourcePath::relative(volume, &relative)?;
+use verysync_sidecar::{PathStyle, files::ResourceChecksum, files::ResourcePath};
+let relative = verysync_sidecar::RelativeSubpath::parse("reports/二 空格 %.txt")?;
+let path = ResourcePath::relative(volume, PathStyle::Unix, &relative)?;
 let metadata = client.files().resource_info(&path).await?;
 let sha = client.files().resource_checksum(&path, ResourceChecksum::Sha256).await?;
 assert_eq!(sha.len(), 64);
@@ -63,9 +62,9 @@ conditions; no fixed output dimensions are promised.
 ```rust,no_run
 # async fn preview(client: &verysync_sidecar::Client,
 #     volume: verysync_sidecar::files::ResourceVolumeId) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::{PathStyle, files::ResourcePath, TargetPath};
-let input = TargetPath::remote(PathStyle::Unix, "images/sample.png")?;
-let path = ResourcePath::relative(volume, &input)?;
+use verysync_sidecar::{PathStyle, files::ResourcePath};
+let input = verysync_sidecar::RelativeSubpath::parse("images/sample.png")?;
+let path = ResourcePath::relative(volume, PathStyle::Unix, &input)?;
 let preview = client.files().resource_thumbnail(&path).await?;
 assert!(preview.media_type().starts_with("image/"));
 let bytes = preview.body_bytes(); // Private image content; do not log blindly.

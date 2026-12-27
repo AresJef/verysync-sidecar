@@ -5,7 +5,7 @@ someone to submit a change. The preview reads settings for the selected folder
 registrations or the management listener. It leaves both configuration and
 files unchanged.
 
-Call `Client::preview_settings()` with the folder label, folder-level
+Call `Client::preview_settings` with the folder label, folder-level
 pause setting or native listener fields you want to change. Include each folder
 once. Place a listener change last, since it can interrupt management access.
 The preview gives you the checked device, the current and proposed values, and
@@ -13,7 +13,7 @@ the fields that may affect your management connection. Show labels and native
 addresses only in a trusted interface. Ordinary Debug hides private values.
 
 Keep the preview while your application waits for approval. Then give that
-preview to `Client::commit_settings_preview()`. The client checks the device,
+preview to `Client::commit_settings_preview`. The client checks the device,
 engine version and selected values before sending the first write. It checks
 again before each subsequent write and leaves other settings alone. If another
 writer already changed a selected value, inspect the conflict and create a new
@@ -48,7 +48,7 @@ If a step was attempted but the result is uncertain, read the current settings
 before requesting another change. Earlier writes are retained.
 
 A listener step keeps its operation receipt. Use
-`SettingsStepResult::observe_listener()` with a management endpoint, credentials
+`SettingsStepResult::observe_listener` with a management endpoint, credentials
 and HTTPS trust selected by your application. The original acknowledgement
 stays in the result when readback later succeeds. Save the receipt privately
 if you need to check it again. When your application must keep a checkpoint

@@ -26,8 +26,9 @@ impl Client {
         device: &DeviceId,
         config: &Configuration,
     ) -> Result<DeviceIgnoreUpdate> {
-        let body = serde_json::to_value(config).map_err(|_| Error::InvalidConfiguration {
-            reason: "device ignore configuration cannot be encoded",
+        let body = serde_json::to_value(config).map_err(|source| crate::Error::EncodingFailed {
+            source: crate::OpaqueError::new(source, crate::ErrorCategory::LocalSystem),
+            context: crate::error::context!("DevicesClient::ignored_devices", Validate),
         })?;
         let url = self.connection.management_url("rest/config", &[])?;
         self.connection
@@ -43,6 +44,7 @@ impl Client {
             Error::MutationOutcomeUnknown {
                 operation: "read back ignored device",
                 source: Box::new(source),
+                context: crate::error::context!("DevicesClient::ignored_devices", Dispatch),
             }
         })?;
         Ok(DeviceIgnoreUpdate {
@@ -52,13 +54,21 @@ impl Client {
 }
 impl crate::devices::DevicesClient<'_> {
     /// Read persistent ignored-device records without inferring live rejection.
+    ///
+    /// # Errors
+    ///
+    /// Returns request errors directly, including `Transport` and `Timeout`, or `InvalidResponse`
+    /// if the reply cannot be decoded.
     pub async fn ignored_devices(self) -> Result<Vec<IgnoredDevice>> {
-        let config: Configuration = self
-            .0
-            .connection
-            .get_json("read ignored devices", "rest/config")
-            .await?;
-        Ok(config.ignored)
+        crate::error::at_entry!("DevicesClient::ignored_devices", async move {
+            let config: Configuration = self
+                .0
+                .connection
+                .get_json("read ignored devices", "rest/config")
+                .await?;
+            Ok(config.ignored)
+        })
+        .await
     }
 
     /// Persistently ignore one unconfigured remote identity.
@@ -72,51 +82,76 @@ impl crate::devices::DevicesClient<'_> {
     ///
     /// Metadata is left for the engine to supply rather than inventing a time.
     /// Readback alone is not proof that a connection attempt was blocked.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ConfiguredDeviceCannotBeIgnored` for a registered device.
+    /// Preflight failures and explicit access refusals can return directly. If dispatch leaves the
+    /// outcome uncertain, keep [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// and check the affected state before retrying.
     pub async fn ignore(self, device: &DeviceId) -> Result<DeviceIgnoreUpdate> {
-        self.0.require_remote_device(device)?;
-        let _guard = self.0.connection.mutation_lock.lock().await;
-        self.0.system_status().await?;
-        let mut config: Configuration = self
-            .0
-            .connection
-            .get_json("read device ignore configuration", "rest/config")
-            .await?;
-        if config.devices.iter().any(|v| v.id == *device) {
-            return Err(Error::ConfiguredDeviceCannotBeIgnored { id: device.clone() });
-        }
-        if config.ignored.iter().any(|v| v.device_id == *device) {
-            return Ok(DeviceIgnoreUpdate { is_ignored: true });
-        }
-        config.ignored.push(IgnoredDevice {
-            device_id: device.clone(),
-            time: None,
-            name: None,
-            address: None,
-            extra: BTreeMap::new(),
-        });
-        self.0
-            .write_device_ignore_configuration(device, &config)
-            .await
+        crate::error::at_entry!("DevicesClient::ignore", async move {
+            self.0.require_remote_device(device)?;
+            let _guard = self.0.connection.mutation_lock.lock().await;
+            self.0.system_status().await?;
+            let mut config: Configuration = self
+                .0
+                .connection
+                .get_json("read device ignore configuration", "rest/config")
+                .await?;
+            if config.devices.iter().any(|v| v.id == *device) {
+                return Err(Error::ConfiguredDeviceCannotBeIgnored {
+                    id: device.clone(),
+                    context: crate::error::context!("DevicesClient::ignore", Preflight),
+                });
+            }
+            if config.ignored.iter().any(|v| v.device_id == *device) {
+                return Ok(DeviceIgnoreUpdate { is_ignored: true });
+            }
+            config.ignored.push(IgnoredDevice {
+                device_id: device.clone(),
+                time: None,
+                name: None,
+                address: None,
+                extra: BTreeMap::new(),
+            });
+            self.0
+                .write_device_ignore_configuration(device, &config)
+                .await
+        })
+        .await
     }
 
     /// Remove only this exact ignored identity, preserving all other records.
     /// This does not register the peer, create a pending record, or connect it.
     /// It uses the same full-config preservation and external-writer contract.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DeviceNotIgnored` if the entry is absent from the ignore list.
+    /// Preflight failures and explicit access refusals can return directly. If dispatch leaves the
+    /// outcome uncertain, keep [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// and check the affected state before retrying.
     pub async fn unignore(self, device: &DeviceId) -> Result<DeviceIgnoreUpdate> {
-        self.0.require_remote_device(device)?;
-        let _guard = self.0.connection.mutation_lock.lock().await;
-        self.0.system_status().await?;
-        let mut config: Configuration = self
-            .0
-            .connection
-            .get_json("read device unignore configuration", "rest/config")
-            .await?;
-        if !config.ignored.iter().any(|v| v.device_id == *device) {
-            return Err(Error::DeviceNotIgnored);
-        }
-        config.ignored.retain(|v| v.device_id != *device);
-        self.0
-            .write_device_ignore_configuration(device, &config)
-            .await
+        crate::error::at_entry!("DevicesClient::unignore", async move {
+            self.0.require_remote_device(device)?;
+            let _guard = self.0.connection.mutation_lock.lock().await;
+            self.0.system_status().await?;
+            let mut config: Configuration = self
+                .0
+                .connection
+                .get_json("read device unignore configuration", "rest/config")
+                .await?;
+            if !config.ignored.iter().any(|v| v.device_id == *device) {
+                return Err(Error::DeviceNotIgnored {
+                    context: crate::error::context!("DevicesClient::unignore", Preflight),
+                });
+            }
+            config.ignored.retain(|v| v.device_id != *device);
+            self.0
+                .write_device_ignore_configuration(device, &config)
+                .await
+        })
+        .await
     }
 }

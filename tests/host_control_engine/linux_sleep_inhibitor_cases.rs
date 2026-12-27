@@ -107,7 +107,7 @@ mod native {
     }
     async fn observe_sleep(root: u32, known: Vec<(u32, u64)>) -> TestResult<SleepObservation> {
         tokio::task::spawn_blocking(move || {
-            if !proc_identity(root)?.is_some_and(|(group, _)| group == root) {
+            if proc_identity(root)?.is_none_or(|(group, _)| group != root) {
                 return Err("selected owned process group absent".into());
             }
             let expected = [
@@ -277,7 +277,7 @@ mod native {
                         verysync_sidecar::admin::PreferenceChange::Network(
                             &NetworkPatch::default().reconnection_interval_seconds(5),
                         ),
-                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                        OperationOptions::new(NonZeroTimeout::from_secs(30)?),
                     )
                     .await?,
             );
@@ -298,7 +298,7 @@ mod native {
                             .allowed_transports(vec![DeviceTransport::Tcp])
                             .advanced_configuration(
                                 DeviceAdvancedPatch::default().num_connections(1),
-                            )?,
+                            ),
                     ),
                 )
                 .await?;
@@ -309,10 +309,13 @@ mod native {
                 .change_preferences(
                     verysync_sidecar::admin::PreferenceChange::Bandwidth(
                         &BandwidthPatch::default()
-                            .max_send_kib_per_second(1024)
+                            .max_send_kib_per_second(RateLimitKibPerSecond::Limited(
+                                std::num::NonZeroU32::new(1024)
+                                    .ok_or("expected a positive transfer rate")?,
+                            ))
                             .limit_in_lan(true),
                     ),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    OperationOptions::new(NonZeroTimeout::from_secs(30)?),
                 )
                 .await?,
         );
@@ -330,12 +333,21 @@ mod native {
         let af = a
             .client()
             .folders()
-            .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
+            .join(
+                &JoinFolderOptions::new(rw, TargetPath::local(LocalAbsolutePath::parse(&source)?))
+                    .paused(true),
+            )
             .await?;
         let bf = b
             .client()
             .folders()
-            .join(&JoinFolderOptions::new(ro, TargetPath::local(&received)).paused(true))
+            .join(
+                &JoinFolderOptions::new(
+                    ro,
+                    TargetPath::local(LocalAbsolutePath::parse(&received)?),
+                )
+                .paused(true),
+            )
             .await?;
         a.client()
             .folders()
@@ -369,9 +381,7 @@ mod native {
                                 &GeneralOptionsPatch::default()
                                     .disable_system_sleep_on_sync(enabled),
                             ),
-                            verysync_sidecar::OperationOptions::new(
-                                std::time::Duration::from_secs(30),
-                            ),
+                            OperationOptions::new(NonZeroTimeout::from_secs(30)?),
                         )
                         .await?,
                 );

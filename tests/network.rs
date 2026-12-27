@@ -142,8 +142,8 @@ async fn acceptance_pair_observes_real_files_and_disconnect_recovery() -> TestRe
         let keys = a.client().folders().generate_share().await?;
         let rw = a.client().folders().validate_share_key(&keys.read_write_key).await?;
         let ro = b.client().folders().validate_share_key(&keys.read_only_key).await?;
-        let af = a.client().folders().join(&JoinFolderOptions::new(rw, TargetPath::local(source)).paused(true)).await?;
-        let bf = b.client().folders().join(&JoinFolderOptions::new(ro, TargetPath::local(target)).paused(true)).await?;
+        let af = a.client().folders().join(&JoinFolderOptions::new(rw, TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(source).unwrap())).paused(true)).await?;
+        let bf = b.client().folders().join(&JoinFolderOptions::new(ro, TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(target).unwrap())).paused(true)).await?;
         a.client().folders().share_with(&af.configuration.id, &b_id).await?;
         b.client().folders().share_with(&bf.configuration.id, &a_id).await?;
         let cores = [(&a, &af.configuration.id, &b_id), (&b, &bf.configuration.id, &a_id)];
@@ -207,13 +207,13 @@ async fn acceptance_pair_observes_real_files_and_disconnect_recovery() -> TestRe
     .await;
     let a_exit = a
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(15),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit);
     let b_exit = b
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(15),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit);
@@ -294,7 +294,9 @@ async fn actual_network_settings_listen_transition_tcp_selection_and_wrong_addre
                     .global_discovery(false)
                     .local_discovery(false),
             ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?;
     crate::preferences::assert_completed(&updated);
@@ -346,10 +348,13 @@ async fn actual_network_settings_listen_transition_tcp_selection_and_wrong_addre
             .admin()
             .change_preferences(
                 verysync_sidecar::admin::PreferenceChange::Network(&NetworkPatch::default()),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap()
+                )
             )
             .await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert!(matches!(
         a.client()
@@ -358,10 +363,13 @@ async fn actual_network_settings_listen_transition_tcp_selection_and_wrong_addre
                 verysync_sidecar::admin::PreferenceChange::Network(
                     &NetworkPatch::default().listen_addresses(vec!["bad\naddress".into()])
                 ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap()
+                )
             )
             .await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert!(matches!(
         a.client()
@@ -372,7 +380,7 @@ async fn actual_network_settings_listen_transition_tcp_selection_and_wrong_addre
                     .allowed_transports(vec![DeviceTransport::Unknown("private-unknown".into())])
             )
             .await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     a.client().devices().set_paused(&b_id, true).await?;
     b.client().devices().set_paused(&a_id, true).await?;
@@ -461,7 +469,9 @@ async fn actual_builtin_discovery_client_uses_isolated_service_and_populates_cac
                     .global_discovery(true)
                     .local_discovery(false),
             ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?;
     crate::preferences::assert_completed(&updated);
@@ -508,7 +518,10 @@ async fn actual_builtin_discovery_client_uses_isolated_service_and_populates_cac
                 verysync_sidecar::admin::PreferenceChange::Network(
                     &NetworkPatch::default().global_discovery(false),
                 ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                ),
             )
             .await?,
     );
@@ -574,7 +587,10 @@ async fn actual_private_udp_only_peers_and_disabled_tracker_nat_observations() -
                             .global_discovery(false)
                             .local_discovery(false),
                     ),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap(),
+                    ),
                 )
                 .await?,
         );
@@ -586,7 +602,7 @@ async fn actual_private_udp_only_peers_and_disabled_tracker_nat_observations() -
         let patch = TransportPatch::default()
             .tracker(false)
             .udp(true)
-            .udp_port(port)
+            .udp_port(verysync_sidecar::NonZeroPort::new(port).unwrap())
             .nat_mapping(false)
             .relay_client(false)
             .tcp_punching(false)
@@ -600,7 +616,9 @@ async fn actual_private_udp_only_peers_and_disabled_tracker_nat_observations() -
             .admin()
             .change_preferences(
                 PreferenceChange::Transport(&patch),
-                OperationOptions::new(Duration::from_secs(15)),
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
+                ),
             )
             .await?;
         crate::preferences::assert_completed(&updated);
@@ -620,7 +638,9 @@ async fn actual_private_udp_only_peers_and_disabled_tracker_nat_observations() -
         instance
             .restart(
                 None,
-                verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
+                ),
             )
             .await?
             .transition
@@ -842,7 +862,9 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
         .admin()
         .change_preferences(
             PreferenceChange::RelayServer(&patch),
-            OperationOptions::new(Duration::from_secs(12)),
+            OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(12)).unwrap(),
+            ),
         )
         .await?;
     crate::preferences::assert_completed(&enabled);
@@ -861,7 +883,11 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
     assert_eq!(effective.ping_interval_seconds, Some(3));
     assert_eq!(effective.message_timeout_seconds, Some(7));
     let relay_url = runtime.relay_url.ok_or("actual relay URL missing")?;
-    let probe = relay.client().network().probe_relay(&relay_url).await?;
+    let probe = relay
+        .client()
+        .network()
+        .probe_relay(&verysync_sidecar::network::RelayUrl::parse(&relay_url)?)
+        .await?;
     assert_eq!(probe.result, RelayProbeResult::Success);
     assert!(probe.error.as_ref().is_none_or(String::is_empty));
     let relay_probe_url = relay_url.clone();
@@ -886,7 +912,10 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
                             .global_discovery(false)
                             .local_discovery(false),
                     ),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap(),
+                    ),
                 )
                 .await?,
         );
@@ -903,16 +932,23 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
                             .tcp_punching(false)
                             .stun_servers(Vec::new())
                             .relay_client(true)
-                            .relay_addresses(vec![relay_url.clone()]),
+                            .relay_addresses(vec![verysync_sidecar::network::RelayUrl::parse(
+                                &relay_url.clone(),
+                            )?]),
                     ),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap(),
+                    ),
                 )
                 .await?,
         );
         instance
             .restart(
                 None,
-                verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
+                ),
             )
             .await?
             .transition
@@ -989,12 +1025,18 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
     let af = a
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(rw, TargetPath::local(source)))
+        .join(&JoinFolderOptions::new(
+            rw,
+            TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(source).unwrap()),
+        ))
         .await?;
     let bf = b
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(ro, TargetPath::local(target)))
+        .join(&JoinFolderOptions::new(
+            ro,
+            TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(target).unwrap()),
+        ))
         .await?;
     a.client()
         .folders()
@@ -1075,7 +1117,10 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
                 verysync_sidecar::admin::PreferenceChange::RelayServer(
                     &RelayServerPatch::default().enabled(false),
                 ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                ),
             )
             .await?,
     );
@@ -1098,7 +1143,9 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
     let failed = relay
         .client()
         .network()
-        .probe_relay(&relay_probe_url)
+        .probe_relay(&verysync_sidecar::network::RelayUrl::parse(
+            &relay_probe_url,
+        )?)
         .await?;
     assert_eq!(failed.result, RelayProbeResult::Failed);
     assert!(failed.error.as_ref().is_some_and(|s| !s.is_empty()));

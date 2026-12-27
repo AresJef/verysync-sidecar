@@ -123,11 +123,11 @@ fn report_submission(step: &SettingsStepResult) -> bool {
             }
             error.is_none()
         }
-        (ControlSubmission::PossiblySubmitted, Some(Error::Authentication { status })) => {
+        (ControlSubmission::PossiblySubmitted, Some(Error::Authentication { status, .. })) => {
             println!("VerySync could not authenticate this change (HTTP {status}).");
             false
         }
-        (ControlSubmission::PossiblySubmitted, Some(Error::AccessDenied { response })) => {
+        (ControlSubmission::PossiblySubmitted, Some(Error::AccessDenied { response, .. })) => {
             println!("VerySync refused this change (HTTP {}).", response.status());
             false
         }

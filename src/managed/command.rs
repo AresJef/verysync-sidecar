@@ -19,6 +19,118 @@ pub(super) struct CliExit {
     pub tree_stopped: bool,
     pub diagnostic: ProcessDiagnostic,
 }
+// Only the admitted worker may cross this handshake. Keep the native result
+// channel independent of the queue deadline so cancellation cleanup and upgrade
+// reconciliation can report their actual outcome after that deadline.
+pub(super) async fn run_worker(
+    deadline: Instant,
+    operation: &'static str,
+    on_admission: impl FnOnce(),
+    work: impl FnOnce() + Send + 'static,
+) -> Result<()> {
+    use crate::internal::worker_pool::{self, WorkerError};
+    let (admit, admitted) = tokio::sync::oneshot::channel();
+    let (start, started) = mpsc::channel();
+    let worker = worker_pool::run(
+        deadline.into(),
+        super::blocking_work(
+            &const { crate::ErrorLocation::new("ManagedInstance::start", None) },
+            move || {
+                if admit.send(()).is_ok()
+                    && started
+                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .is_ok()
+                {
+                    work();
+                }
+                Ok(())
+            },
+        ),
+    );
+    tokio::select! {
+        biased;
+        result = worker => return Err(match result {
+            Err(WorkerError::Spawn(error)) => io_error("create managed worker", error),
+            Ok(Err(error)) => error,
+            Err(WorkerError::Timeout) | Ok(Ok(())) => Error::Timeout { operation, source:None, context:crate::error::context!("ManagedInstance::start",Receive) },
+            Err(WorkerError::Closed | WorkerError::WorkerLost) => Error::ManagedFailure { reason: "managed worker unavailable", context:crate::error::context!("ManagedInstance::start",Dispatch) },
+        }),
+        result = admitted => result.map_err(|_| Error::ManagedFailure { reason: "managed worker ended before admission", context:crate::error::context!("ManagedInstance::start",Dispatch) })?,
+    }
+    if Instant::now() >= deadline {
+        return Err(Error::Timeout {
+            operation,
+            source: None,
+            context: crate::error::context!("ManagedInstance::start", Receive),
+        });
+    }
+    on_admission();
+    start.send(()).map_err(|_| Error::Timeout {
+        operation,
+        source: None,
+        context: crate::error::context!("ManagedInstance::start", Receive),
+    })
+}
+
+#[tokio::test]
+async fn queue_timeout_preserves_backup_eligibility() {
+    // Isolate the process-wide pool from tests running in parallel.
+    const CHILD: &str = "VSS_TEST_CLI_POOL_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "managed::command::queue_timeout_preserves_backup_eligibility",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("1 passed"));
+        return;
+    }
+    let mut releases = Vec::new();
+    let mut completions = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for _ in 0..crate::internal::limits::DEFAULT_SHORT_TASK_CONCURRENCY {
+        let (release, wait) = mpsc::channel::<()>();
+        let (done, completion) = tokio::sync::oneshot::channel();
+        run_worker(
+            deadline,
+            "hold worker",
+            || {},
+            move || {
+                let result = wait.recv_timeout(Duration::from_secs(5));
+                let _ = done.send(result);
+            },
+        )
+        .await
+        .unwrap();
+        releases.push(release);
+        completions.push(completion);
+    }
+    let mut eligible = true;
+    let result = run_worker(
+        Instant::now() + Duration::from_millis(20),
+        "test admission",
+        || eligible = false,
+        || {
+            panic!("expired work must not start");
+        },
+    )
+    .await;
+    assert!(matches!(result, Err(Error::Timeout { .. })));
+    assert!(eligible);
+    for release in releases {
+        release.send(()).unwrap();
+    }
+    for completion in completions {
+        completion.await.unwrap().unwrap();
+    }
+}
+
 impl ManagedInstance {
     pub(super) async fn run_stopped_cli(
         &mut self,
@@ -39,12 +151,14 @@ impl ManagedInstance {
             .filter(|exit| exit.tree_stopped)
             .ok_or(Error::ManagedFailure {
                 reason: "CLI operation requires a confirmed stopped owned tree",
+                context: crate::error::context!("ManagedInstance::start", Dispatch),
             })?;
         if plan.clean_stop_required
             && (!self.state_ready_for_backup || exit.forced || exit.code != Some(0))
         {
             return Err(Error::ManagedFailure {
                 reason: "CLI upgrade requires a known normally stopped owner",
+                context: crate::error::context!("ManagedInstance::start", Dispatch),
             });
         }
         let deadline = match attempt {
@@ -52,8 +166,10 @@ impl ManagedInstance {
             None => Instant::now()
                 .checked_add(timeout)
                 .filter(|_| !timeout.is_zero())
-                .ok_or(Error::InvalidConfiguration {
+                .ok_or(Error::InvalidInput {
                     reason: "CLI deadline must be positive and representable",
+                    issue: crate::InputIssue::OutOfRange,
+                    context: crate::error::context!("ManagedInstance::start", Validate),
                 })?,
         };
         let progress = attempt.map(|attempt| attempt.progress.clone());
@@ -70,10 +186,11 @@ impl ManagedInstance {
             .map(std::path::Path::to_owned);
         let (cancel, cancelled) = mpsc::channel::<()>();
         let (send, receive) = tokio::sync::oneshot::channel();
-        self.state_ready_for_backup = false;
-        std::thread::Builder::new()
-            .name("verysync-sidecar-stopped-cli".into())
-            .spawn(move || {
+        run_worker(
+            deadline,
+            plan.operation,
+            || self.state_ready_for_backup = false,
+            move || {
                 let result = (|| {
                     let state = state::existing(&state)?;
                     let mut lease = state::StateLease::acquire(&state)?;
@@ -102,8 +219,11 @@ impl ManagedInstance {
                     if cli_digest(&mut file, || bootstrap::check_active(&cancelled, deadline))?
                         != expected
                     {
-                        return Err(Error::ProgramRejected {
+                        return Err(Error::InvalidArtifact {
                             reason: "CLI program differs from the last ready generation",
+                            source: None,
+                            kind: crate::ArtifactKind::Executable,
+                            context: crate::error::context!("ManagedInstance::start", Verify),
                         });
                     }
                     if let Some(progress) = &progress {
@@ -124,7 +244,9 @@ impl ManagedInstance {
                         .collect::<Vec<_>>();
                     if plan.may_modify {
                         lease.record_stop(generation, expected, false)?;
-                        *cli_program.lock().map_err(|_| Error::UnmanagedState)? = None;
+                        *cli_program.lock().map_err(|_| Error::UnmanagedState {
+                            context: crate::error::context!("ManagedInstance::start", Preflight),
+                        })? = None;
                     }
                     lease.release_engine_lock_for_spawn();
                     let mut observation = bootstrap::CliObservation {
@@ -152,6 +274,11 @@ impl ManagedInstance {
                             if Instant::now() >= reconcile_deadline {
                                 return Err(Error::Timeout {
                                     operation: "reconcile stopped CLI program",
+                                    source: None,
+                                    context: crate::error::context!(
+                                        "ManagedInstance::start",
+                                        Receive
+                                    ),
                                 });
                             }
                             Ok(())
@@ -165,16 +292,24 @@ impl ManagedInstance {
                         } else if digest != expected {
                             return Err(Error::MutationOutcomeUnknown {
                                 operation: plan.operation,
-                                source: Box::new(outcome.err().unwrap_or(Error::ProgramRejected {
+                                source: Box::new(outcome.err().unwrap_or(Error::InvalidArtifact {
                                     reason: "CLI program changed without a completed upgrade",
+                                    source: None,
+                                    kind: crate::ArtifactKind::Executable,
+                                    context: crate::error::context!(
+                                        "ManagedInstance::start",
+                                        Verify
+                                    ),
                                 })),
+                                context: crate::error::context!("ManagedInstance::start", Dispatch),
                             });
                         }
-                        *cli_program.lock().map_err(|_| Error::UnmanagedState)? =
-                            Some(bootstrap::CliProgram {
-                                path: selected,
-                                digest,
-                            });
+                        *cli_program.lock().map_err(|_| Error::UnmanagedState {
+                            context: crate::error::context!("ManagedInstance::start", Preflight),
+                        })? = Some(bootstrap::CliProgram {
+                            path: selected,
+                            digest,
+                        });
                     }
                     let (status, bytes) = outcome.map_err(|source| {
                         if !plan.may_modify {
@@ -183,6 +318,7 @@ impl ManagedInstance {
                             Error::MutationOutcomeUnknown {
                                 operation: plan.operation,
                                 source: Box::new(source),
+                                context: crate::error::context!("ManagedInstance::start", Dispatch),
                             }
                         }
                     })?;
@@ -193,10 +329,12 @@ impl ManagedInstance {
                     })
                 })();
                 let _ = send.send(result);
-            })
-            .map_err(|e| io_error("create contained CLI worker", e))?;
+            },
+        )
+        .await?;
         let result = receive.await.map_err(|_| Error::ManagedFailure {
             reason: "CLI worker ended without an outcome",
+            context: crate::error::context!("ManagedInstance::start", Dispatch),
         })?;
         drop(cancel);
         result
@@ -224,7 +362,9 @@ fn verify_stopped_state(
             let item = item.map_err(|e| io_error("read stopped database state entry", e))?;
             entries += 1;
             if entries > 65536 {
-                return Err(Error::UnmanagedState);
+                return Err(Error::UnmanagedState {
+                    context: crate::error::context!("ManagedInstance::start", Preflight),
+                });
             }
             let path = item.path();
             let metadata = std::fs::symlink_metadata(&path)
@@ -243,15 +383,21 @@ fn verify_stopped_state(
                     & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
                     != 0
                 {
-                    return Err(Error::UnmanagedState);
+                    return Err(Error::UnmanagedState {
+                        context: crate::error::context!("ManagedInstance::start", Preflight),
+                    });
                 }
             }
             if metadata.file_type().is_symlink() || (!metadata.is_dir() && !metadata.is_file()) {
-                return Err(Error::UnmanagedState);
+                return Err(Error::UnmanagedState {
+                    context: crate::error::context!("ManagedInstance::start", Preflight),
+                });
             }
             if metadata.is_dir() {
                 if depth >= 63 {
-                    return Err(Error::UnmanagedState);
+                    return Err(Error::UnmanagedState {
+                        context: crate::error::context!("ManagedInstance::start", Preflight),
+                    });
                 }
                 pending.push((path, depth + 1));
             }
@@ -267,8 +413,11 @@ fn cli_digest(file: &mut std::fs::File, check: impl Fn() -> Result<()>) -> Resul
         .len()
         > 256 * 1024 * 1024
     {
-        return Err(Error::ProgramRejected {
+        return Err(Error::InvalidArtifact {
             reason: "the stopped-state CLI executable exceeds 256 MiB",
+            source: None,
+            kind: crate::ArtifactKind::Executable,
+            context: crate::error::context!("ManagedInstance::start", Verify),
         });
     }
     let mut hash = Sha256::new();

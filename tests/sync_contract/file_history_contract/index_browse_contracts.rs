@@ -123,7 +123,7 @@ async fn indexed_browse_validates_relative_target_paths_and_folder_before_native
                 .sync()
                 .browse_index(&folder, &IndexBrowseOptions::default().prefix(path))
                 .await,
-            Err(Error::InvalidPath { .. })
+            Err(Error::InvalidInput { .. })
         ));
     }
     assert!(matches!(

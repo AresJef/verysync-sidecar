@@ -38,6 +38,10 @@ async fn read_head(
 }
 
 /// Capture headers and any coalesced body prefix.
+///
+/// # Errors
+///
+/// Returns an error if the header read fails, times out, exceeds the limit or ends early.
 pub async fn headers(
     stream: &mut TcpStream,
     limit: usize,
@@ -49,6 +53,10 @@ pub async fn headers(
 }
 
 /// Leave the body unread for cancellation probes.
+///
+/// # Errors
+///
+/// Returns an error if the bounded header read fails, times out or yields incomplete or invalid UTF-8.
 pub async fn exact_headers(stream: &mut TcpStream, limit: usize) -> io::Result<String> {
     let bytes = tokio::time::timeout(Duration::from_secs(5), read_head(stream, limit, true))
         .await??
@@ -57,6 +65,10 @@ pub async fn exact_headers(stream: &mut TcpStream, limit: usize) -> io::Result<S
 }
 
 /// None means the peer disconnected before starting a frame.
+///
+/// # Errors
+///
+/// Returns an error if the frame is malformed, truncated, oversized or cannot be read in time.
 pub async fn request(
     stream: &mut TcpStream,
     limit: usize,
@@ -113,6 +125,10 @@ async fn read_request(stream: &mut TcpStream, limit: usize) -> io::Result<Option
 }
 
 /// Split the validated HTTP frame at its first header boundary.
+///
+/// # Errors
+///
+/// Returns an error if the header terminator is missing or the headers contain invalid UTF-8.
 pub fn parts(frame: &[u8]) -> std::io::Result<(&str, &[u8])> {
     let invalid = std::io::ErrorKind::InvalidData;
     let end = frame

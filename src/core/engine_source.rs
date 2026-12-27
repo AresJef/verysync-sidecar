@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::{Error, Result};
+use crate::LocalAbsolutePath;
 
 /// Explicit source selection. Constructing either value performs no I/O.
 /// Official selection is metadata, not an implicit download/start request.
@@ -28,25 +28,20 @@ impl From<LocalProgram> for EngineSource {
 ///
 /// This value neither downloads nor runs a program. Managed startup verifies its
 /// actual SHA-256 and explicit version policy before configuring private state.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct LocalProgram {
     pub(crate) path: PathBuf,
     pub(crate) expected_sha256: Option<[u8; 32]>,
 }
+crate::internal::redact::private_debug!(LocalProgram);
 
 impl LocalProgram {
     /// Select an absolute native executable path without accessing it.
-    pub fn new(path: impl Into<PathBuf>) -> Result<Self> {
-        let path = path.into();
-        if !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0) {
-            return Err(Error::InvalidConfiguration {
-                reason: "program path must be absolute and contain no NUL",
-            });
-        }
-        Ok(Self {
-            path,
+    pub fn new(path: LocalAbsolutePath) -> Self {
+        Self {
+            path: path.into_path_buf(),
             expected_sha256: None,
-        })
+        }
     }
 
     /// Require this exact executable SHA-256 before any program execution.
@@ -62,10 +57,11 @@ impl LocalProgram {
 }
 
 /// Identity of the executable actually inspected during managed startup.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct ProgramInfo {
     /// The actual SHA-256 of the selected executable.
     pub sha256: [u8; 32],
     /// The actual checked CLI version, also matched to managed readiness.
     pub version: String,
 }
+crate::internal::redact::private_debug!(ProgramInfo);

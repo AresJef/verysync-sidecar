@@ -53,7 +53,7 @@ pub struct FolderScanPatch {
         rename = "scanProgressIntervalS",
         skip_serializing_if = "Option::is_none"
     )]
-    progress: Option<i32>,
+    progress: Option<ScanProgressInterval>,
     #[serde(rename = "disableInitialScan", skip_serializing_if = "Option::is_none")]
     disable_initial: Option<bool>,
 }
@@ -78,8 +78,8 @@ impl FolderScanPatch {
         self.timeout = Some(value);
         self
     }
-    /// Set scan progress reporting interval; minus one selects the default.
-    pub fn progress_interval_seconds(mut self, value: i32) -> Self {
+    /// Select the scan progress reporting policy.
+    pub fn progress_interval_seconds(mut self, value: ScanProgressInterval) -> Self {
         self.progress = Some(value);
         self
     }
@@ -88,30 +88,54 @@ impl FolderScanPatch {
         self.disable_initial = Some(value);
         self
     }
-    pub(crate) fn is_empty(&self) -> bool {
-        self.rescan.is_none()
-            && self.watcher.is_none()
-            && self.delay.is_none()
-            && self.timeout.is_none()
-            && self.progress.is_none()
-            && self.disable_initial.is_none()
+    /// Whether no fields are selected.
+    pub fn is_empty(&self) -> bool {
+        self.selected_field_count() == 0
     }
-    pub(crate) fn validate(&self) -> Result<()> {
+    /// Check selected intervals before submitting the scan patch.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for an invalid field selection or incompatible values.
+    pub fn validate(&self) -> Result<()> {
         if self.is_empty() {
-            return Err(Error::InvalidConfiguration {
+            return Err(Error::InvalidInput {
                 reason: "scan patch must contain at least one field",
+                issue: crate::InputIssue::Missing,
+                context: crate::error::context!("FolderScanPatch::validate", Validate),
             });
         }
-        if self.rescan.is_some_and(|x| x > i32::MAX as u32)
-            || self.timeout.is_some_and(|x| x > i32::MAX as u32)
-            || self
-                .delay
-                .is_some_and(|x| !x.is_finite() || !(0.0..=f64::from(i32::MAX)).contains(&x))
-            || self.progress.is_some_and(|x| x < -1)
+        let invalid = |context| Error::InvalidInput {
+            reason: "scan interval is outside the supported numeric range",
+            issue: crate::InputIssue::OutOfRange,
+            context,
+        };
+        if self.rescan.is_some_and(|x| x > i32::MAX as u32) {
+            return Err(invalid(crate::error::context!(
+                "FolderScanPatch::validate",
+                Validate,
+                Some("rescan_interval_seconds")
+            )));
+        }
+        if self
+            .delay
+            .is_some_and(|x| !(0.0..=f64::from(i32::MAX)).contains(&x))
         {
-            return Err(Error::InvalidConfiguration {
-                reason: "scan interval is outside the supported numeric range",
-            });
+            return Err(invalid(crate::error::context!(
+                "FolderScanPatch::validate",
+                Validate,
+                Some("watcher_delay_seconds")
+            )));
+        }
+        if self.timeout.is_some_and(|x| x > i32::MAX as u32) {
+            return Err(invalid(crate::error::context!(
+                "FolderScanPatch::validate",
+                Validate,
+                Some("watcher_timeout_seconds")
+            )));
+        }
+        if let Some(interval) = self.progress {
+            interval.wire()?;
         }
         Ok(())
     }
@@ -120,9 +144,10 @@ impl FolderScanPatch {
             && self.watcher.is_none_or(|x| x == v.watcher_enabled)
             && self.delay.is_none_or(|x| x == v.watcher_delay_seconds)
             && self.timeout.is_none_or(|x| x == v.watcher_timeout_seconds)
-            && self
-                .progress
-                .is_none_or(|x| x == v.progress_interval_seconds)
+            && self.progress.is_none_or(|x| {
+                x.wire()
+                    .is_ok_and(|seconds| seconds == v.progress_interval_seconds)
+            })
             && self
                 .disable_initial
                 .is_none_or(|x| x == v.disable_initial_scan)
@@ -138,9 +163,11 @@ pub struct FolderScanUpdate {
 }
 
 pub(crate) fn validate_subpath(path: &TargetPath, style: PathStyle) -> Result<&str> {
-    let invalid = || Error::InvalidPath {
+    let invalid = || Error::InvalidInput {
         reason:
             "scan subpaths must be nonempty relative target paths without parent or root components",
+        issue: crate::InputIssue::Missing,
+        context: crate::error::context!("SyncClient::request_scan_subpaths", Validate),
     };
     if path.style() != style {
         return Err(invalid());
@@ -165,4 +192,91 @@ pub(crate) fn validate_subpath(path: &TargetPath, style: PathStyle) -> Result<&s
         }
     }
     Ok(text)
+}
+
+impl FolderScanPatch {
+    /// Count the explicitly selected fields.
+    pub fn selected_field_count(&self) -> usize {
+        usize::from(self.rescan.is_some())
+            + usize::from(self.watcher.is_some())
+            + usize::from(self.delay.is_some())
+            + usize::from(self.timeout.is_some())
+            + usize::from(self.progress.is_some())
+            + usize::from(self.disable_initial.is_some())
+    }
+    pub(crate) fn validate_for_write(&self) -> crate::Result<()> {
+        self.validate()
+    }
+}
+
+/// The scan progress reporting interval.
+#[derive(Clone, Copy)]
+#[non_exhaustive]
+pub enum ScanProgressInterval {
+    /// Use the native default interval.
+    NativeDefault,
+    /// Disable this feature.
+    Disabled,
+    /// Select a positive value through i32::MAX.
+    Seconds(std::num::NonZeroU32),
+}
+crate::internal::redact::private_debug!(ScanProgressInterval);
+impl Serialize for ScanProgressInterval {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_i32(self.wire().map_err(serde::ser::Error::custom)?)
+    }
+}
+
+impl ScanProgressInterval {
+    pub(crate) fn from_wire(value: i32) -> Result<Self> {
+        match value {
+            -1 => Ok(Self::NativeDefault),
+            0 => Ok(Self::Disabled),
+            _ => u32::try_from(value)
+                .ok()
+                .and_then(std::num::NonZeroU32::new)
+                .map(Self::Seconds)
+                .ok_or(crate::Error::InvalidInput {
+                    reason: "invalid negative native policy value",
+                    issue: crate::InputIssue::OutOfRange,
+                    context: crate::error::context!(
+                        "FolderScanPatch::validate",
+                        Validate,
+                        Some("progress_interval_seconds")
+                    ),
+                }),
+        }
+    }
+
+    pub(crate) fn wire(self) -> crate::Result<i32> {
+        match self {
+            Self::NativeDefault => Ok(-1),
+            Self::Disabled => Ok(0),
+            Self::Seconds(n) => i32::try_from(n.get()).map_err(|_| crate::Error::InvalidInput {
+                reason: "native selection exceeds signed 32-bit range",
+                issue: crate::InputIssue::OutOfRange,
+                context: crate::error::context!(
+                    "FolderScanPatch::validate",
+                    Validate,
+                    Some("progress_interval_seconds")
+                ),
+            }),
+        }
+    }
+}
+#[test]
+fn native_limit_rejects_unsigned_overflow() {
+    assert_eq!(ScanProgressInterval::Disabled.wire().unwrap(), 0);
+    assert_eq!(
+        ScanProgressInterval::Seconds(std::num::NonZeroU32::MIN)
+            .wire()
+            .unwrap(),
+        1
+    );
+    assert!(ScanProgressInterval::Seconds(std::num::NonZeroU32::MAX)
+        .wire()
+        .is_err());
 }

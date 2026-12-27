@@ -1,5 +1,5 @@
 //! Explicit bounded payload transfers. Local output names are caller selected.
-use crate::{Error, OperationCompletion, OperationOptions, Result};
+use crate::{ByteLimit, Error, NonZeroTimeout, OperationCompletion, OperationOptions, Result};
 use std::{
     fmt,
     path::{Path, PathBuf},
@@ -14,10 +14,20 @@ pub struct ResourceByteRange {
 }
 impl ResourceByteRange {
     /// Select a nonempty inclusive interval whose length fits in u64.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` unless `first <= last` and `last < u64::MAX`.
     pub fn new(first: u64, last: u64) -> Result<Self> {
         if first > last || last == u64::MAX {
-            return Err(Error::InvalidConfiguration {
+            return Err(Error::InvalidInput {
                 reason: "invalid finite byte range",
+                issue: crate::InputIssue::OutOfRange,
+                context: if first > last {
+                    crate::error::context!("ResourceByteRange::new", Validate, Some("first"))
+                } else {
+                    crate::error::context!("ResourceByteRange::new", Validate, Some("last"))
+                },
             });
         }
         Ok(Self { first, last })
@@ -34,12 +44,13 @@ impl ResourceByteRange {
 
 /// Total payload bound and complete-operation deadline, independent of the
 /// small buffered management-response limit. Defaults: 1 GiB and five minutes.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
+#[non_exhaustive]
 pub struct ResourceTransferOptions {
     /// Maximum bytes streamed into the local file or supplied upload body.
-    pub max_bytes: u64,
+    pub(crate) max_bytes: u64,
     /// Deadline including identity, local I/O, transfer and verification.
-    pub deadline: Duration,
+    pub(crate) deadline: Duration,
 }
 impl Default for ResourceTransferOptions {
     fn default() -> Self {
@@ -49,17 +60,26 @@ impl Default for ResourceTransferOptions {
         }
     }
 }
+crate::internal::redact::private_debug!(ResourceTransferOptions);
 impl ResourceTransferOptions {
-    pub(crate) fn validate(&self) -> Result<()> {
-        if self.max_bytes == 0
-            || self.deadline.is_zero()
-            || self.deadline > Duration::from_secs(86400)
-        {
-            return Err(Error::InvalidConfiguration {
-                reason: "transfer needs a positive byte bound and a deadline of at most one day",
-            });
+    /// Choose a positive payload ceiling and one total transfer deadline.
+    pub fn new(max_bytes: ByteLimit, deadline: NonZeroTimeout) -> Self {
+        Self {
+            max_bytes: max_bytes.get(),
+            deadline: deadline.as_duration(),
         }
-        Ok(())
+    }
+
+    /// Set the payload ceiling without changing the deadline.
+    pub fn max_bytes(mut self, limit: ByteLimit) -> Self {
+        self.max_bytes = limit.get();
+        self
+    }
+
+    /// Set the complete transfer deadline.
+    pub fn deadline(mut self, timeout: NonZeroTimeout) -> Self {
+        self.deadline = timeout.as_duration();
+        self
     }
 }
 
@@ -133,30 +153,133 @@ impl fmt::Debug for ResourceDownload {
     }
 }
 
+/// Optional positive byte and count limits for staging admission.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StagingQuota {
+    max_total_bytes: Option<u64>,
+    max_entries: Option<usize>,
+}
+
+impl StagingQuota {
+    /// Leave either limit unset to disable that constraint.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if a supplied byte or entry limit is zero.
+    pub fn new(max_total_bytes: Option<u64>, max_entries: Option<usize>) -> Result<Self> {
+        if max_total_bytes == Some(0) || max_entries == Some(0) {
+            let context = if max_total_bytes == Some(0) {
+                crate::error::context!("StagingQuota::new", Validate, Some("max_total_bytes"))
+            } else {
+                crate::error::context!("StagingQuota::new", Validate, Some("max_entries"))
+            };
+            return Err(crate::Error::InvalidInput {
+                reason: "staging quotas must be positive",
+                issue: crate::InputIssue::OutOfRange,
+                context,
+            });
+        }
+        Ok(Self {
+            max_total_bytes,
+            max_entries,
+        })
+    }
+    /// Whether at least one limit is active.
+    pub fn enabled(self) -> bool {
+        self.max_total_bytes.is_some() || self.max_entries.is_some()
+    }
+    pub(crate) fn max_total_bytes(self) -> Option<u64> {
+        self.max_total_bytes
+    }
+    pub(crate) fn check(self, bytes: u64, entries: usize) -> Result<()> {
+        let context = || crate::error::context!("FilesClient::download_from_checkpoint", Preflight);
+        if let Some(limit) = self.max_total_bytes.filter(|limit| bytes > *limit) {
+            return Err(Error::LimitExceeded {
+                resource: crate::LimitResource::StagingBytes,
+                limit: usize::try_from(limit).unwrap_or(usize::MAX),
+                context: context(),
+            });
+        }
+        if let Some(limit) = self.max_entries.filter(|limit| entries > *limit) {
+            return Err(Error::LimitExceeded {
+                resource: crate::LimitResource::InventoryEntries,
+                limit,
+                context: context(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Opt-in cleanup policy for staging admission.
+#[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
+pub enum StagingAutoCleanup {
+    /// Keep existing entries.
+    #[default]
+    Disabled,
+    /// Reclaim only eligible entries under the conservative policy.
+    Conservative {
+        /// Minimum age for entries eligible for cleanup.
+        min_age: Duration,
+    },
+}
+
+impl StagingAutoCleanup {
+    /// Use a minimum age of sixty seconds.
+    pub fn conservative() -> Self {
+        Self::Conservative {
+            min_age: Duration::from_secs(60),
+        }
+    }
+}
+
 /// Limits and opt-in behavior for a verified single-file download.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
+#[non_exhaustive]
 pub struct VerifiedDownloadOptions {
     pub(crate) max_bytes: u64,
     pub(crate) operation: OperationOptions,
     pub(crate) resume: bool,
+    pub(crate) staging_quota: StagingQuota,
+    pub(crate) cleanup: StagingAutoCleanup,
     pub(crate) expected_sha256: Option<[u8; 32]>,
 }
 
+crate::internal::redact::private_debug!(VerifiedDownloadOptions);
 impl VerifiedDownloadOptions {
     /// Set the maximum output length and a single deadline for the operation.
-    pub fn new(max_bytes: u64, operation: OperationOptions) -> Self {
+    pub fn new(max_bytes: ByteLimit, timeout: NonZeroTimeout) -> Self {
+        Self::with_operation(max_bytes, OperationOptions::new(timeout))
+    }
+
+    /// Preserve caller-selected cancellation, diagnostics and progress options.
+    pub fn with_operation(max_bytes: ByteLimit, operation: OperationOptions) -> Self {
         Self {
-            max_bytes,
+            max_bytes: max_bytes.get(),
             operation,
             resume: false,
+            staging_quota: StagingQuota::default(),
+            cleanup: StagingAutoCleanup::default(),
             expected_sha256: None,
         }
     }
 
+    /// Apply the selected staging limits at admission.
+    pub fn staging_quota(mut self, quota: StagingQuota) -> Self {
+        self.staging_quota = quota;
+        self
+    }
+
+    /// Opt into conservative reclamation of eligible abandoned staging.
+    pub fn auto_cleanup_abandoned(mut self, cleanup: StagingAutoCleanup) -> Self {
+        self.cleanup = cleanup;
+        self
+    }
+
     /// Permit one suffix request after an interrupted response, provided the
     /// authenticated source digest and the staged prefix are still verified.
-    /// This applies only to single-call downloads. Checkpoint preparation
-    /// rejects this option with [crate::Error::InvalidConfiguration].
+    /// This applies only to single-call downloads.
     pub fn resume_once(mut self) -> Self {
         self.resume = true;
         self
@@ -165,6 +288,43 @@ impl VerifiedDownloadOptions {
     /// Also require an independently known SHA-256 before opening a data stream.
     pub fn expected_sha256(mut self, sha256: [u8; 32]) -> Self {
         self.expected_sha256 = Some(sha256);
+        self
+    }
+}
+
+/// Checkpoint preparation options without the single-call suffix retry.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct ResumableDownloadOptions(pub(crate) VerifiedDownloadOptions);
+crate::internal::redact::private_debug!(ResumableDownloadOptions);
+impl ResumableDownloadOptions {
+    /// Select the expected maximum file size and preparation deadline.
+    pub fn new(max_bytes: ByteLimit, timeout: NonZeroTimeout) -> Self {
+        Self(VerifiedDownloadOptions::new(max_bytes, timeout))
+    }
+
+    /// Preserve caller-selected cancellation, diagnostics and progress options.
+    pub fn with_operation(max_bytes: ByteLimit, operation: OperationOptions) -> Self {
+        Self(VerifiedDownloadOptions::with_operation(
+            max_bytes, operation,
+        ))
+    }
+
+    /// Require this independently obtained digest before checkpoint creation.
+    pub fn expected_sha256(mut self, digest: [u8; 32]) -> Self {
+        self.0 = self.0.expected_sha256(digest);
+        self
+    }
+
+    /// Apply the selected staging limits at admission.
+    pub fn staging_quota(mut self, quota: StagingQuota) -> Self {
+        self.0 = self.0.staging_quota(quota);
+        self
+    }
+
+    /// Opt into conservative reclamation of eligible abandoned staging.
+    pub fn auto_cleanup_abandoned(mut self, cleanup: StagingAutoCleanup) -> Self {
+        self.0 = self.0.auto_cleanup_abandoned(cleanup);
         self
     }
 }
@@ -327,12 +487,19 @@ pub enum ResourceUploadConflict {
 /// A complete local input streamed once and a subsequent matching remote digest.
 /// Keep the input immutable until completion. A checksum is an observation, not
 /// a lock against later writers or proof that peers received the file.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ResourceUpload {
     /// Complete local input length.
     pub bytes: u64,
     /// Local input digest also observed at the remote target after upload.
     pub sha256: [u8; 32],
+}
+impl std::fmt::Debug for ResourceUpload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResourceUpload")
+            .field("bytes", &self.bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The file version observed after an explicit upload attempt.
@@ -356,7 +523,6 @@ pub enum VerifiedUploadOutcome {
 }
 
 /// Original upload result and separately checked destination state.
-#[derive(Debug)]
 #[non_exhaustive]
 #[must_use]
 pub struct VerifiedUploadReport {
@@ -372,6 +538,16 @@ pub struct VerifiedUploadReport {
     pub observed: Option<ResourceUpload>,
     /// Why the SDK could not verify the current destination.
     pub observation_error: Option<crate::Error>,
+}
+impl std::fmt::Debug for VerifiedUploadReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedUploadReport")
+            .field("outcome", &self.outcome)
+            .field("write", &self.write)
+            .field("input", &self.input)
+            .field("observed", &self.observed)
+            .finish_non_exhaustive()
+    }
 }
 
 impl VerifiedUploadReport {
@@ -424,8 +600,8 @@ impl VerifiedUploadReport {
 
 fn upload_permission_denied(error: &crate::Error) -> bool {
     match crate::operation_summary::operation_cause(error) {
-        crate::Error::Authentication { status } => matches!(status, 401 | 403),
-        crate::Error::AccessDenied { response } => matches!(response.status(), 401 | 403),
+        crate::Error::Authentication { status, .. } => matches!(status, 401 | 403),
+        crate::Error::AccessDenied { response, .. } => matches!(response.status(), 401 | 403),
         _ => false,
     }
 }
@@ -514,4 +690,58 @@ impl fmt::Display for VerifiedUploadReport {
         }
         Ok(())
     }
+}
+
+#[test]
+fn transfer_builders_keep_bounds_and_staging_policy() -> Result<()> {
+    let limit = ByteLimit::new(32)?;
+    let timeout = NonZeroTimeout::from_secs(10)?;
+    let transfer = ResourceTransferOptions::default()
+        .deadline(timeout)
+        .max_bytes(limit);
+    assert_eq!(transfer.max_bytes, 32);
+    assert_eq!(transfer.deadline, Duration::from_secs(10));
+    let quota = StagingQuota::new(Some(64), Some(2))?;
+    let cleanup = StagingAutoCleanup::conservative();
+    let verified = VerifiedDownloadOptions::new(limit, timeout)
+        .staging_quota(quota)
+        .auto_cleanup_abandoned(cleanup)
+        .resume_once();
+    let checkpoint = ResumableDownloadOptions::new(limit, timeout)
+        .staging_quota(quota)
+        .auto_cleanup_abandoned(cleanup);
+    assert!(verified.resume);
+    assert!(!checkpoint.0.resume);
+    for options in [verified, checkpoint.0] {
+        assert!(options.staging_quota.check(65, 1).is_err());
+        assert!(options.staging_quota.check(1, 3).is_err());
+        assert!(matches!(
+            options.cleanup,
+            StagingAutoCleanup::Conservative { .. }
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn upload_debug_omits_local_and_remote_digests() {
+    let input = ResourceUpload {
+        bytes: 42,
+        sha256: [171; 32],
+    };
+    let state = crate::files::ResourceFileState::Present {
+        bytes: input.bytes,
+        sha256: input.sha256,
+    };
+    crate::managed::assert_digest_redacted(&state);
+    crate::managed::assert_digest_redacted(&input);
+    let report = VerifiedUploadReport {
+        outcome: VerifiedUploadOutcome::CurrentMatches,
+        write: Default::default(),
+        original: Some(Ok(())),
+        input: Some(input.clone()),
+        observed: Some(input),
+        observation_error: None,
+    };
+    crate::managed::assert_digest_redacted(&report);
 }

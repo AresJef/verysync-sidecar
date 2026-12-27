@@ -21,10 +21,16 @@ async fn trusted_management_tls_and_explicit_proxies_preserve_authentication_and
     let mut core = ManagedInstance::start(
         ManagedOptions::new(
             defaults.program().clone(),
-            defaults.state_directory(),
-            ManagementEndpoint::http(&format!("http://{address}/"))?,
+            verysync_sidecar::LocalAbsolutePath::parse(defaults.state_directory()).unwrap(),
+            verysync_sidecar::managed::ManagedBindTarget::LoopbackHttp {
+                endpoint: verysync_sidecar::managed::LoopbackEndpoint::new(
+                    ManagementEndpoint::http(&format!("http://{address}/"))?,
+                )
+                .unwrap(),
+                local_api: verysync_sidecar::managed::HttpLocalApiPolicy::Preserve,
+            },
         )?
-        .startup_timeout(Duration::from_secs(25))?,
+        .startup_timeout(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(25)).unwrap()),
     )
     .await?;
     let identity = core.client().instance().device_id.clone();
@@ -38,7 +44,10 @@ async fn trusted_management_tls_and_explicit_proxies_preserve_authentication_and
         GuiCredentials::new("synthetic-management-gui", "synthetic-private-gui-password")?;
     core.client()
         .admin()
-        .set_local_gui_credentials(&credentials, Duration::from_secs(10))
+        .set_local_gui_credentials(
+            &credentials,
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+        )
         .await?;
     let mut peer =
         management_service::ManagementService::start(&root.join("peer"), address.port())?;
@@ -70,7 +79,13 @@ async fn trusted_management_tls_and_explicit_proxies_preserve_authentication_and
     let folder = FolderId::parse("synthetic-tls-management")?;
     let created = secure
         .folders()
-        .create(&CreateFolderOptions::new(folder.clone(), TargetPath::local(data)).paused(true))
+        .create(
+            &CreateFolderOptions::new(
+                folder.clone(),
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(data).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     assert_eq!(created.id, folder);
     assert!(created.paused);
@@ -221,7 +236,7 @@ async fn exact_owned_listener_snapshot() -> TestResult<serde_json::Value> {
     if rows.iter().any(|row| {
         row["pid"].as_u64().is_none()
             || row["address"].as_str().is_none()
-            || !row["port"].as_u64().is_some_and(|port| port <= 65535)
+            || row["port"].as_u64().is_none_or(|port| port > 65535)
     }) {
         return Err("exact owned-listener observation has invalid rows".into());
     }
@@ -241,8 +256,14 @@ async fn native_listener_tls_address_and_disable_limit_preserve_explicit_owner_c
     drop(listener);
     let selected = ManagedOptions::new(
         base.program().clone(),
-        base.state_directory(),
-        ManagementEndpoint::http(&format!("http://{initial}/"))?,
+        verysync_sidecar::LocalAbsolutePath::parse(base.state_directory()).unwrap(),
+        verysync_sidecar::managed::ManagedBindTarget::LoopbackHttp {
+            endpoint: verysync_sidecar::managed::LoopbackEndpoint::new(ManagementEndpoint::http(
+                &format!("http://{initial}/"),
+            )?)
+            .unwrap(),
+            local_api: verysync_sidecar::managed::HttpLocalApiPolicy::Preserve,
+        },
     )?;
     let mut core = ManagedInstance::start(selected.clone()).await?;
     let id = core.client().instance().device_id.clone();
@@ -314,12 +335,11 @@ async fn native_listener_tls_address_and_disable_limit_preserve_explicit_owner_c
     )
     .expected_device_id(id.clone())
     .transport(ManagementTransport::default().trusted_certificates_pem(&ca)?);
-    let tls = connect_listener(
-        tls_options
-            .clone()
-            .request_timeout(Duration::from_secs(2))?,
-    )
-    .await?;
+    let tls =
+        connect_listener(tls_options.clone().request_timeout(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(2)).unwrap(),
+        ))
+        .await?;
     let readback = tls.admin().gui_listener().await?;
     assert_eq!(
         readback.address.tcp_authority(),
@@ -350,13 +370,19 @@ async fn native_listener_tls_address_and_disable_limit_preserve_explicit_owner_c
         let options = ConnectOptions::new(peer.endpoint(true)?, key.clone())
             .expected_device_id(id.clone())
             .transport(ManagementTransport::default().trusted_certificates_pem(&peer.pem()?)?);
-        connect_listener(options.clone().request_timeout(Duration::from_secs(2))?).await?;
+        connect_listener(options.clone().request_timeout(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(2)).unwrap(),
+        ))
+        .await?;
         options
     } else {
         tls_options
     };
     let request_client =
-        Client::connect(restore_options.request_timeout(Duration::from_secs(10))?).await?;
+        Client::connect(restore_options.request_timeout(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+        ))
+        .await?;
     let restore_patch = GuiListenerPatch::default()
         .address(GuiListenAddress::tcp(&initial.to_string())?)
         .use_tls(false);
@@ -402,7 +428,9 @@ async fn native_listener_tls_address_and_disable_limit_preserve_explicit_owner_c
     let http = connect_listener(
         ConnectOptions::new(core.client().endpoint().clone(), key.clone())
             .expected_device_id(id.clone())
-            .request_timeout(Duration::from_secs(2))?,
+            .request_timeout(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(2)).unwrap(),
+            ),
     )
     .await?;
     let readback = http.admin().gui_listener().await?;
@@ -465,12 +493,13 @@ async fn native_listener_tls_address_and_disable_limit_preserve_explicit_owner_c
         };
         let category = match cause {
             verysync_sidecar::Error::Transport { source, .. } => serde_json::json!({
-                "kind":"transport", "timeout":source.is_timeout(), "connect":source.is_connect(),
-                "request":source.is_request(), "body":source.is_body(), "decode":source.is_decode(),
-                "status":source.status().map(|s|s.as_u16())}),
-            verysync_sidecar::Error::Http { response }
+                "kind":"transport", "transport_kind":format!("{:?}",source.transport_kind()),"status":cause.http_status()}),
+            verysync_sidecar::Error::Http { response, .. }
             | verysync_sidecar::Error::Api { response, .. }
-            | verysync_sidecar::Error::InvalidResponse { response, .. } => serde_json::json!({
+            | verysync_sidecar::Error::InvalidResponse {
+                response: Some(response),
+                ..
+            } => serde_json::json!({
                 "kind":"native-response", "status":response.status(), "body_bytes":response.body_bytes().len()}),
             _ => serde_json::json!({"kind":"other"}),
         };
@@ -525,7 +554,9 @@ async fn native_listener_tls_address_and_disable_limit_preserve_explicit_owner_c
     println!("native_gui_listener_stage=explicit_force_cleanup");
     // Explicit forced cleanup is the caller's separate choice, never a listener
     // write fallback. It must still stop and release the exact owned process tree.
-    let forced = core.force_stop(Duration::from_secs(10)).await?;
+    let forced = core
+        .force_stop(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap())
+        .await?;
     assert!(forced.forced && forced.tree_stopped && forced.state_released);
     core = ManagedInstance::start(selected).await?;
     assert!(core.client().admin().gui_listener().await?.enabled);
@@ -623,7 +654,9 @@ async fn native_gui_socket_modes_are_observed_on_the_actual_owned_socket() -> Te
         let client = connect_listener(
             ConnectOptions::new(core.client().endpoint().clone(), key.clone())
                 .expected_device_id(id.clone())
-                .request_timeout(Duration::from_secs(2))?,
+                .request_timeout(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(2)).unwrap(),
+                ),
         )
         .await?;
         let actual = client.admin().gui_listener().await?;
@@ -670,8 +703,14 @@ async fn owned_https_adoption_restart_and_existing_connection_retain_identity_an
     drop(listener);
     let base = ManagedOptions::new(
         base.program().clone(),
-        base.state_directory(),
-        ManagementEndpoint::http(&format!("http://{initial}/"))?,
+        verysync_sidecar::LocalAbsolutePath::parse(base.state_directory()).unwrap(),
+        verysync_sidecar::managed::ManagedBindTarget::LoopbackHttp {
+            endpoint: verysync_sidecar::managed::LoopbackEndpoint::new(ManagementEndpoint::http(
+                &format!("http://{initial}/"),
+            )?)
+            .unwrap(),
+            local_api: verysync_sidecar::managed::HttpLocalApiPolicy::Preserve,
+        },
     )?;
     let mut core = ManagedInstance::start(base.clone()).await?;
     let id = core.client().instance().device_id.clone();
@@ -708,7 +747,7 @@ async fn owned_https_adoption_restart_and_existing_connection_retain_identity_an
                 .expected_device_id(foreign)
         )
         .await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert!(matches!(
         core.reconnect_management(ConnectOptions::new(
@@ -716,7 +755,7 @@ async fn owned_https_adoption_restart_and_existing_connection_retain_identity_an
             key.clone()
         ))
         .await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
 
     let wrong_key = ConnectOptions::new(
@@ -738,7 +777,7 @@ async fn owned_https_adoption_restart_and_existing_connection_retain_identity_an
     let adoption_pid = core.process_id();
     let options = ConnectOptions::new(first_tls.clone(), key.clone())
         .transport(trust.clone())
-        .request_timeout(Duration::from_secs(2))?;
+        .request_timeout(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(2)).unwrap());
     // The caller selects the new endpoint explicitly after its single write.
     // This bounded readiness loop repeats only read-only reconnection attempts.
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -764,15 +803,18 @@ async fn owned_https_adoption_restart_and_existing_connection_retain_identity_an
     assert_eq!(core.client().instance().device_id, id);
     let existing = ManagedOptions::new(
         base.program().clone(),
-        base.state_directory(),
-        first_tls.clone(),
+        verysync_sidecar::LocalAbsolutePath::parse(base.state_directory()).unwrap(),
+        verysync_sidecar::managed::ManagedBindTarget::LoopbackHttp {
+            endpoint: verysync_sidecar::managed::LoopbackEndpoint::new(first_tls.clone()).unwrap(),
+            local_api: verysync_sidecar::managed::HttpLocalApiPolicy::Preserve,
+        },
     )?
     .management_transport(trust.clone());
     assert_eq!(existing.connect_existing().await?.instance().device_id, id);
     assert!(
         matches!(
             base.connect_existing().await,
-            Err(Error::InvalidConfiguration { .. })
+            Err(Error::InvalidInput { .. })
         ),
         "plaintext selection accepted persisted native TLS policy"
     );

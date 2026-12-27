@@ -19,14 +19,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into_iter()
         .find(|a| a.target().id() == target)
         .ok_or("This target is missing from the program catalog. Choose a listed system and architecture.")?;
-    let mut cache = ProgramCache::new(root)?;
+    let mut cache = ProgramCache::new(verysync_sidecar::LocalAbsolutePath::parse(root)?)?;
     if let Some(source) = args.next() {
         cache = cache.source_url(
             source
                 .into_string()
                 .map_err(|_| "source URL must be UTF-8")?
                 .parse()?,
-        )?;
+        );
     }
     if args.next().is_some() {
         return Err("Supply only the target, cache directory and optional source URL.".into());

@@ -16,7 +16,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("http") => {
             ManagementEndpoint::http(address.to_str().ok_or("HTTP URL must be UTF-8")?)?
         }
-        Some("socket") => ManagementEndpoint::unix_socket(PathBuf::from(address))?,
+        Some("socket") => ManagementEndpoint::unix_socket(
+            verysync_sidecar::LocalAbsolutePath::parse(PathBuf::from(address))?,
+        )?,
         _ => return Err("Choose http for a URL or socket for a Unix socket path.".into()),
     };
     let expected = args
@@ -40,13 +42,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ConnectOptions::new(endpoint, ApiKey::new(&key)?).expected_device_id(expected),
     )
     .await?;
-    let options = CreateFolderOptions::new(id, TargetPath::local(path)).paused(true);
+    let options = CreateFolderOptions::new(
+        id,
+        TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(path)?),
+    )
+    .paused(true);
     let configured = client.folders().create(&options).await?;
     if configured.paused {
-        println!("Registered paused folder: {}", configured.id.as_str());
-        println!("VerySync reports the folder is paused. Read folder status before checking for synchronization activity.");
+        println!("Registered paused folder: VerySync confirmed the paused setting.");
+        println!("Read folder status before checking for synchronization activity.");
     } else {
-        println!("Registered folder: {}.", configured.id.as_str());
+        println!("Registered the selected folder.");
         println!("VerySync did not confirm that it is paused. Check the folder's status.");
     }
     Ok(())

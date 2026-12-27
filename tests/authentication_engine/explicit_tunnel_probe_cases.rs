@@ -43,7 +43,7 @@ async fn select_auxiliary(core: &mut ManagedInstance, address: SocketAddr) -> Te
     let response = core
         .client()
         .raw_request(
-            &RawRequest::new(
+            RawRequest::new(
                 RawMethod::Patch,
                 ["rest", "config", "options"],
                 RequestEffect::MayModify,
@@ -57,7 +57,7 @@ async fn select_auxiliary(core: &mut ManagedInstance, address: SocketAddr) -> Te
     assert_eq!(core.client().instance().device_id, identity);
     let response = core
         .client()
-        .raw_request(&RawRequest::new(
+        .raw_request(RawRequest::new(
             RawMethod::Get,
             ["rest", "config"],
             RequestEffect::ReadOnly,
@@ -119,10 +119,16 @@ async fn native_tunnel_probe_uses_explicit_nondefault_auxiliary_ports() -> TestR
     let selected = options(&root.join("b"))?;
     let b_options = ManagedOptions::new(
         selected.program().clone(),
-        selected.state_directory(),
-        ManagementEndpoint::http(&format!("http://{gui_address}/"))?,
+        verysync_sidecar::LocalAbsolutePath::parse(selected.state_directory()).unwrap(),
+        verysync_sidecar::managed::ManagedBindTarget::LoopbackHttp {
+            endpoint: verysync_sidecar::managed::LoopbackEndpoint::new(ManagementEndpoint::http(
+                &format!("http://{gui_address}/"),
+            )?)
+            .unwrap(),
+            local_api: verysync_sidecar::managed::HttpLocalApiPolicy::Preserve,
+        },
     )?
-    .startup_timeout(Duration::from_secs(25))?;
+    .startup_timeout(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(25)).unwrap());
     drop(gui);
     let mut a = ManagedInstance::start(a_options).await?;
     let mut b = ManagedInstance::start(b_options).await?;
@@ -142,7 +148,7 @@ async fn native_tunnel_probe_uses_explicit_nondefault_auxiliary_ports() -> TestR
             .addresses(addresses)
             .paused(true)
             .allow_tunnel(false)
-            .remote_gui_port(gui_address.port())?;
+            .remote_gui_port(verysync_sidecar::NonZeroPort::new(gui_address.port()).unwrap());
         assert!(
             client
                 .devices()
@@ -202,10 +208,10 @@ async fn native_tunnel_probe_uses_explicit_nondefault_auxiliary_ports() -> TestR
     assert_eq!(std::fs::read(&sentinel)?, bytes);
     let (b_exit, a_exit) = tokio::try_join!(
         b.shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(30)
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap()
         )),
         a.shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(30)
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap()
         ))
     )?;
     for exit in [

@@ -154,18 +154,35 @@ fn linked(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
+fn open_regular(path: &Path, writable: bool) -> ExampleResult<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(writable);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || linked(&metadata) {
+        return Err("The receipt store requires regular files without links.".into());
+    }
+    Ok(file)
+}
+
 fn lock(root: &Path, exclusive: bool) -> ExampleResult<File> {
     absolute_directory(root)?;
     let metadata = fs::symlink_metadata(root)?;
     if !metadata.is_dir() || linked(&metadata) {
         return Err("The selected receipt directory must be a regular directory.".into());
     }
-    let path = root.join(LOCK);
-    let metadata = fs::symlink_metadata(&path)?;
-    if !metadata.is_file() || linked(&metadata) {
-        return Err("The selected receipt lock must be a regular file.".into());
-    }
-    let file = OpenOptions::new().read(true).write(exclusive).open(path)?;
+    let file = open_regular(&root.join(LOCK), exclusive)?;
     let admitted = if exclusive {
         file.try_lock()
     } else {
@@ -200,13 +217,8 @@ fn reopen(root: &Path, id: &std::ffi::OsStr) -> ExampleResult<ControlOperationRe
 }
 
 fn records(root: &Path) -> ExampleResult<Vec<Record>> {
-    let path = root.join(STORE);
-    let metadata = fs::symlink_metadata(&path)?;
-    if !metadata.is_file() || linked(&metadata) {
-        return Err("The saved receipt list is not a regular file.".into());
-    }
     let mut bytes = Vec::new();
-    File::open(path)?
+    open_regular(&root.join(STORE), false)?
         .take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_BYTES {

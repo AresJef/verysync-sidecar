@@ -28,8 +28,10 @@ async fn listener_timeout_keeps_unknown_and_explicit_readback_can_show_applied_o
             Reply::json(observed),
         ])
         .await?;
-        let client =
-            Client::connect(server.options()?.request_timeout(Duration::from_secs(2))?).await?;
+        let client = Client::connect(server.options()?.request_timeout(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(2)).unwrap(),
+        ))
+        .await?;
         let result = client
             .admin()
             .execute_gui_listener_change(
@@ -233,7 +235,7 @@ async fn listener_missing_or_malformed_required_fields_are_not_default_settings(
         let client = Client::connect(server.options()?).await?;
         assert!(matches!(
             client.admin().gui_listener().await,
-            Err(Error::InvalidConfiguration { .. })
+            Err(Error::InvalidInput { .. })
         ));
         assert_eq!(server.finish().await?.len(), 4);
     }
@@ -262,7 +264,7 @@ async fn windows_listener_refuses_unix_socket_changes_without_sending_requests()
     ] {
         assert!(matches!(
             client.admin().prepare_gui_listener_change(&patch),
-            Err(Error::InvalidConfiguration { .. })
+            Err(Error::InvalidInput { .. })
         ));
     }
     assert_eq!(server.finish().await?.len(), 2);

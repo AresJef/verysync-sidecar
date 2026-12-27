@@ -52,9 +52,14 @@ async fn verify(core: &mut ManagedInstance, root: &Path, alternate_bind: &str) -
     client
         .folders()
         .create(
-            &CreateFolderOptions::new(id.clone(), TargetPath::local(&folder_path))
-                .label("Before preview")
-                .paused(true),
+            &CreateFolderOptions::new(
+                id.clone(),
+                TargetPath::local(
+                    verysync_sidecar::LocalAbsolutePath::parse(&folder_path).unwrap(),
+                ),
+            )
+            .label("Before preview")
+            .paused(true),
         )
         .await?;
 
@@ -81,7 +86,8 @@ async fn verify(core: &mut ManagedInstance, root: &Path, alternate_bind: &str) -
     assert!(!after.paused);
     assert_eq!(
         after.path.to_protocol()?,
-        TargetPath::local(&folder_path).to_protocol()?
+        TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&folder_path).unwrap())
+            .to_protocol()?
     );
 
     let patch = FolderPatch::default().label("Stale requested label");
@@ -98,7 +104,10 @@ async fn verify(core: &mut ManagedInstance, root: &Path, alternate_bind: &str) -
     let report = client.commit_settings_preview(preview).await;
     assert!(matches!(
         report.steps[0].error,
-        Some(Error::ConfigurationChanged)
+        Some(Error::StateChanged {
+            kind: verysync_sidecar::operation::ChangeKind::Configuration,
+            ..
+        })
     ));
     assert_eq!(report.steps[0].submission, ControlSubmission::NotSubmitted);
     assert_eq!(report.steps[0].fields[0].state, State::Conflict);
@@ -131,7 +140,9 @@ async fn verify(core: &mut ManagedInstance, root: &Path, alternate_bind: &str) -
     let options = await_listener(
         ConnectOptions::new(new_endpoint, key)
             .expected_device_id(expected.clone())
-            .request_timeout(Duration::from_secs(2))?,
+            .request_timeout(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(2)).unwrap(),
+            ),
     )
     .await?;
     core.reconnect_management(options.clone()).await?;
@@ -170,21 +181,31 @@ async fn native_settings_preview_retains_unrelated_state_and_moves_the_listener(
     let fixture = managed_fixture::options(&root.path().join("state"))?;
     let options = ManagedOptions::new(
         fixture.program().clone(),
-        fixture.state_directory(),
-        ManagementEndpoint::http(&format!("http://{first}/"))?,
+        verysync_sidecar::LocalAbsolutePath::parse(fixture.state_directory()).unwrap(),
+        verysync_sidecar::managed::ManagedBindTarget::LoopbackHttp {
+            endpoint: verysync_sidecar::managed::LoopbackEndpoint::new(ManagementEndpoint::http(
+                &format!("http://{first}/"),
+            )?)
+            .unwrap(),
+            local_api: verysync_sidecar::managed::HttpLocalApiPolicy::Preserve,
+        },
     )?
-    .startup_timeout(Duration::from_secs(25))?;
+    .startup_timeout(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(25)).unwrap());
     drop(primary);
     let mut core = ManagedInstance::start(options).await?;
     drop(alternate);
 
     let result = verify(&mut core, root.path(), &second).await;
     let cleanup = core
-        .shutdown(verysync_sidecar::OperationOptions::new(WAIT))
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(WAIT).unwrap(),
+        ))
         .await
         .and_then(crate::lifecycle::confirmed_exit);
     if cleanup.is_err() {
-        let forced = core.force_stop(WAIT).await?;
+        let forced = core
+            .force_stop(verysync_sidecar::NonZeroTimeout::new(WAIT).unwrap())
+            .await?;
         assert!(forced.tree_stopped && forced.state_released);
     }
     result?;

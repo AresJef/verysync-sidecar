@@ -156,8 +156,8 @@ pub struct FolderPeerUpdate {
 pub struct FolderPeerEncryptionUpdate {
     /// Whether the actual native password is nonempty, or absent if omitted.
     pub password_is_set: Option<bool>,
-    /// Whether the native field contains exactly the requested string.
-    /// Clearing matches an explicit empty string in the native readback.
+    /// Whether the full ordered peer list matches the requested change.
+    /// Clearing requires an explicit empty string in the native readback.
     pub requested_password_matches: bool,
 }
 
@@ -169,8 +169,8 @@ pub enum FolderPeerChange<'a> {
     Share,
     /// Remove this folder association while retaining both registrations.
     Unshare,
-    /// Set a nonempty password, or clear the existing password with `None`.
-    EncryptionPassword(Option<&'a str>),
+    /// Set a nonempty password, or clear the existing password with `FolderPeerEncryption::Clear`.
+    EncryptionPassword(&'a FolderPeerEncryption),
 }
 
 impl std::fmt::Debug for FolderPeerChange<'_> {
@@ -178,8 +178,8 @@ impl std::fmt::Debug for FolderPeerChange<'_> {
         f.write_str(match self {
             Self::Share => "Share",
             Self::Unshare => "Unshare",
-            Self::EncryptionPassword(Some(_)) => "SetEncryptionPassword",
-            Self::EncryptionPassword(None) => "ClearEncryptionPassword",
+            Self::EncryptionPassword(FolderPeerEncryption::Set(_)) => "SetEncryptionPassword",
+            Self::EncryptionPassword(FolderPeerEncryption::Clear) => "ClearEncryptionPassword",
         })
     }
 }
@@ -192,7 +192,7 @@ pub struct FolderPeerWorkflowReport {
     /// Dispatch and reply facts for the optional PATCH.
     pub write: crate::ManagementWriteEvidence,
     /// Initial result. An empty value means no configuration change was needed.
-    pub original: crate::Result<Option<crate::ResponseDiagnostic>>,
+    pub original: crate::Result<Option<crate::ResponseReceipt>>,
     /// Whether this device remains in the selected folder, when readable.
     pub association_present: Option<bool>,
     /// Whether the current association reports a password set.
@@ -273,71 +273,6 @@ pub enum FolderIntroductionChange {
     FolderAssociation,
 }
 
-impl FolderIntroductionChange {
-    fn description(self) -> &'static str {
-        match self {
-            Self::EngineGeneration => "the engine generation",
-            Self::FolderPath => "the folder path",
-            Self::IntroducerTrust => "trust in the introducer",
-            Self::WithdrawalPolicy => "the withdrawal policy",
-            Self::PeerRegistration => "the peer registration",
-            Self::PeerOrigin => "which introducer the peer is attributed to",
-            Self::FolderAssociation => "the peer's folder membership",
-        }
-    }
-}
-
-/// Why a read-only introduction check could not confirm a stable result.
-#[derive(Debug)]
-#[non_exhaustive]
-pub enum FolderIntroductionObservationError {
-    /// The snapshots disagreed or the engine changed during the check.
-    Changed {
-        /// The step that detected the change.
-        stage: FolderIntroductionReadStage,
-        /// Exact categories that differed in the observations.
-        changes: Vec<FolderIntroductionChange>,
-    },
-    /// The check could not read one of its required inputs.
-    ReadFailed {
-        /// The step where the error occurred.
-        stage: FolderIntroductionReadStage,
-        /// The original SDK error for that step.
-        source: crate::Error,
-    },
-}
-
-impl std::fmt::Display for FolderIntroductionObservationError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Changed { changes, .. } => {
-                f.write_str("The folder introduction changed while it was being checked.")?;
-                if let Some((first, rest)) = changes.split_first() {
-                    write!(f, " The observations differ for {}", first.description())?;
-                    for change in rest {
-                        write!(f, ", {}", change.description())?;
-                    }
-                    f.write_str(".")?;
-                }
-                f.write_str(" Read its current status again before relying on the result.")
-            }
-            Self::ReadFailed { source, .. } => write!(
-                f,
-                "The folder introduction check could not finish. {source}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for FolderIntroductionObservationError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Changed { .. } => None,
-            Self::ReadFailed { source, .. } => Some(source),
-        }
-    }
-}
-
 /// The current status of a selected peer and folder at one receiving instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -373,4 +308,282 @@ impl FolderIntroductionReport {
     pub fn both_absent(&self) -> bool {
         !self.device_registered && !self.folder_associated
     }
+}
+
+impl IgnoredFolder {
+    pub(crate) fn validate_for_write(&self) -> crate::Result<()> {
+        let context =
+            || crate::ErrorContext::request("validate ignored folder", crate::ErrorStage::Validate);
+        super::validate_write_id(&self.id, context())?;
+        if self.time.len() > 128 {
+            return Err(crate::Error::LimitExceeded {
+                resource: crate::LimitResource::InputBytes,
+                limit: 128,
+                context: context().detail(Some("time"), None),
+            });
+        }
+        if !self.extra.is_empty()
+            || self.time.chars().any(char::is_control)
+            || self.label.chars().any(char::is_control)
+        {
+            return Err(crate::Error::invalid_input(
+                "ignored folder contains unknown fields or invalid text",
+                context(),
+            ));
+        }
+        crate::admin::preferences::validate_patch(self)
+            .map_err(|error| crate::core::validation_at(super::patch_size_error(error), context()))
+    }
+}
+
+/// A bounded, nonempty password for one folder peer.
+#[non_exhaustive]
+#[derive(Clone)]
+pub struct EncryptionPassword(String);
+impl EncryptionPassword {
+    /// Validate the password without exposing its contents in diagnostics.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the password fails the peer encryption password checks. Returns
+    /// `LimitExceeded` when input exceeds its size budget.
+    pub fn parse(value: &str) -> crate::Result<Self> {
+        let context =
+            || crate::error::context!("EncryptionPassword::parse", Validate, Some("value"));
+        crate::internal::validate::patch_text(value).map_err(|failure| {
+            crate::core::bounded_input(
+                failure,
+                crate::LimitResource::CredentialBytes,
+                crate::InputIssue::Format,
+                context(),
+            )
+        })?;
+        if value.is_empty() || value.contains('\0') {
+            return Err(crate::Error::InvalidInput {
+                reason: "folder password must be nonempty and free of NUL",
+                issue: if value.is_empty() {
+                    crate::InputIssue::Missing
+                } else {
+                    crate::InputIssue::Format
+                },
+                context: context(),
+            });
+        }
+        Ok(Self(value.to_owned()))
+    }
+}
+impl std::fmt::Debug for EncryptionPassword {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "EncryptionPassword({})",
+            crate::internal::redact::REDACTED_MARKER
+        )
+    }
+}
+/// Explicit encryption change for an existing peer.
+#[non_exhaustive]
+#[derive(Clone)]
+pub enum FolderPeerEncryption {
+    /// Set a validated password.
+    Set(EncryptionPassword),
+    /// Submit an explicit empty native password.
+    Clear,
+}
+crate::internal::redact::private_debug!(FolderPeerEncryption);
+impl FolderPeerEncryption {
+    fn value(&self) -> &str {
+        match self {
+            Self::Set(value) => &value.0,
+            Self::Clear => "",
+        }
+    }
+    pub(crate) fn apply(&self, peers: &mut [FolderPeer], device: &DeviceId) -> crate::Result<()> {
+        let index = folder_peer_index(peers, device)?;
+        peers[index]
+            .extra
+            .insert("encryptionPassword".into(), self.value().into());
+        Ok(())
+    }
+    pub(crate) fn matches(
+        &self,
+        before: &[FolderPeer],
+        observed: &[FolderPeer],
+        device: &DeviceId,
+    ) -> crate::Result<bool> {
+        let mut expected = before.to_vec();
+        self.apply(&mut expected, device)?;
+        let peer = &observed[folder_peer_index(observed, device)?];
+        Ok(folder_peer_password(peer)?.is_some() && observed == expected)
+    }
+}
+
+pub(crate) fn folder_peer_index(peers: &[FolderPeer], device: &DeviceId) -> crate::Result<usize> {
+    let mut matches = peers
+        .iter()
+        .enumerate()
+        .filter(|(_, peer)| peer.device_id == *device);
+    let (index, _) = matches
+        .next()
+        .ok_or(crate::Error::FolderPeerNotAssociated {
+            context: crate::ErrorContext::request(
+                "locate folder peer",
+                crate::ErrorStage::Preflight,
+            ),
+        })?;
+    if matches.next().is_some() {
+        return Err(crate::Error::InvalidResponse {
+            operation: "locate unique folder peer association",
+            response: None,
+            issue: crate::ResponseIssue::Decode,
+            source: None,
+            context: crate::ErrorContext::request("read folder peers", crate::ErrorStage::Receive),
+        });
+    }
+    Ok(index)
+}
+pub(crate) fn folder_peer_password(peer: &FolderPeer) -> crate::Result<Option<&str>> {
+    peer.extra
+        .get("encryptionPassword")
+        .map(|value| {
+            value.as_str().ok_or_else(|| crate::Error::InvalidResponse {
+                operation: "decode folder peer encryption password",
+                response: None,
+                issue: crate::ResponseIssue::Decode,
+                source: None,
+                context: crate::ErrorContext::request(
+                    "read folder peers",
+                    crate::ErrorStage::Receive,
+                ),
+            })
+        })
+        .transpose()
+}
+
+#[test]
+fn peer_password_requires_exact_explicit_readback() -> crate::Result<()> {
+    let device = DeviceId::parse(&["AAAAAAA"; 8].join("-"))?;
+    let other = DeviceId::parse(&["BBBBBBB"; 8].join("-"))?;
+    let mut peers = vec![
+        FolderPeer {
+            device_id: other,
+            extra: BTreeMap::new(),
+        },
+        FolderPeer {
+            device_id: device.clone(),
+            extra: BTreeMap::from([("keep".into(), true.into())]),
+        },
+    ];
+    peers[0]
+        .extra
+        .insert("encryptionPassword".into(), "other".into());
+    let first = peers[0].clone();
+    let clear = FolderPeerEncryption::Clear;
+    assert!(EncryptionPassword::parse("").is_err());
+    assert!(EncryptionPassword::parse(&"p".repeat(1025)).is_err());
+    let set = FolderPeerEncryption::Set(EncryptionPassword::parse("private")?);
+    assert!(!format!("{set:?}").contains("private"));
+    for (operation, opposite, password) in [(&set, &clear, "private"), (&clear, &set, "")] {
+        let before = peers.clone();
+        operation.apply(&mut peers, &device)?;
+        assert!(peers[0] == first);
+        assert_eq!(peers[1].extra["keep"], true);
+        assert_eq!(peers[1].extra["encryptionPassword"], password);
+        assert!(operation.matches(&before, &peers, &device)?);
+        assert!(!opposite.matches(&before, &peers, &device)?);
+
+        let mut changed = peers.clone();
+        changed.swap(0, 1);
+        assert!(!operation.matches(&before, &changed, &device)?);
+        let mut changed = peers.clone();
+        changed[1].extra.remove("keep");
+        assert!(!operation.matches(&before, &changed, &device)?);
+        let mut changed = peers.clone();
+        changed[0]
+            .extra
+            .insert("encryptionPassword".into(), "changed".into());
+        assert!(!operation.matches(&before, &changed, &device)?);
+        assert!(!operation.matches(&before, &peers[1..], &device)?);
+        let mut changed = peers.clone();
+        changed[1].extra.remove("encryptionPassword");
+        assert!(!operation.matches(&before, &changed, &device)?);
+        changed[1]
+            .extra
+            .insert("encryptionPassword".into(), serde_json::Value::Null);
+        assert!(operation.matches(&before, &changed, &device).is_err());
+        let mut duplicate = peers.clone();
+        duplicate.push(peers[1].clone());
+        assert!(operation.matches(&before, &duplicate, &device).is_err());
+        assert!(operation.matches(&duplicate, &peers, &device).is_err());
+        assert!(operation.apply(&mut duplicate, &device).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn ignored_folder_extensions_are_observed_but_never_injected() -> crate::Result<()> {
+    let mut folder = IgnoredFolder {
+        id: FolderId::parse("folder")?,
+        label: String::new(),
+        time: String::new(),
+        extra: BTreeMap::new(),
+    };
+    folder.validate_for_write()?;
+    folder.extra.insert("unknown".into(), true.into());
+    assert!(crate::DeviceAdvancedPatch::default()
+        .ignored_folders(vec![folder])
+        .validate_for_write()
+        .is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn password_lookup_distinguishes_absence_and_duplicate_native_records() -> crate::Result<()> {
+    let device = DeviceId::parse(&["AAAAAAA"; 8].join("-"))?;
+    let peer = FolderPeer {
+        device_id: device.clone(),
+        extra: BTreeMap::new(),
+    };
+    let check = |entry: &str| {
+        let password = FolderPeerEncryption::Clear;
+        let mut duplicate = [peer.clone(), peer.clone()];
+        for error in [
+            password.apply(&mut [], &device).unwrap_err(),
+            password
+                .matches(std::slice::from_ref(&peer), &[], &device)
+                .unwrap_err(),
+        ] {
+            assert!(matches!(
+                error,
+                crate::Error::FolderPeerNotAssociated { .. }
+            ));
+            assert_eq!(error.location().entry(), entry);
+            assert_eq!(error.location().parameter(), None);
+        }
+        for error in [
+            password.apply(&mut duplicate, &device).unwrap_err(),
+            password
+                .matches(std::slice::from_ref(&peer), &duplicate, &device)
+                .unwrap_err(),
+        ] {
+            assert!(matches!(
+                error,
+                crate::Error::InvalidResponse {
+                    issue: crate::ResponseIssue::Decode,
+                    ..
+                }
+            ));
+            assert_eq!(error.location().entry(), entry);
+            assert_eq!(error.location().parameter(), None);
+        }
+    };
+    crate::error::at_entry!("FoldersClient::set_peer_encryption_password", async {
+        check("FoldersClient::set_peer_encryption_password");
+    })
+    .await;
+    crate::error::at_entry!("FoldersClient::change_peer_and_verify", async {
+        check("FoldersClient::change_peer_and_verify");
+    })
+    .await;
+    Ok(())
 }

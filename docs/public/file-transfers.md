@@ -41,7 +41,7 @@ actual metadata/content/checksums and a download through a linked local parent.
 It exercises a real path exceeding 320 UTF-16 units, literal Chinese/percent/space
 names, case and Unicode-equivalent name pairs, and a remote directory link.
 Native paths that cannot be represented in the management protocol must return
-`PathEncoding` while preserving the complete native folder configuration. Local
+`InvalidInput` while preserving the complete native folder configuration. Local
 download destinations use native filesystem operations without that protocol
 conversion. A local macOS run has passed; complete
 current-source target evidence remains independently required. This test does
@@ -50,7 +50,7 @@ not establish support beyond the target filesystem's own limits.
 ```rust,no_run
 # async fn transfer(client: &verysync_sidecar::Client,
 #     remote: &verysync_sidecar::files::ResourcePath,
-#     output: &std::path::Path) -> verysync_sidecar::Result<()> {
+#     output: &verysync_sidecar::LocalAbsolutePath) -> verysync_sidecar::Result<()> {
 use verysync_sidecar::{files::ResourceByteRange, files::ResourceTransferOptions};
 let limits = ResourceTransferOptions::default();
 let receipt = client.files().download_resource(
@@ -80,13 +80,12 @@ verification and publication within one operation deadline.
 ```rust,no_run
 # async fn checked_download(client: &verysync_sidecar::Client,
 #     remote: &verysync_sidecar::files::ResourcePath,
-#     output: &std::path::Path) -> verysync_sidecar::Result<()> {
-use std::time::Duration;
-use verysync_sidecar::{OperationOptions, files::VerifiedDownloadOptions};
+#     output: &verysync_sidecar::LocalAbsolutePath) -> verysync_sidecar::Result<()> {
+use verysync_sidecar::files::VerifiedDownloadOptions;
 
 let options = VerifiedDownloadOptions::new(
-    64 * 1024 * 1024,
-    OperationOptions::new(Duration::from_secs(60)),
+    verysync_sidecar::ByteLimit::new(64 * 1024 * 1024)?,
+    verysync_sidecar::NonZeroTimeout::from_secs(60)?,
 ).resume_once();
 let report = client.files().download_file_and_verify(remote, output, options).await?;
 if let Some(file) = &report.completed {
@@ -109,13 +108,22 @@ still settle. Inspect the returned report and the destination before deciding ho
 to proceed. Archives and caller-selected byte ranges use separate entry points.
 
 If the waiting task was aborted or its process exited before returning a
-report, call `inspect_download_staging` with the absolute destination parent.
-It lists staging owned by an active download, returned to a caller, abandoned,
+report, await `inspect_download_staging(parent, options)` with a `LocalAbsolutePath`
+and `DownloadStagingInspectOptions::new(limit)`. Select an `InventoryLimit`.
+A successful scan can return `indexes_complete == false`. Check that flag before
+concluding that staging is absent. If its own scan is incomplete,
+`reclaim_abandoned_download_staging(parent, cleanup_options).await` refuses cleanup
+with `LimitExceeded` for `LimitResource::InventoryEntries`. Both operations can
+return `LocalIo` for filesystem failures.
+
+Use `StagingQuota` to bound admitted bytes and entries. Automatic cleanup
+defaults to `StagingAutoCleanup::Disabled`.
+The inventory lists staging owned by an active download, returned to a caller, abandoned,
 of unverified ownership, or idle with a valid v2 checkpoint
 (`DownloadStagingState::Checkpointed`). Resume or discard a checkpoint with
 its receipt. Read the current state before deciding what to do.
 For an abandoned operation, pass its identifier and the same parent to
-`reclaim_download_staging`. Reclamation checks ownership again and preserves
+`reclaim_download_staging(parent, &id).await`. Reclamation checks ownership again and preserves
 any published destination. Review entries with unverified ownership manually.
 Older downloads without a registration remain unverified.
 
@@ -136,8 +144,8 @@ to your application.
 
 For a large regular file, prepare a v2 checkpoint in a trusted directory that
 supports hard links. Preparation checks the authenticated metadata and byte
-limit without fetching the body. Omit `resume_once` here. Preparation rejects
-that single-call option with `Error::InvalidConfiguration` before any I/O.
+limit without fetching the body. Choose `ResumableDownloadOptions`.
+The `resume_once` setting belongs to single-call `VerifiedDownloadOptions`.
 Save the **49 original receipt bytes once**
 in durable private application storage before the first body request. Keep
 them out of logs. Retain the original device, resource path and absolute
@@ -146,23 +154,24 @@ same receipt after any number of interrupted attempts.
 
 ```rust,no_run
 # async fn transfer(client: &verysync_sidecar::Client,
-#     remote: &verysync_sidecar::files::ResourcePath, output: &std::path::Path,
+#     remote: &verysync_sidecar::files::ResourcePath, output: &verysync_sidecar::LocalAbsolutePath,
 #     save_privately: impl FnOnce(&[u8; 49]) -> std::io::Result<()>,
 #     load_privately: impl FnOnce() -> std::io::Result<Vec<u8>>)
 #     -> Result<(), Box<dyn std::error::Error>> {
-use std::time::Duration;
-use verysync_sidecar::{DownloadCheckpoint, OperationOptions, files::VerifiedDownloadOptions};
+use verysync_sidecar::{DownloadCheckpoint, OperationOptions};
 
-let budget = || OperationOptions::new(Duration::from_secs(900));
+let timeout = verysync_sidecar::NonZeroTimeout::from_secs(900)?;
 let receipt = client.files().prepare_resumable_download(
-    remote, output, VerifiedDownloadOptions::new(8_u64 << 30, budget()),
+    remote, output, verysync_sidecar::files::ResumableDownloadOptions::new(
+        verysync_sidecar::ByteLimit::new(8_u64 << 30)?, timeout,
+    ),
 ).await?;
 save_privately(receipt.as_bytes())?;
 
 // A later process can start here with the same resource and destination.
 let saved = DownloadCheckpoint::from_bytes(&load_privately()?)?;
 let report = client.files()
-    .download_from_checkpoint(remote, output, &saved, budget()).await?;
+    .download_from_checkpoint(remote, output, &saved, OperationOptions::new(timeout)).await?;
 if let Some(error) = report.cleanup_error {
     eprintln!("Check private staging after publication. {error}");
 }
@@ -174,10 +183,10 @@ Each attempt checks the local prefix and compares the source's total length
 and full SHA-256 with the sealed version. A change to `modified` alone is
 irrelevant. The client checks the engine version, OS and device identity
 before reading checkpoint metadata. A changed length or digest returns
-`Error::DownloadSourceChanged { staging_id, data_requests }` and preserves
+`Error::DownloadSourceChanged { staging_id, data_requests, .. }` and preserves
 staging. The count covers body requests in this attempt only. A missing
 source (HTTP 404) returns `Error::Http`. A non-regular file returns
-`Error::ResourceTransferRejected`. Review the source before preparing a
+`Error::PreconditionFailed`. Review the source before preparing a
 fresh download.
 A rejected receipt or local binding returns `Error::DownloadCheckpointRejected`.
 Check the original paths, receipt and any active writer.
@@ -204,11 +213,12 @@ cleanup failure, timeout or cancellation appears in `report.cleanup_error`
 and the report still records the completed download.
 
 Success normally removes private staging. After confirming publication or
-choosing to abandon the transfer, call
-`verysync_sidecar::discard_download_checkpoint(output, &saved)` for remaining
-staging. This call is synchronous. In latency-sensitive async code or on
-slow filesystems, run it through `tokio::task::spawn_blocking`. Keep the
-receipt if cleanup fails or preserves an active writer.
+choosing to abandon the transfer, await cleanup directly with
+`verysync_sidecar::discard_download_checkpoint(output.clone(), &saved).await`.
+The SDK runs blocking work internally. Inspect the `DownloadStagingReclaim`
+result. `Reclaimed` confirms removal and `Missing` means no staging remains.
+For `Preserved(state)`, review the state and keep the receipt. Keep it on
+error too.
 Discard leaves the destination intact. The v1 `download_file_and_verify`
 and `resume_once` behavior is unchanged. A v1 partial file cannot serve as a
 v2 checkpoint.
@@ -270,7 +280,7 @@ it does not establish that another writer left the remote file unchanged.
 ```rust,no_run
 # async fn upload(client: &verysync_sidecar::Client,
 #     remote: &verysync_sidecar::files::ResourcePath,
-#     input: &std::path::Path) -> verysync_sidecar::Result<()> {
+#     input: &verysync_sidecar::LocalAbsolutePath) -> verysync_sidecar::Result<()> {
 use verysync_sidecar::{files::ResourceTransferOptions, files::ResourceUploadConflict};
 let observed = client.files().upload_resource(
     remote, input, ResourceUploadConflict::RejectExisting,

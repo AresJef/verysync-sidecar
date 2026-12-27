@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import html
+from importlib import import_module
 import io
 import json
 import os
@@ -21,6 +22,7 @@ import urllib.request
 
 from release_domains import CROSS_OS_WORKFLOW, compute_release_digest
 
+compat = import_module("check-control-candidate-compatibility")
 NATIVE_TARGETS = frozenset(f"{system}-{arch}-standard" for system in ("macos", "windows", "linux")
                            for arch in ("amd64", "arm64"))
 QUALITY_JOBS = frozenset(("Minimum Rust 1.89", "Format, build, lint and docs"))
@@ -434,6 +436,8 @@ def check_archive_bounds(path: Path) -> dict:
 
 def validate_package(metadata, content):
     files, _ = package_files(content, metadata)
+    if metadata["version"].startswith("0.3."):
+        require(files.get(compat.MIGRATION_GUIDE, b"").strip(), "missing 0.3 migration guide")
     require(PACKAGE_REQUIRED <= files.keys(), "required source, manifest or license is missing from the archive")
     vcs = json.loads(files[".cargo_vcs_info.json"])
     require(vcs["git"]["sha1"] == metadata["source"] and vcs["git"].get("dirty", False) is False
@@ -832,6 +836,10 @@ def verify_candidate_actions(metadata, repo="."):
         run = github(run_path)
         validate_candidate_run(metadata, lane, workflow, reference, run, tested)
         required = engine_jobs(repo, tested) if lane == "engine" else CANDIDATE_ACTION_JOBS[lane]
+        if lane == "package" and metadata["version"].startswith("0.3."):
+            pin = compat.comparison_baseline(metadata["version"])
+            required = {job: tuple(step.replace("pinned 0.2.0 baseline", f"pinned {pin} baseline")
+                                   for step in steps) for job, steps in required.items()}
         tree = (baseline if origin == "reused" else metadata)["tree"]
         catalog = CATALOG if lane == "engine" else None
         audit = candidate_job_audit(run_path, reference, tested, tree, required, catalog,

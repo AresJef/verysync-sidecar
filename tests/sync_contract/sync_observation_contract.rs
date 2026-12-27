@@ -120,8 +120,10 @@ fn scheduling_preserves_unknown_orders_and_bandwidth_patch_uses_kib_wire_fields(
     assert!(matches!(order, FolderPullOrder::Unknown(_)));
     assert!(!format!("{order:?}").contains("private"));
     let patch = BandwidthPatch::default()
-        .max_send_kib_per_second(64)
-        .max_receive_kib_per_second(0)
+        .max_send_kib_per_second(verysync_sidecar::RateLimitKibPerSecond::Limited(
+            std::num::NonZeroU32::new(64).unwrap(),
+        ))
+        .max_receive_kib_per_second(verysync_sidecar::RateLimitKibPerSecond::Unlimited)
         .limit_in_lan(true);
     assert_eq!(
         serde_json::to_value(patch).unwrap(),

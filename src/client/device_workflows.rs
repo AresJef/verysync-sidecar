@@ -25,7 +25,24 @@ impl Client {
         options: OperationOptions,
     ) -> Result<DeviceWorkflowReport> {
         use DeviceWorkflowOutcome as Outcome;
-        patch.validate(create.is_none())?;
+        patch
+            .validate_selection(create.is_none())
+            .map_err(|error| {
+                let context = if create.is_some() {
+                    crate::error::context!(
+                        "DevicesClient::create_and_verify",
+                        Validate,
+                        Some("input")
+                    )
+                } else {
+                    crate::error::context!(
+                        "DevicesClient::update_and_verify",
+                        Validate,
+                        Some("patch")
+                    )
+                };
+                crate::core::validation_at(error, context)
+            })?;
         self.require_remote_device(device)?;
         let (method, url) = if create.is_some() {
             (
@@ -63,11 +80,18 @@ impl Client {
                 };
                 self.system_status().await?;
                 if Instant::now() >= dispatch {
-                    return Err(Error::Timeout { operation: CHANGE });
+                    return Err(Error::Timeout {
+                        operation: CHANGE,
+                        source: None,
+                        context: crate::error::context!(
+                            "DevicesClient::create_and_verify",
+                            Receive
+                        ),
+                    });
                 }
                 let request = self.connection.authorized_request(method, url, Some(&body));
                 self.connection
-                    .send_workflow_write(CHANGE, request, &context, &mut report.write)
+                    .send_workflow_write(CHANGE, request, &context, &mut report.write, Some(&body))
                     .await?;
                 Ok(true)
             })
@@ -144,7 +168,13 @@ impl Client {
                             report.outcome = Outcome::CurrentDiffers;
                             report.observed = Some(current);
                             report.connection = None;
-                            return Err(Error::ConfigurationChanged);
+                            return Err(Error::StateChanged {
+                                kind: crate::ChangeKind::Configuration,
+                                context: crate::error::context!(
+                                    "DevicesClient::create_and_verify",
+                                    Observe
+                                ),
+                            });
                         }
                         report.connection = snapshot.connections.remove(device);
                         if report
@@ -168,32 +198,59 @@ impl Client {
 impl crate::devices::DevicesClient<'_> {
     /// Register one new remote peer and verify the requested fields. An ID
     /// already present before the request never counts as a new registration.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for invalid operation setup. Check `Ok(report)` for `NotSubmitted`,
+    /// `Rejected`, `Unconfirmed` or `CurrentDiffers` before treating the change as verified.
+    /// Distinguish preflight failures and explicit refusals from a reported
+    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
     pub async fn create_and_verify(
         self,
         input: &CreateDeviceOptions,
         options: OperationOptions,
     ) -> Result<DeviceWorkflowReport> {
-        self.0
-            .device_workflow(&input.id, &input.patch, Some(input), None, options)
-            .await
+        crate::error::at_entry!("DevicesClient::create_and_verify", async move {
+            self.0
+                .device_workflow(&input.id, &input.patch, Some(input), None, options)
+                .await
+        })
+        .await
     }
 
     /// Apply a peer patch once, skipping a write if its fields already match.
     /// The original reply and current authenticated snapshot remain separate.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for invalid operation setup. Check `Ok(report)` for `NotSubmitted`,
+    /// `Rejected`, `Unconfirmed` or `CurrentDiffers` before treating the change as verified.
+    /// Distinguish preflight failures and explicit refusals from a reported
+    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
     pub async fn update_and_verify(
         self,
         device: &DeviceId,
         patch: &DevicePatch,
         options: OperationOptions,
     ) -> Result<DeviceWorkflowReport> {
-        self.0
-            .device_workflow(device, patch, None, None, options)
-            .await
+        crate::error::at_entry!("DevicesClient::update_and_verify", async move {
+            self.0
+                .device_workflow(device, patch, None, None, options)
+                .await
+        })
+        .await
     }
 
     /// Set the peer's pause flag and optionally wait for its live connected
     /// value. The two observations are reported independently. An absent
     /// connection entry is insufficient to confirm disconnection.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for invalid operation setup. Check `Ok(report)` for `NotSubmitted`,
+    /// `Rejected`, `Unconfirmed` or `CurrentDiffers` before treating the change as verified.
+    /// Distinguish preflight failures and explicit refusals from a reported
+    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
     pub async fn set_paused_and_verify(
         self,
         device: &DeviceId,
@@ -201,14 +258,17 @@ impl crate::devices::DevicesClient<'_> {
         expected_connected: Option<bool>,
         options: OperationOptions,
     ) -> Result<DeviceWorkflowReport> {
-        self.0
-            .device_workflow(
-                device,
-                &DevicePatch::default().paused(paused),
-                None,
-                expected_connected,
-                options,
-            )
-            .await
+        crate::error::at_entry!("DevicesClient::set_paused_and_verify", async move {
+            self.0
+                .device_workflow(
+                    device,
+                    &DevicePatch::default().paused(paused),
+                    None,
+                    expected_connected,
+                    options,
+                )
+                .await
+        })
+        .await
     }
 }

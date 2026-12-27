@@ -50,16 +50,17 @@ fn select(id: &str, older: bool) -> Result<OfficialProgram> {
         .into_iter()
         .find(|p| p.id == id && p.alpha_target)
         .ok_or("unknown upgrade source package")?;
-    Ok(OfficialProgram::from_pinned_manifest(PinnedProgramSpec {
-        version: catalog.version,
-        target: current.target(),
-        url: old.url.parse()?,
-        archive_bytes: old.bytes,
-        archive_sha256: old.sha256,
-        format: current.archive_format(),
-        executable_name: old.executable_name,
-        binary_sha256: None,
-    })?)
+    Ok(OfficialProgram::from_pinned_manifest(
+        PinnedProgramSpec::new(
+            verysync_sidecar::releases::PinnedVersion::new(&catalog.version)?,
+            current.target(),
+            verysync_sidecar::releases::DownloadSourceUrl::parse(&old.url)?,
+            old.bytes,
+            old.sha256,
+            current.archive_format(),
+            old.executable_name,
+        ),
+    )?)
 }
 
 fn hex(bytes: [u8; 32]) -> String {
@@ -83,25 +84,37 @@ async fn prepare(
     let retained = directory.join(asset.archive_filename());
     let binary = text(&binary)?;
     let retained = text(&retained)?;
-    let options = match archive {
+    let directory_path = verysync_sidecar::LocalAbsolutePath::parse(directory)?;
+    let prepared = match archive {
         Some(source) => {
-            DownloadOptions::from_local_archive(asset, std::path::absolute(source)?, directory)?
+            verysync_sidecar::managed::LocalArchiveOptions::new(
+                asset,
+                verysync_sidecar::LocalAbsolutePath::new(std::path::absolute(source)?)?,
+                directory_path.clone(),
+            )?
+            .retain_archive_in(directory_path)?
+            .prepare()
+            .await
         }
-        None => DownloadOptions::new(asset, directory)?,
-    };
-    let prepared = options
-        .retain_archive_in(directory)?
-        .prepare()
-        .await
-        .inspect_err(|error| {
-            if let verysync_sidecar::Error::LocalIo { operation, source } = error {
-                eprintln!(
-                    "Engine preparation failed during {operation} (kind {:?}, OS code {:?}).",
-                    source.kind(),
-                    source.raw_os_error()
-                );
-            }
-        })?;
+        None => {
+            DownloadOptions::new(asset, directory_path.clone())?
+                .retain_archive_in(directory_path)?
+                .prepare()
+                .await
+        }
+    }
+    .inspect_err(|error| {
+        if let verysync_sidecar::Error::LocalIo {
+            operation, source, ..
+        } = error
+        {
+            eprintln!(
+                "Engine preparation failed during {operation} (kind {:?}, OS code {:?}).",
+                source.kind(),
+                source.raw_os_error()
+            );
+        }
+    })?;
     let asset = prepared.asset();
     let mut digest = Sha256::new();
     io::copy(&mut File::open(binary)?, &mut digest)?;

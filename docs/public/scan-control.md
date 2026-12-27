@@ -7,8 +7,8 @@ selected folder to find out whether the scan ran and completed.
 
 `folders().request_scan` requests one whole-folder scan. `sync().request_scan_subpaths` requests
 1 through 256 explicit relative paths inside one existing, unpaused folder.
-Use native `Path` operations and `TargetPath::local` for a local instance, or
-`TargetPath::remote` with the connected target's syntax for a remote instance.
+Use `TargetPath::remote(style, relative)` with the connected target's syntax,
+even when the engine is local. A `LocalAbsolutePath` cannot name a subpath.
 The library preserves exact names and encodes each `sub` query value separately.
 Absolute paths, parent components, mismatched target syntax and an empty scope
 are rejected. It does not canonicalize paths or inspect filesystem symlinks;
@@ -30,10 +30,8 @@ in the report. Ending the wait sends no stop command or second scan.
 
 ```no_run
 # async fn example(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-use std::path::Path;
 use verysync_sidecar::{folders::FolderScanPatch, TargetPath};
-let relative = Path::new("documents").join("sample.txt");
-client.sync().request_scan_subpaths(folder, &[TargetPath::local(relative)]).await?;
+client.sync().request_scan_subpaths(folder, &[TargetPath::remote(verysync_sidecar::PathStyle::Unix, "documents/sample.txt")?]).await?;
 let changed = client.sync().update_scan_configuration(folder,
     &FolderScanPatch::default().rescan_interval_seconds(60)
         .watcher(true).watcher_delay_seconds(1.5)).await?;

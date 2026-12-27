@@ -131,6 +131,14 @@ impl RelayServerPatch {
         self.provided_by = Some(value.into());
         self
     }
+    /// Remove the session byte-rate cap.
+    pub fn clear_session_limit(self) -> Self {
+        self.session_limit_bytes_per_second(0)
+    }
+    /// Remove the global relay byte-rate cap.
+    pub fn clear_global_limit(self) -> Self {
+        self.global_limit_bytes_per_second(0)
+    }
     /// Set the session limit in bytes per second. Zero requests unlimited.
     pub fn session_limit_bytes_per_second(mut self, value: u64) -> Self {
         self.session_limit_bps = Some(value);
@@ -141,24 +149,12 @@ impl RelayServerPatch {
         self.global_limit_bps = Some(value);
         self
     }
-    pub(crate) fn validate(&self) -> Result<()> {
-        if self.enabled.is_none()
-            && self.listen.is_none()
-            && self.status_addr.is_none()
-            && self.public.is_none()
-            && self.pool_addrs.is_none()
-            && self.nat_enabled.is_none()
-            && self.auth_enabled.is_none()
-            && self.token.is_none()
-            && self.provided_by.is_none()
-            && self.session_limit_bps.is_none()
-            && self.global_limit_bps.is_none()
-            && self.network_timeout_seconds.is_none()
-            && self.ping_interval_seconds.is_none()
-            && self.message_timeout_seconds.is_none()
-        {
-            return Err(Error::InvalidConfiguration {
+    pub(super) fn validate_fields(&self) -> Result<()> {
+        if self.is_empty() {
+            return Err(Error::InvalidInput {
                 reason: "relay patch must contain at least one field",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!("RelayServerPatch::validate", Validate),
             });
         }
         if self
@@ -177,9 +173,11 @@ impl RelayServerPatch {
                 .chain(self.provided_by.as_ref())
                 .any(|s| s.chars().any(char::is_control))
         {
-            return Err(Error::InvalidConfiguration {
+            return Err(Error::InvalidInput {
                 reason:
                     "relay addresses must be nonempty and relay strings must not contain controls",
+                issue: crate::InputIssue::Missing,
+                context: crate::error::context!("RelayServerPatch::validate", Validate),
             });
         }
         Ok(())
@@ -317,4 +315,102 @@ impl fmt::Debug for RelayRuntimeOptions {
             .field("ping_interval_seconds", &self.ping_interval_seconds)
             .finish_non_exhaustive()
     }
+}
+
+impl RelayServerPatch {
+    /// Count selected wire fields, including explicit clears.
+    pub fn selected_field_count(&self) -> usize {
+        usize::from(self.enabled.is_some())
+            + usize::from(self.listen.is_some())
+            + usize::from(self.status_addr.is_some())
+            + usize::from(self.public.is_some())
+            + usize::from(self.pool_addrs.is_some())
+            + usize::from(self.nat_enabled.is_some())
+            + usize::from(self.auth_enabled.is_some())
+            + usize::from(self.token.is_some())
+            + usize::from(self.provided_by.is_some())
+            + usize::from(self.session_limit_bps.is_some())
+            + usize::from(self.global_limit_bps.is_some())
+            + usize::from(self.network_timeout_seconds.is_some())
+            + usize::from(self.ping_interval_seconds.is_some())
+            + usize::from(self.message_timeout_seconds.is_some())
+    }
+    /// Whether no fields were selected.
+    pub fn is_empty(&self) -> bool {
+        self.selected_field_count() == 0
+    }
+    /// Explicitly clear the selected setting.
+    pub fn clear_pool_addresses(self) -> Self {
+        self.pool_addresses("")
+    }
+    /// Explicitly clear the selected setting.
+    pub fn clear_token(self) -> Self {
+        self.token("")
+    }
+    /// Explicitly clear the selected setting.
+    pub fn clear_provided_by(self) -> Self {
+        self.provided_by("")
+    }
+    /// Validate all selected fields before submission.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for an invalid field selection or incompatible values.
+    pub fn validate(&self) -> crate::Result<()> {
+        self.validate_submission().map_err(|error| {
+            crate::core::validation_at(
+                error,
+                crate::error::context!("RelayServerPatch::validate", Validate),
+            )
+        })
+    }
+    fn validate_submission(&self) -> crate::Result<()> {
+        crate::admin::preferences::validate_patch(self)?;
+        self.validate_fields()
+    }
+}
+
+/// A relay destination with a nonzero port.
+#[non_exhaustive]
+#[derive(Clone, Eq, PartialEq)]
+pub struct RelayUrl(String);
+impl RelayUrl {
+    /// Validate the supplied value without performing I/O.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the relay URL does not satisfy the relay scheme and authority
+    /// requirements. Returns `LimitExceeded` when input exceeds its size budget.
+    pub fn parse(value: &str) -> crate::Result<Self> {
+        let url = crate::core::validated_url(
+            value,
+            &["relay"],
+            crate::error::context!("RelayUrl::parse", Validate, Some("value")),
+        )?;
+        if url.fragment().is_some() || url.port().is_none() {
+            return Err(crate::Error::InvalidInput {
+                reason: "relay destination requires a port and no fragment",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!("RelayUrl::parse", Validate, Some("value")),
+            });
+        }
+        Ok(Self(value.to_owned()))
+    }
+    /// Borrow the validated representation.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+impl std::fmt::Debug for RelayUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RelayUrl({})", crate::internal::redact::REDACTED_MARKER)
+    }
+}
+#[test]
+fn relay_url_guards_destination_and_debug() {
+    let value = RelayUrl::parse("relay://localhost:42/?id=private").unwrap();
+    assert_eq!(value.as_str(), "relay://localhost:42/?id=private");
+    assert_eq!(format!("{value:?}"), "RelayUrl([REDACTED])");
+    assert!(RelayUrl::parse("relay://localhost:0").is_err());
+    assert!(RelayUrl::parse(&"a".repeat(4097)).is_err());
 }

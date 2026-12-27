@@ -4,8 +4,7 @@ use crate::{
     upgrade_receipt::UpgradeAttempt, Error, OfficialProgram, ProcessDiagnostic, Result,
     UpgradeAction, UpgradeOperationResult, UpgradeOutcome,
 };
-use std::{fmt, path::PathBuf, time::Duration};
-use url::Url;
+use std::{fmt, time::Duration};
 
 /// Explicit native CLI operation. Provider/from-URL modes can overwrite the
 /// selected executable; they do not use the SDK's checksum-pinned downloader.
@@ -20,7 +19,7 @@ pub enum KernelUpgradeCommand {
     /// Force the explicitly supplied HTTP(S) archive URL. The kernel handles
     /// transport/extraction; this is not an SDK SHA-256 validation guarantee.
     /// **Compatibility only.** The v2.33.2 hardcoded feed may use plaintext HTTP assets and lacks Windows ARM64 packages. No automatic fallback.
-    FromUrl(Url),
+    FromUrl(crate::admin::HttpUrl),
 }
 impl fmt::Debug for KernelUpgradeCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -64,14 +63,23 @@ impl ManagedInstance {
     /// [ManagedInstance::observe_upgrade_program] after an uncertain result.
     /// The target identifies a program for later comparison. It does not
     /// control which archive the explicit CLI command obtains.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the upgrade attempt cannot be prepared or identified. Inspect the
+    /// returned receipt and inner result for dispatch and response failures.
     pub async fn run_cli_upgrade(
         &mut self,
         command: KernelUpgradeCommand,
         target: Option<&OfficialProgram>,
-        timeout: Duration,
+        timeout: crate::NonZeroTimeout,
     ) -> Result<UpgradeOperationResult<KernelUpgradeExit>> {
-        self.run_cli_upgrade_receipt_inner(command, timeout, target)
-            .await
+        crate::error::at_entry!("ManagedInstance::run_cli_upgrade", async move {
+            let timeout = timeout.as_duration();
+            self.run_cli_upgrade_receipt_inner(command, timeout, target)
+                .await
+        })
+        .await
     }
 
     /// Submit once without waiting for installation or readiness. A configured
@@ -84,55 +92,65 @@ impl ManagedInstance {
     ///
     /// After an uncertain result, use [ManagedInstance::observe_upgrade_program]
     /// when the original tree and its state lease have finished naturally.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the upgrade attempt cannot be prepared or identified. Inspect the
+    /// returned receipt and inner result for dispatch and response failures.
     pub async fn upload_kernel_upgrade(
         &self,
-        archive: impl Into<PathBuf>,
+        archive: crate::LocalAbsolutePath,
         target: &OfficialProgram,
         options: crate::OperationOptions,
     ) -> Result<UpgradeOperationResult<()>> {
-        let context = options.start()?;
-        let timeout = context.deadline.duration_since(context.started);
-        let generation = self.control_generation();
-        let mut attempt = UpgradeAttempt::new(
-            UpgradeAction::ManagementArchive,
-            self.client().instance().device_id.clone(),
-            timeout,
-        )?;
-        attempt.set_owner_generation(self.generation);
-        attempt.set_archive(target.archive_sha256());
-        let client = self.client();
-        const UPLOAD: &str = "upload fixed kernel upgrade";
-        let result = context
-            .wait(context.deadline, UPLOAD, async {
-                self.require_control_generation(&generation)?;
-                let scope = self
-                    .bind_upgrade_observation(target, attempt.deadline)
-                    .await?;
-                attempt.bind_observation(self.generation, scope.clone());
-                let file = crate::Client::prepare_kernel_archive(archive.into(), target).await?;
-                let _guard = client.lock_for_kernel_upgrade().await;
-                self.require_control_generation(&generation)?;
-                client.system_status().await?;
-                context
-                    .save_upgrade(context.deadline, || attempt.before_upload())
-                    .await?;
-                scope
-                    .verify_before_upload(context.deadline.into_std())
-                    .await?;
-                self.require_control_generation(&generation)?;
-                client
-                    .upload_prepared_kernel_archive(
-                        file,
-                        target,
-                        Some(&attempt.progress),
-                        Some(&context),
-                    )
-                    .await
-            })
-            .await
-            .map_err(|source| attempt.upload_error(source));
-        context.phase(crate::OperationPhase::Finished);
-        Ok(attempt.finish(result, |_| UpgradeOutcome::Acknowledged))
+        crate::error::at_entry!("ManagedInstance::upload_kernel_upgrade", async move {
+            let context = options.start()?;
+            let timeout = context.deadline.duration_since(context.started);
+            let generation = self.control_generation();
+            let mut attempt = UpgradeAttempt::new(
+                UpgradeAction::ManagementArchive,
+                self.client().instance().device_id.clone(),
+                timeout,
+            )?;
+            attempt.set_owner_generation(self.generation);
+            attempt.set_archive(target.archive_sha256());
+            let client = self.client();
+            const UPLOAD: &str = "upload fixed kernel upgrade";
+            let result = context
+                .wait(context.deadline, UPLOAD, async {
+                    self.require_control_generation(&generation)?;
+                    let scope = self
+                        .bind_upgrade_observation(target, attempt.deadline)
+                        .await?;
+                    attempt.bind_observation(self.generation, scope.clone());
+                    let file =
+                        crate::Client::prepare_kernel_archive(archive.into_path_buf(), target)
+                            .await?;
+                    let _guard = client.lock_for_kernel_upgrade().await;
+                    self.require_control_generation(&generation)?;
+                    client.system_status().await?;
+                    context
+                        .save_upgrade(context.deadline, || attempt.before_upload())
+                        .await?;
+                    scope
+                        .verify_before_upload(context.deadline.into_std())
+                        .await?;
+                    self.require_control_generation(&generation)?;
+                    client
+                        .upload_prepared_kernel_archive(
+                            file,
+                            target,
+                            Some(&attempt.progress),
+                            Some(&context),
+                        )
+                        .await
+                })
+                .await
+                .map_err(|source| attempt.upload_error(source));
+            context.phase(crate::OperationPhase::Finished);
+            Ok(attempt.finish(result, |_| UpgradeOutcome::Acknowledged))
+        })
+        .await
     }
 
     async fn run_cli_upgrade_receipt_inner(
@@ -152,8 +170,14 @@ impl ManagedInstance {
         if let Some(target) = target {
             if action.is_query() {
                 return Ok(attempt.finish(
-                    Err(Error::InvalidConfiguration {
+                    Err(Error::InvalidInput {
                         reason: "target receipts are for explicit modifying CLI commands",
+                        issue: crate::InputIssue::Format,
+                        context: crate::error::context!(
+                            "ManagedInstance::run_cli_upgrade",
+                            Validate,
+                            Some("target")
+                        ),
                     }),
                     |_| UpgradeOutcome::Queried,
                 ));
@@ -202,17 +226,8 @@ impl ManagedInstance {
         {
             return Err(Error::ManagedFailure {
                 reason: "CLI upgrade requires a known normally stopped owner",
+                context: crate::error::context!("ManagedInstance::run_cli_upgrade", Dispatch),
             });
-        }
-        if let KernelUpgradeCommand::FromUrl(url) = &command {
-            if !matches!(url.scheme(), "https" | "http")
-                || url.host_str().is_none()
-                || !url.username().is_empty()
-                || url.password().is_some()
-                || url.fragment().is_some()
-            {
-                return Err(Error::InvalidConfiguration { reason: "CLI upgrade requires an explicit HTTP(S) archive URL without credentials or fragment" });
-            }
         }
         let mut arguments = vec!["upgrade".to_owned()];
         match &command {

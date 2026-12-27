@@ -13,6 +13,8 @@ use crate::{
     GuiListenerConfig, GuiListenerPatch, GuiSocketPermissions, ManagementEndpoint, Result,
 };
 
+crate::internal::redact::private_debug!(SettingsChange<'_>);
+
 /// A supported change to preview, without submitting it.
 #[non_exhaustive]
 pub enum SettingsChange<'a> {
@@ -305,22 +307,33 @@ impl SettingsStepResult {
     /// Read the current listener using an explicit trusted connection supplied
     /// by the caller. Keep the original submission and error evidence. An
     /// unavailable or untrusted endpoint leaves the previous evidence intact.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for incompatible connection settings or propagates a failure to
+    /// reconnect and verify the listener.
     pub async fn observe_listener(&mut self, options: ConnectOptions) -> Result<()> {
-        let receipt = self
-            .listener_receipt
-            .as_ref()
-            .ok_or(Error::InvalidConfiguration {
+        crate::error::at_entry!("SettingsStepResult::observe_listener", async move {
+            let receipt = self.listener_receipt.as_ref().ok_or(Error::InvalidInput {
                 reason: "this step does not have a submitted listener change to observe",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!(
+                    "SettingsStepResult::observe_listener",
+                    Validate,
+                    Some("options")
+                ),
             })?;
-        let expected = gui_fields(&receipt.gui_listener_patch()?);
-        let observed = receipt.observe_gui_listener(options).await?;
-        self.record_fields(
-            expected,
-            &Snapshot::Gui(observed.current_configuration),
-            false,
-        );
-        self.observation = Some(observed.identity);
-        Ok(())
+            let expected = gui_fields(&receipt.gui_listener_patch()?);
+            let observed = receipt.observe_gui_listener(options).await?;
+            self.record_fields(
+                expected,
+                &Snapshot::Gui(observed.current_configuration),
+                false,
+            );
+            self.observation = Some(observed.identity);
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -402,93 +415,152 @@ impl Client {
     /// Read the targeted resources and show the selected fields without
     /// changing settings. Include each target once. Place a listener change
     /// last because it can interrupt the management address.
+    ///
+    /// # Errors
+    ///
+    /// Returns `LimitExceeded` above 64 settings or 256 bytes per folder ID, and
+    /// `InvalidInput` for an invalid selection, including a folder ID of `.` or `..`.
+    /// Reading settings can return a request error, `InvalidResponse` for malformed
+    /// folder settings or `FolderIdentityMismatch` for a different folder ID.
     pub async fn preview_settings(
         &self,
         changes: &[SettingsChange<'_>],
     ) -> Result<SettingsPreview> {
-        if changes.is_empty() {
-            return Err(Error::InvalidConfiguration {
-                reason: "select at least one setting to preview",
-            });
-        }
-        let mut seen_folders = HashSet::new();
-        let mut intents = Vec::with_capacity(changes.len());
-        for (index, change) in changes.iter().enumerate() {
-            let (intent, requested) = match change {
-                SettingsChange::Folder { id, patch } => {
-                    let id = *id;
-                    if !seen_folders.insert(id) {
-                        return Err(Error::InvalidConfiguration {
-                            reason: "include each folder in the preview once",
-                        });
-                    }
-                    if patch.is_empty() {
-                        return Err(Error::InvalidConfiguration {
-                            reason: "folder patch must contain at least one field",
-                        });
-                    }
-                    self.connection.folder_url(id)?;
-                    let body = Self::folder_patch_body(patch)?;
-                    let mut requested = Vec::new();
-                    if let Some(label) = &patch.label {
-                        requested.push((
-                            SettingsField::FolderLabel,
-                            SettingsValue::Text(label.clone()),
-                        ));
-                    }
-                    if let Some(paused) = patch.paused {
-                        requested.push((SettingsField::FolderPaused, SettingsValue::Flag(paused)));
-                    }
-                    (
-                        Intent::Folder {
-                            id: id.clone(),
-                            body,
-                        },
-                        requested,
-                    )
-                }
-                SettingsChange::GuiListener { patch } => {
-                    if index + 1 != changes.len() {
-                        return Err(Error::InvalidConfiguration {
-                            reason: "place the GUI listener change last in the preview",
-                        });
-                    }
-                    let body = patch.body(self.folder_path_style()?)?;
-                    (
-                        Intent::GuiListener {
-                            patch: (*patch).clone(),
-                            body,
-                        },
-                        gui_fields(patch),
-                    )
-                }
+        crate::error::at_entry!("Client::preview_settings", async move {
+            validate_preview_count(changes.len())?;
+            if changes.is_empty() {
+                return Err(Error::InvalidInput {
+                    reason: "select at least one setting to preview",
+                    issue: crate::InputIssue::Format,
+                    context: crate::error::context!(
+                        "Client::preview_settings",
+                        Validate,
+                        Some("changes")
+                    ),
+                });
+            }
+            let invalid_change = |error| {
+                crate::core::validation_at(
+                    error,
+                    crate::error::context!("Client::preview_settings", Validate, Some("changes")),
+                )
             };
-            intents.push((intent, requested));
-        }
+            let mut seen_folders = HashSet::new();
+            let mut intents = Vec::with_capacity(changes.len());
+            for (index, change) in changes.iter().enumerate() {
+                let (intent, requested) = match change {
+                    SettingsChange::Folder { id, patch } => {
+                        crate::folders::validate_write_id(
+                            id,
+                            crate::error::context!(
+                                "Client::preview_settings",
+                                Validate,
+                                Some("changes")
+                            )
+                            .detail(Some("id"), Some(index)),
+                        )?;
+                        let id = *id;
+                        if !seen_folders.insert(id) {
+                            return Err(Error::InvalidInput {
+                                reason: "include each folder in the preview once",
+                                issue: crate::InputIssue::Format,
+                                context: crate::error::context!(
+                                    "Client::preview_settings",
+                                    Validate,
+                                    Some("changes")
+                                ),
+                            });
+                        }
+                        if patch.is_empty() {
+                            return Err(Error::InvalidInput {
+                                reason: "folder patch must contain at least one field",
+                                issue: crate::InputIssue::Format,
+                                context: crate::error::context!(
+                                    "Client::preview_settings",
+                                    Validate,
+                                    Some("changes")
+                                ),
+                            });
+                        }
+                        self.connection.folder_url(id).map_err(invalid_change)?;
+                        let body = Self::folder_patch_body(patch).map_err(invalid_change)?;
+                        let mut requested = Vec::new();
+                        if let Some(label) = &patch.label {
+                            requested.push((
+                                SettingsField::FolderLabel,
+                                SettingsValue::Text(label.clone()),
+                            ));
+                        }
+                        if let Some(paused) = patch.paused {
+                            requested
+                                .push((SettingsField::FolderPaused, SettingsValue::Flag(paused)));
+                        }
+                        (
+                            Intent::Folder {
+                                id: id.clone(),
+                                body,
+                            },
+                            requested,
+                        )
+                    }
+                    SettingsChange::GuiListener { patch } => {
+                        if index + 1 != changes.len() {
+                            return Err(Error::InvalidInput {
+                                reason: "place the GUI listener change last in the preview",
+                                issue: crate::InputIssue::Format,
+                                context: crate::error::context!(
+                                    "Client::preview_settings",
+                                    Validate,
+                                    Some("changes")
+                                ),
+                            });
+                        }
+                        let body = patch
+                            .body(self.folder_path_style()?)
+                            .map_err(invalid_change)?;
+                        (
+                            Intent::GuiListener {
+                                patch: (*patch).clone(),
+                                body,
+                            },
+                            gui_fields(patch),
+                        )
+                    }
+                };
+                intents.push((intent, requested));
+            }
 
-        self.observe_control_identity().await?;
-        let mut steps = Vec::with_capacity(intents.len());
-        for (intent, requested) in intents {
-            let snapshot = self.read_settings_target(&intent).await?;
-            let fields = requested
-                .into_iter()
-                .map(|(field, requested)| {
-                    Ok(SettingsFieldChange {
-                        field,
-                        previous: snapshot.value(field).ok_or(Error::InvalidConfiguration {
-                            reason: "the resource did not report the selected setting",
-                        })?,
-                        requested,
+            self.observe_control_identity().await?;
+            let mut steps = Vec::with_capacity(intents.len());
+            for (intent, requested) in intents {
+                let snapshot = self.read_settings_target(&intent).await?;
+                let fields = requested
+                    .into_iter()
+                    .map(|(field, requested)| {
+                        Ok(SettingsFieldChange {
+                            field,
+                            previous: snapshot.value(field).ok_or(Error::InvalidInput {
+                                reason: "the resource did not report the selected setting",
+                                issue: crate::InputIssue::Format,
+                                context: crate::error::context!(
+                                    "Client::preview_settings",
+                                    Validate,
+                                    Some("changes")
+                                ),
+                            })?,
+                            requested,
+                        })
                     })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            steps.push(SettingsStep { intent, fields });
-        }
-        Ok(SettingsPreview {
-            endpoint: self.endpoint().clone(),
-            identity: self.observe_control_identity().await?,
-            steps,
+                    .collect::<Result<Vec<_>>>()?;
+                steps.push(SettingsStep { intent, fields });
+            }
+            Ok(SettingsPreview {
+                endpoint: self.endpoint().clone(),
+                identity: self.observe_control_identity().await?,
+                steps,
+            })
         })
+        .await
     }
 
     /// Explicitly submit the preview. Before the first write, check the
@@ -500,53 +572,75 @@ impl Client {
     /// stops the remaining steps. Previously submitted writes are retained.
     /// The listener step requires a separate `SettingsStepResult::observe_listener`
     /// call for readback at the caller's chosen trusted endpoint.
+    ///
+    /// Inspect each step's `error` for preflight failures or explicit refusals.
+    /// Folder reads can report `InvalidResponse` for malformed settings or
+    /// `FolderIdentityMismatch` for a different folder ID.
+    /// Preserve [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// if a submitted change could have taken effect.
     pub async fn commit_settings_preview(&self, preview: SettingsPreview) -> SettingsCommit {
-        let mut steps: Vec<_> = preview.steps.iter().map(SettingsStepResult::new).collect();
-        let _guard = self.connection.mutation_lock.lock().await;
-        if let Err(error) = self.check_preview_binding(&preview) {
-            steps[0].error = Some(error);
-            return SettingsCommit { steps };
-        }
+        crate::error::at_entry!("Client::commit_settings_preview", async move {
+            let mut steps: Vec<_> = preview.steps.iter().map(SettingsStepResult::new).collect();
+            let _guard = self.connection.mutation_lock.lock().await;
+            if let Err(error) = self.check_preview_binding(&preview) {
+                steps[0].error = Some(error);
+                return SettingsCommit { steps };
+            }
 
-        if steps.len() > 1 {
-            for (step, result) in preview.steps.iter().zip(&mut steps) {
-                if let Err(error) = self.check_settings_step(step, result).await {
-                    result.error = Some(error);
-                    return SettingsCommit { steps };
+            if steps.len() > 1 {
+                for (step, result) in preview.steps.iter().zip(&mut steps) {
+                    if let Err(error) = self.check_settings_step(step, result).await {
+                        result.error = Some(error);
+                        return SettingsCommit { steps };
+                    }
                 }
             }
-        }
-        for (step, result) in preview.steps.iter().zip(&mut steps) {
-            if let Err(error) = self.commit_settings_step(step, result).await {
-                result.error = Some(error);
-                break;
+            for (step, result) in preview.steps.iter().zip(&mut steps) {
+                if let Err(error) = self.commit_settings_step(step, result).await {
+                    result.error = Some(error);
+                    break;
+                }
+                if result
+                    .fields
+                    .iter()
+                    .any(|field| field.state == SettingsFieldState::Different)
+                {
+                    break;
+                }
             }
-            if result
-                .fields
-                .iter()
-                .any(|field| field.state == SettingsFieldState::Different)
-            {
-                break;
-            }
-        }
-        SettingsCommit { steps }
+            SettingsCommit { steps }
+        })
+        .await
     }
 
     fn check_preview_binding(&self, preview: &SettingsPreview) -> Result<()> {
         if preview.endpoint != *self.endpoint() {
-            return Err(Error::InvalidConfiguration {
+            return Err(Error::InvalidInput {
                 reason: "the settings preview belongs to a different management address",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!(
+                    "Client::commit_settings_preview",
+                    Validate,
+                    Some("preview")
+                ),
             });
         }
         if preview.identity.device_id() != &self.instance().device_id {
             return Err(Error::IdentityMismatch {
                 expected: preview.identity.device_id().clone(),
                 actual: self.instance().device_id.clone(),
+                context: crate::error::context!("Client::commit_settings_preview", Verify),
             });
         }
         if preview.identity.engine_version().version != self.instance().version.version {
-            return Err(Error::InvalidConfiguration {
+            return Err(Error::InvalidInput {
                 reason: "the settings preview belongs to a different engine version",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!(
+                    "Client::commit_settings_preview",
+                    Validate,
+                    Some("preview")
+                ),
             });
         }
         Ok(())
@@ -555,24 +649,16 @@ impl Client {
     async fn read_settings_target(&self, intent: &Intent) -> Result<Snapshot> {
         match intent {
             Intent::Folder { id, .. } => {
+                const OPERATION: &str = "read selected folder settings";
                 let url = self.connection.folder_url(id)?;
-                let (_, bytes) = self
-                    .connection
-                    .request_bytes(
-                        "read selected folder settings",
-                        reqwest::Method::GET,
-                        url,
-                        None,
-                        false,
-                    )
-                    .await?;
+                // The reply can contain sharing keys and peer passwords unknown to the caller.
                 let selected: SelectedFolder =
-                    serde_json::from_slice(&bytes).map_err(|_| Error::InvalidConfiguration {
-                        reason: "the selected folder settings did not match their native schema",
-                    })?;
+                    self.connection.read_json_url(OPERATION, url, None).await?;
                 if selected.id != *id {
-                    return Err(Error::InvalidConfiguration {
-                        reason: "the management service returned a different folder than the selected folder",
+                    return Err(Error::FolderIdentityMismatch {
+                        expected: id.clone(),
+                        actual: selected.id,
+                        context: crate::ErrorContext::request(OPERATION, crate::ErrorStage::Verify),
                     });
                 }
                 Ok(Snapshot::Folder(selected))
@@ -602,7 +688,10 @@ impl Client {
             .any(|field| field.state == SettingsFieldState::Conflict)
         {
             result.observation = Some(identity);
-            return Err(Error::ConfigurationChanged);
+            return Err(Error::StateChanged {
+                kind: crate::ChangeKind::Configuration,
+                context: crate::error::context!("Client::commit_settings_preview", Observe),
+            });
         }
         Ok(current)
     }
@@ -625,6 +714,10 @@ impl Client {
                     .map_err(|source| Error::MutationOutcomeUnknown {
                         operation: "read back updated folder",
                         source: Box::new(source),
+                        context: crate::error::context!(
+                            "Client::commit_settings_preview",
+                            Dispatch
+                        ),
                     })?;
                 result.record_fields(
                     step.fields
@@ -653,8 +746,14 @@ impl Client {
                 result.listener_receipt = Some(receipt);
                 update.map(|_| ())
             }
-            _ => Err(Error::InvalidConfiguration {
+            _ => Err(Error::InvalidInput {
                 reason: "the selected settings target did not match its readback",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!(
+                    "Client::commit_settings_preview",
+                    Validate,
+                    Some("preview")
+                ),
             }),
         }
     }
@@ -667,4 +766,31 @@ impl Client {
         let identity = self.observe_control_identity().await?;
         Ok((observed, identity))
     }
+}
+
+fn validate_preview_count(count: usize) -> Result<()> {
+    use crate::internal::limits::MAX_PREVIEW_SETTINGS;
+    if count > MAX_PREVIEW_SETTINGS {
+        return Err(Error::LimitExceeded {
+            resource: crate::LimitResource::InputItems,
+            limit: MAX_PREVIEW_SETTINGS,
+            context: crate::error::context!("Client::preview_settings", Validate, Some("changes")),
+        });
+    }
+    Ok(())
+}
+
+#[test]
+fn bounded_preview_and_owned_raw_request() {
+    assert!(validate_preview_count(64).is_ok());
+    assert!(matches!(
+        validate_preview_count(65),
+        Err(Error::LimitExceeded {
+            resource: crate::LimitResource::InputItems,
+            limit: 64,
+            ..
+        })
+    ));
+    fn takes_owned_request<'a, F>(_: fn(&'a Client, crate::RawRequest) -> F) {}
+    takes_owned_request(Client::raw_request);
 }

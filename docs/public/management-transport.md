@@ -7,8 +7,8 @@ sending sensitive requests. A successful connection uses the selected policy
 for that connection.
 
 `ManagementTransport` selects trust and proxy policy for one management
-connection. Pass it to `ConnectOptions::transport()` or
-`GuiLoginOptions::transport()`. The default retains normal TLS certificate and
+connection. Pass it to `ConnectOptions::transport` or
+`GuiLoginOptions::transport`. The default retains normal TLS certificate and
 hostname verification and uses no proxy. Ambient proxy variables and PAC are
 not consulted. No operating-system trust store or global environment is changed.
 
@@ -45,7 +45,7 @@ not disable certificate or hostname verification and do not pin a leaf public
 key. Treat added roots as trust anchors for this connection, including an HTTPS
 proxy when selected. Both methods require the `tls` feature.
 
-`ManagementProxy::new()` accepts an explicit HTTP or HTTPS proxy authority. It
+`ManagementProxy::new` accepts an explicit HTTP or HTTPS proxy authority. It
 rejects URL user information, path prefixes, queries, fragments, controls and
 port zero. Proxy Basic credentials are supplied separately, at most 4096 bytes
 each with no controls; a username cannot contain a colon. Debug omits the proxy

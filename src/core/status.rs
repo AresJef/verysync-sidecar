@@ -41,15 +41,26 @@ impl fmt::Debug for SystemPing {
 /// Protocol requests encode this identifier as one query value or path segment.
 /// The engine remains
 /// responsible for determining whether that identifier names a configured folder.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct FolderId(String);
+crate::internal::redact::private_debug!(FolderId);
 
 impl FolderId {
     /// Accept a nonempty identifier without Unicode control characters.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the identifier is empty or contains control characters.
     pub fn parse(value: &str) -> Result<Self> {
         if value.is_empty() || value.chars().any(char::is_control) {
-            return Err(Error::InvalidFolderId {
+            return Err(Error::InvalidInput {
                 reason: "folder identifier must be nonempty without control characters",
+                issue: if value.is_empty() {
+                    crate::InputIssue::Missing
+                } else {
+                    crate::InputIssue::Forbidden
+                },
+                context: crate::error::context!("FolderId::parse", Validate, Some("value")),
             });
         }
         Ok(Self(value.to_owned()))
@@ -58,6 +69,13 @@ impl FolderId {
     /// Borrow the exact upstream identifier.
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl std::str::FromStr for FolderId {
+    type Err = Error;
+    fn from_str(value: &str) -> Result<Self> {
+        Self::parse(value)
     }
 }
 
@@ -134,7 +152,7 @@ impl fmt::Debug for SystemStatus {
 ///
 /// `Idle` describes the engine's current activity; it is not a guarantee that
 /// arbitrary peers, files, or a business transaction have finished syncing.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum FolderState {
     /// No current folder activity reported by the engine.
@@ -158,6 +176,7 @@ pub enum FolderState {
     /// An unrecognized state string, preserved exactly.
     Unknown(String),
 }
+crate::internal::redact::private_debug!(FolderState);
 impl FolderState {
     /// Borrow the exact protocol state string.
     pub fn as_str(&self) -> &str {
@@ -250,5 +269,92 @@ impl fmt::Debug for FolderStatus {
             .field("need_bytes", &self.need_bytes)
             .field("extra_field_count", &self.extra.len())
             .finish_non_exhaustive()
+    }
+}
+
+/// One bounded page size.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PageSize(u16);
+
+impl PageSize {
+    /// Accept between 1 and 1000 items per page.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the size is outside 1 through 1,000.
+    pub fn new(size: u16) -> Result<Self> {
+        crate::internal::validate::page_size(size).map_err(|failure| {
+            super::out_of_range(
+                failure,
+                crate::error::context!("PageSize::new", Validate, Some("size")),
+            )
+        })?;
+        Ok(Self(size))
+    }
+    /// Return the validated value.
+    pub fn get(self) -> u16 {
+        self.0
+    }
+}
+
+/// One-based pagination compatible with signed 32-bit engine offsets.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ListPage {
+    pub(crate) number: u32,
+    pub(crate) per_page: u16,
+}
+
+impl ListPage {
+    /// Require a positive page and size whose product fits a signed 32-bit offset.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the page is zero, the size is outside 1 through 1,000, or the
+    /// offset exceeds the native range.
+    pub fn new(number: u32, per_page: u16) -> Result<Self> {
+        crate::internal::validate::page_size(per_page).map_err(|failure| {
+            super::out_of_range(
+                failure,
+                crate::error::context!("ListPage::new", Validate, Some("per_page")),
+            )
+        })?;
+        crate::internal::validate::page_offset(number.into(), per_page.into()).map_err(
+            |failure| crate::Error::InvalidInput {
+                reason: failure.detail,
+                issue: if number == 0 {
+                    crate::InputIssue::OutOfRange
+                } else {
+                    crate::InputIssue::Overflow
+                },
+                context: crate::error::context!("ListPage::new", Validate, Some("number")),
+            },
+        )?;
+        Ok(Self { number, per_page })
+    }
+    /// Return the one-based page number.
+    pub fn number(self) -> u32 {
+        self.number
+    }
+    /// Return the requested item count.
+    pub fn per_page(self) -> u16 {
+        self.per_page
+    }
+}
+
+#[test]
+fn pagination_rejects_zero_and_out_of_range_products() {
+    assert_eq!(PageSize::new(1000).unwrap().get(), 1000);
+    assert!(PageSize::new(0).is_err());
+    assert!(PageSize::new(1001).is_err());
+    let page = ListPage::new(i32::MAX as u32, 1).unwrap();
+    assert_eq!((page.number(), page.per_page()), (i32::MAX as u32, 1));
+    for (number, size) in [
+        (0, 1),
+        (1, 0),
+        (1, 1001),
+        (i32::MAX as u32, 2),
+        (u32::MAX, 1000),
+    ] {
+        assert!(ListPage::new(number, size).is_err());
     }
 }

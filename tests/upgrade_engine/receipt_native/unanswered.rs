@@ -153,9 +153,9 @@ async fn verify_non_target_after_unanswered_upload(disk_control: DiskControl) ->
     begin_business_upgrade(case, tracing).await?;
     armed.store(true, Ordering::SeqCst);
     let run = core.install_kernel_upgrade(
-        archive,
+        verysync_sidecar::LocalAbsolutePath::parse(archive).unwrap(),
         &target,
-        OperationOptions::new(Duration::from_secs(30)),
+        OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap()),
     );
     let report = tokio::select! {
         result = run => result?,

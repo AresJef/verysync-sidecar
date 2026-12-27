@@ -29,7 +29,9 @@ struct GenerationRecord {
 
 fn require_complete(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path.join(RESTORE_INCOMPLETE)) {
-        Ok(_) => Err(Error::UnmanagedState),
+        Ok(_) => Err(Error::UnmanagedState {
+            context: crate::error::context!("ManagedInstance::start", Preflight),
+        }),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(io_error("inspect state restore completion", error)),
     }
@@ -58,7 +60,9 @@ pub(super) fn existing(path: &Path) -> Result<PathBuf> {
     let metadata =
         fs::symlink_metadata(path).map_err(|e| io_error("inspect existing private state", e))?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Err(Error::UnmanagedState);
+        return Err(Error::UnmanagedState {
+            context: crate::error::context!("ManagedInstance::start", Preflight),
+        });
     }
     native::private_directory(path, &metadata)
         .map_err(|e| io_error("check existing state privacy", e))?;
@@ -71,7 +75,9 @@ pub(super) fn existing(path: &Path) -> Result<PathBuf> {
         .read_to_end(&mut bytes)
         .map_err(|e| io_error("read existing state marker", e))?;
     if bytes != FORMAT {
-        return Err(Error::UnmanagedState);
+        return Err(Error::UnmanagedState {
+            context: crate::error::context!("ManagedInstance::start", Preflight),
+        });
     }
     Ok(path)
 }
@@ -108,7 +114,9 @@ impl StateLease {
             Err(error) => return Err(io_error("inspect state", error)),
         };
         if !metadata.is_dir() || metadata.file_type().is_symlink() {
-            return Err(Error::UnmanagedState);
+            return Err(Error::UnmanagedState {
+                context: crate::error::context!("ManagedInstance::start", Preflight),
+            });
         }
         native::private_directory(path, &metadata)
             .map_err(|e| io_error("check state privacy", e))?;
@@ -125,10 +133,14 @@ impl StateLease {
         // this directory was being inspected.
         let marker_present = || present(&marker, "inspect state marker");
         if existing_only && !marker_present()? {
-            return Err(Error::UnmanagedState);
+            return Err(Error::UnmanagedState {
+                context: crate::error::context!("ManagedInstance::start", Preflight),
+            });
         }
         if !marker_present()? && unmarked_has_other_entries(&path)? && !marker_present()? {
-            return Err(Error::UnmanagedState);
+            return Err(Error::UnmanagedState {
+                context: crate::error::context!("ManagedInstance::start", Preflight),
+            });
         }
         let file = native::open_private(&path.join(LEASE), existing_only)
             .map_err(|e| io_error("open state lease", e))?;
@@ -139,7 +151,9 @@ impl StateLease {
                 .len()
                 != 0
         {
-            return Err(Error::UnmanagedState);
+            return Err(Error::UnmanagedState {
+                context: crate::error::context!("ManagedInstance::start", Preflight),
+            });
         }
         let file = fs_safe::LockedFile::exclusive(file).map_err(|error| {
             lock_error(
@@ -157,11 +171,15 @@ impl StateLease {
                 .read_to_end(&mut bytes)
                 .map_err(|e| io_error("read state marker", e))?;
             if bytes != FORMAT {
-                return Err(Error::UnmanagedState);
+                return Err(Error::UnmanagedState {
+                    context: crate::error::context!("ManagedInstance::start", Preflight),
+                });
             }
         } else {
             if existing_only || unmarked_has_other_entries(&path)? {
-                return Err(Error::UnmanagedState);
+                return Err(Error::UnmanagedState {
+                    context: crate::error::context!("ManagedInstance::start", Preflight),
+                });
             }
             let mut output =
                 native::create_private(&marker).map_err(|e| io_error("create state marker", e))?;
@@ -210,8 +228,13 @@ impl StateLease {
         remember: impl FnOnce(Generation) -> Result<()>,
     ) -> Result<Generation> {
         let mut generation = [0; 32];
-        getrandom::fill(&mut generation).map_err(|_| Error::ManagedFailure {
-            reason: "could not create a unique state run identifier",
+        getrandom::fill(&mut generation).map_err(|source| Error::RuntimeUnavailable {
+            kind: crate::RuntimeUnavailableKind::Entropy,
+            source: Some(crate::OpaqueError::new(
+                source,
+                crate::ErrorCategory::LocalSystem,
+            )),
+            context: crate::error::context!("ManagedInstance::start", Dispatch),
         })?;
         remember(generation)?;
         self.write_generation(&GenerationRecord {
@@ -231,6 +254,7 @@ impl StateLease {
         if self.read_generation()?.generation != generation {
             return Err(Error::ManagedFailure {
                 reason: "private state belongs to a different run",
+                context: crate::error::context!("ManagedInstance::start", Dispatch),
             });
         }
         self.write_generation(&GenerationRecord {
@@ -253,6 +277,7 @@ impl StateLease {
         {
             return Err(Error::ManagedFailure {
                 reason: "private state does not match this stopped owner and program",
+                context: crate::error::context!("ManagedInstance::start", Dispatch),
             });
         }
         Ok(())
@@ -261,7 +286,9 @@ impl StateLease {
     pub(super) fn require_unspawned(&self, expected: Generation) -> Result<()> {
         let record = self.read_generation()?;
         if record.generation != expected || record.stopped_program.is_some() {
-            return Err(Error::UnmanagedState);
+            return Err(Error::UnmanagedState {
+                context: crate::error::context!("ManagedInstance::start", Preflight),
+            });
         }
         Ok(())
     }
@@ -279,10 +306,13 @@ impl StateLease {
             .read_to_end(&mut present)
             .map_err(|e| io_error("check private run record format", e))?;
         if !GENERATION_FORMAT.starts_with(&present) {
-            return Err(Error::UnmanagedState);
+            return Err(Error::UnmanagedState {
+                context: crate::error::context!("ManagedInstance::start", Preflight),
+            });
         }
-        let body = serde_json::to_vec(record).map_err(|_| Error::ManagedFailure {
-            reason: "could not encode private run record",
+        let body = serde_json::to_vec(record).map_err(|source| crate::Error::EncodingFailed {
+            source: crate::OpaqueError::new(source, crate::ErrorCategory::LocalSystem),
+            context: crate::error::context!("ManagedInstance::start", Dispatch),
         })?;
         // The private lease is still held. A partial body cannot certify a
         // stopped run. Keep the format prefix intact across interrupted updates.
@@ -324,6 +354,8 @@ impl StateLease {
             if remaining.is_zero() {
                 return Err(Error::Timeout {
                     operation: "confirm owned engine state release",
+                    source: None,
+                    context: crate::error::context!("ManagedInstance::start", Receive),
                 });
             }
             std::thread::sleep(remaining.min(Duration::from_millis(10)));
@@ -403,7 +435,10 @@ fn lock_error(
     operation: &'static str,
 ) -> Error {
     match error {
-        std::fs::TryLockError::WouldBlock => Error::ManagedStateInUse { lock },
+        std::fs::TryLockError::WouldBlock => Error::ManagedStateInUse {
+            lock,
+            context: crate::error::context!("ManagedInstance::start", Preflight),
+        },
         std::fs::TryLockError::Error(source) => io_error(operation, source),
     }
 }
@@ -417,9 +452,12 @@ fn read_generation(path: &Path) -> Result<GenerationRecord> {
     let body = bytes
         .strip_prefix(GENERATION_FORMAT)
         .filter(|_| bytes.len() <= 1024)
-        .ok_or(Error::UnmanagedState)?;
+        .ok_or(Error::UnmanagedState {
+            context: crate::error::context!("ManagedInstance::start", Preflight),
+        })?;
     serde_json::from_slice(body).map_err(|_| Error::ManagedFailure {
         reason: "private state has no complete stopped run record",
+        context: crate::error::context!("ManagedInstance::start", Dispatch),
     })
 }
 
@@ -432,7 +470,7 @@ mod tests {
             crate::ManagedStateLock::LibraryLease,
             "lock private state",
         );
-        assert!(matches!(error,Error::LocalIo{source,..} if source.raw_os_error()==Some(33)));
+        assert!(matches!(error,Error::LocalIo { source,.. } if source.raw_os_error()==Some(33)));
     }
 
     #[test]
@@ -447,7 +485,8 @@ mod tests {
         assert!(matches!(
             StateLease::acquire(&path),
             Err(Error::ManagedStateInUse {
-                lock: crate::ManagedStateLock::LibraryLease
+                lock: crate::ManagedStateLock::LibraryLease,
+                ..
             })
         ));
         assert!(!path.join(MARKER).exists());
@@ -457,7 +496,8 @@ mod tests {
         assert!(matches!(
             StateLease::acquire(&path),
             Err(Error::ManagedStateInUse {
-                lock: crate::ManagedStateLock::LibraryLease
+                lock: crate::ManagedStateLock::LibraryLease,
+                ..
             })
         ));
         drop(first);
@@ -651,13 +691,15 @@ mod tests {
         assert!(matches!(
             lease.confirm_engine_released(Instant::now() + Duration::from_millis(20)),
             Err(Error::Timeout {
-                operation: "confirm owned engine state release"
+                operation: "confirm owned engine state release",
+                ..
             })
         ));
         assert!(matches!(
             StateLease::acquire(&path),
             Err(Error::ManagedStateInUse {
-                lock: crate::ManagedStateLock::LibraryLease
+                lock: crate::ManagedStateLock::LibraryLease,
+                ..
             })
         ));
         drop(held);
@@ -678,7 +720,8 @@ mod tests {
         assert!(matches!(
             StateLease::acquire(&path),
             Err(Error::ManagedStateInUse {
-                lock: crate::ManagedStateLock::LibraryLease
+                lock: crate::ManagedStateLock::LibraryLease,
+                ..
             })
         ));
         drop(lease);
@@ -702,7 +745,7 @@ mod tests {
         .map_err(|e| io_error("write sample", e))?;
         assert!(matches!(
             StateLease::acquire(&path),
-            Err(Error::UnmanagedState)
+            Err(Error::UnmanagedState { .. })
         ));
         assert_eq!(
             fs::read(path.join("setting.dat")).map_err(|e| io_error("read sample", e))?,
@@ -724,7 +767,8 @@ mod tests {
         assert!(matches!(
             StateLease::acquire(&path),
             Err(Error::ManagedStateInUse {
-                lock: crate::ManagedStateLock::EngineLock
+                lock: crate::ManagedStateLock::EngineLock,
+                ..
             })
         ));
         drop(held);
@@ -742,7 +786,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside, &alias).map_err(|e| io_error("make test alias", e))?;
         assert!(matches!(
             StateLease::acquire(&alias),
-            Err(Error::UnmanagedState)
+            Err(Error::UnmanagedState { .. })
         ));
         let state = base.path().join("state");
         let lease = StateLease::acquire(&state)?;

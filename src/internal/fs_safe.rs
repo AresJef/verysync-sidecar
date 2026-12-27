@@ -255,6 +255,31 @@ fn lock_exclusive(file: &File) -> io::Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn directory_walk_checks_identity_without_adopting_parent_permissions() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("ordinary");
+        fs::create_dir(&root)?;
+        fs::write(root.join("entry"), b"synthetic")?;
+        let directory = native::Directory::walk(&root)?;
+        directory.verify_identity()?;
+        assert_eq!(
+            directory
+                .open_regular_in(Path::new("entry"))?
+                .metadata()?
+                .len(),
+            9
+        );
+        assert!(directory.open_regular_in(Path::new("../entry")).is_err());
+        #[cfg(unix)]
+        {
+            fs::rename(&root, temp.path().join("moved"))?;
+            fs::create_dir(&root)?;
+            assert!(directory.verify_identity().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn staged_file_substitution_is_neither_published_nor_deleted() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let root = native::private_test_directory(temp.path());

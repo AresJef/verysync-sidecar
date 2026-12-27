@@ -20,7 +20,13 @@ async fn join(
     Ok(core
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(prepared, TargetPath::local(path)).paused(paused))
+        .join(
+            &JoinFolderOptions::new(
+                prepared,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(path).unwrap()),
+            )
+            .paused(paused),
+        )
         .await?
         .configuration)
 }
@@ -48,7 +54,9 @@ async fn native_default_versioning_inheritance_selects_real_archives_and_retains
         cleanout_days: 0,
         cleanup_interval_seconds: 3600,
     };
-    let location = VersionArchiveLocation::BasicDirectory(TargetPath::local(&archive));
+    let location = VersionArchiveLocation::BasicDirectory(TargetPath::local(
+        verysync_sidecar::LocalAbsolutePath::parse(&archive).unwrap(),
+    ));
     for expected_write in [true, false] {
         let report = core
             .client()
@@ -57,7 +65,9 @@ async fn native_default_versioning_inheritance_selects_real_archives_and_retains
                 VersioningTarget::FutureFolders,
                 Some(&policy),
                 Some(&location),
-                OperationOptions::new(Duration::from_secs(10)),
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+                ),
             )
             .await?;
         assert_eq!(report.write.dispatched, expected_write);
@@ -124,7 +134,7 @@ async fn native_default_versioning_inheritance_selects_real_archives_and_retains
         .restore_file_versions(
             &fresh.id,
             &[FileVersionRestore::new(
-                TargetPath::local(std::path::Path::new("versioned.txt")),
+                verysync_sidecar::RelativeSubpath::parse("versioned.txt").unwrap(),
                 stamp,
             )?],
         )
@@ -157,7 +167,9 @@ async fn native_default_versioning_inheritance_selects_real_archives_and_retains
     snapshot.set_folder_default_versioning(FolderVersioningPolicy::Disabled)?;
     let future_archive = root.join("snapshot future archive");
     snapshot.set_folder_default_archive_location(&VersionArchiveLocation::BasicDirectory(
-        TargetPath::local(future_archive.clone()),
+        TargetPath::local(
+            verysync_sidecar::LocalAbsolutePath::parse(future_archive.clone()).unwrap(),
+        ),
     ))?;
     let mut expected_normalized = snapshot.native_document().clone();
     let native_default_params =

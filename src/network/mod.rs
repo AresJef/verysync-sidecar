@@ -120,8 +120,8 @@ impl NetworkPatch {
         self
     }
     /// Choose the local discovery port.
-    pub fn local_discovery_port(mut self, value: u16) -> Self {
-        self.local_announce_port = Some(value);
+    pub fn local_discovery_port(mut self, value: crate::admin::BindPort) -> Self {
+        self.local_announce_port = Some(value.wire());
         self
     }
     /// Choose the engine-interpreted local multicast address.
@@ -133,6 +133,14 @@ impl NetworkPatch {
     pub fn reconnection_interval_seconds(mut self, value: u64) -> Self {
         self.reconnection_interval_seconds = Some(value);
         self
+    }
+    /// Remove the simultaneous connection cap.
+    pub fn clear_connection_limit_max(self) -> Self {
+        self.connection_limit_max(0)
+    }
+    /// Disable the outgoing connection threshold.
+    pub fn clear_connection_limit_enough(self) -> Self {
+        self.connection_limit_enough(0)
     }
     /// Set the maximum simultaneous connections. Zero removes the configured
     /// cap. Observe live peers separately; existing connections are not promised
@@ -149,23 +157,19 @@ impl NetworkPatch {
         self.connection_limit_enough = Some(value);
         self
     }
-    pub(crate) fn validate(&self) -> Result<()> {
-        if self.listen_addresses.is_none()
-            && self.global_announce_enabled.is_none()
-            && self.local_announce_enabled.is_none()
-            && self.local_announce_port.is_none()
-            && self.local_announce_mc_addr.is_none()
-            && self.reconnection_interval_seconds.is_none()
-            && self.connection_limit_max.is_none()
-            && self.connection_limit_enough.is_none()
-        {
-            return Err(Error::InvalidConfiguration {
+    pub(super) fn validate_fields(&self) -> Result<()> {
+        if self.is_empty() {
+            return Err(Error::InvalidInput {
                 reason: "network patch must contain at least one field",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!("NetworkPatch::validate", Validate),
             });
         }
         if self.reconnection_interval_seconds == Some(0) {
-            return Err(Error::InvalidConfiguration {
+            return Err(Error::InvalidInput {
                 reason: "reconnection interval must be nonzero",
+                issue: crate::InputIssue::OutOfRange,
+                context: crate::error::context!("NetworkPatch::validate", Validate),
             });
         }
         if [self.connection_limit_max, self.connection_limit_enough]
@@ -173,8 +177,10 @@ impl NetworkPatch {
             .flatten()
             .any(|value| value > i32::MAX as u32)
         {
-            return Err(Error::InvalidConfiguration {
+            return Err(Error::InvalidInput {
                 reason: "connection limit exceeds the portable native integer range",
+                issue: crate::InputIssue::OutOfRange,
+                context: crate::error::context!("NetworkPatch::validate", Validate),
             });
         }
         for value in self
@@ -185,8 +191,10 @@ impl NetworkPatch {
             .chain(self.local_announce_mc_addr.as_deref())
         {
             if value.is_empty() || value.chars().any(char::is_control) {
-                return Err(Error::InvalidConfiguration {
+                return Err(Error::InvalidInput {
                     reason: "network addresses must be nonempty without control characters",
+                    issue: crate::InputIssue::Missing,
+                    context: crate::error::context!("NetworkPatch::validate", Validate),
                 });
             }
         }
@@ -365,11 +373,102 @@ pub use crate::relay::RelayRuntimeOptions;
 pub use crate::relay::RelayServerConfig;
 pub use crate::relay::RelayServerPatch;
 pub use crate::relay::RelayServerStatus;
+pub use crate::relay::RelayUrl;
 pub use crate::transports::TrackerStatus;
 pub use crate::transports::TransportConfig;
 pub use crate::transports::TransportPatch;
 pub use crate::transports::TransportStatus;
 
+crate::internal::redact::private_debug!(NetworkClient<'_>);
+
 /// Borrowed network operations sharing the connection and mutation lock.
 #[derive(Clone, Copy)]
 pub struct NetworkClient<'a>(pub(crate) &'a crate::Client);
+
+impl NetworkPatch {
+    /// Count selected wire fields, including explicit clears.
+    pub fn selected_field_count(&self) -> usize {
+        usize::from(self.listen_addresses.is_some())
+            + usize::from(self.global_announce_enabled.is_some())
+            + usize::from(self.local_announce_enabled.is_some())
+            + usize::from(self.local_announce_port.is_some())
+            + usize::from(self.local_announce_mc_addr.is_some())
+            + usize::from(self.reconnection_interval_seconds.is_some())
+            + usize::from(self.connection_limit_max.is_some())
+            + usize::from(self.connection_limit_enough.is_some())
+    }
+    /// Whether no fields were selected.
+    pub fn is_empty(&self) -> bool {
+        self.selected_field_count() == 0
+    }
+    /// Explicitly clear the selected setting.
+    pub fn clear_listen_addresses(self) -> Self {
+        self.listen_addresses(Vec::new())
+    }
+    /// Validate all selected fields before submission.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for an invalid field selection or incompatible values.
+    pub fn validate(&self) -> crate::Result<()> {
+        self.validate_submission().map_err(|error| {
+            crate::core::validation_at(
+                error,
+                crate::error::context!("NetworkPatch::validate", Validate),
+            )
+        })
+    }
+    fn validate_submission(&self) -> crate::Result<()> {
+        crate::admin::preferences::validate_patch(self)?;
+        self.validate_fields()
+    }
+}
+
+/// A transfer rate in KiB per second.
+#[non_exhaustive]
+#[derive(Clone, Copy)]
+pub enum RateLimitKibPerSecond {
+    /// Remove the rate cap.
+    Unlimited,
+    /// Apply a positive rate cap.
+    Limited(std::num::NonZeroU32),
+}
+impl RateLimitKibPerSecond {
+    /// Return the native unsigned value, with zero denoting unlimited.
+    pub fn get(self) -> u32 {
+        match self {
+            Self::Unlimited => 0,
+            Self::Limited(n) => n.get(),
+        }
+    }
+    /// Check portability to a signed native integer.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the selected rate exceeds the signed native range.
+    pub fn wire(self) -> crate::Result<i32> {
+        match self {
+            Self::Unlimited => Ok(0),
+            Self::Limited(n) => i32::try_from(n.get()).map_err(|_| crate::Error::InvalidInput {
+                reason: "native selection exceeds signed 32-bit range",
+                issue: crate::InputIssue::OutOfRange,
+                context: crate::error::context!("RateLimitKibPerSecond::wire", Validate),
+            }),
+        }
+    }
+}
+#[test]
+fn native_limit_rejects_unsigned_overflow() {
+    assert_eq!(RateLimitKibPerSecond::Unlimited.wire().unwrap(), 0);
+    assert_eq!(
+        RateLimitKibPerSecond::Limited(std::num::NonZeroU32::MIN)
+            .wire()
+            .unwrap(),
+        1
+    );
+    assert!(RateLimitKibPerSecond::Limited(std::num::NonZeroU32::MAX)
+        .wire()
+        .is_err());
+}
+
+crate::internal::redact::private_debug!(RateLimitKibPerSecond);

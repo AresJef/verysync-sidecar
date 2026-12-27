@@ -23,14 +23,15 @@ pub enum EndpointKind {
 ///
 /// There is no default address or automatic discovery. HTTP credentials belong
 /// in connection authentication, not in the URL. A URL may include a reverse
-/// proxy base path; a missing trailing slash is appended to that base path.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// proxy base path. No trailing slash is added to a supplied prefix.
+#[derive(Clone, Eq, PartialEq)]
 pub struct ManagementEndpoint(EndpointValue);
+crate::internal::redact::private_debug!(ManagementEndpoint);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum EndpointValue {
     Socket(PathBuf),
-    Http(Url),
+    Http(Url, String),
 }
 
 impl ManagementEndpoint {
@@ -38,14 +39,12 @@ impl ManagementEndpoint {
     ///
     /// The path is retained without conversion to a string. Whether the current
     /// platform can connect to Unix sockets is checked by the client transport.
-    pub fn unix_socket(path: impl Into<PathBuf>) -> Result<Self> {
-        let path = path.into();
-        if !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0) {
-            return Err(Error::InvalidEndpoint {
-                reason: "socket path must be absolute and contain no NUL",
-            });
-        }
-        Ok(Self(EndpointValue::Socket(path)))
+    ///
+    /// # Errors
+    ///
+    /// Currently infallible with a validated `LocalAbsolutePath`. Construction performs no I/O.
+    pub fn unix_socket(path: crate::LocalAbsolutePath) -> Result<Self> {
+        Ok(Self(EndpointValue::Socket(path.into_path_buf())))
     }
 
     /// Select an explicit HTTP or HTTPS base URL without making a request.
@@ -53,49 +52,31 @@ impl ManagementEndpoint {
     /// Private network addresses are accepted. User information, query strings,
     /// fragments, control characters, and destination port zero are rejected.
     /// Invalid input is never included in the returned error.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the HTTP(S) base URL is malformed or contains credentials, a
+    /// query, a fragment or port zero. Returns `LimitExceeded` when input exceeds its size
+    /// budget.
     pub fn http(value: &str) -> Result<Self> {
-        if value.chars().any(char::is_control) {
-            return Err(Error::InvalidEndpoint {
-                reason: "URL contains control characters",
+        let context =
+            || crate::error::context!("ManagementEndpoint::http", Validate, Some("value"));
+        if value.len() <= crate::internal::limits::MAX_URL_BYTES && value.contains(['?', '#']) {
+            return Err(Error::InvalidInput {
+                reason: "management URL must not contain a query or fragment",
+                issue: crate::InputIssue::Format,
+                context: context(),
             });
         }
-        let mut url = Url::parse(value).map_err(|_| Error::InvalidEndpoint {
-            reason: "an absolute HTTP(S) URL is required",
-        })?;
-        if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
-            return Err(Error::InvalidEndpoint {
-                reason: "an absolute HTTP(S) URL with a host is required",
-            });
-        }
-        if !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
-            return Err(Error::InvalidEndpoint {
-                reason: "URL must not contain user information, a query, or a fragment",
-            });
-        }
-        if url.port() == Some(0) {
-            return Err(Error::InvalidEndpoint {
-                reason: "destination port zero is not permitted",
-            });
-        }
-        if !url.path().ends_with('/') {
-            url.path_segments_mut()
-                .map_err(|_| Error::InvalidEndpoint {
-                    reason: "URL cannot be used as a base",
-                })?
-                .push("");
-        }
-        Ok(Self(EndpointValue::Http(url)))
+        let url = super::validated_url(value, &["http", "https"], context())?;
+        Ok(Self(EndpointValue::Http(url, value.to_owned())))
     }
 
     /// Classify this explicit address without resolving or contacting it.
     pub fn kind(&self) -> EndpointKind {
         match &self.0 {
             EndpointValue::Socket(_) => EndpointKind::UnixSocket,
-            EndpointValue::Http(url) => {
+            EndpointValue::Http(url, _) => {
                 let loopback = match url.host() {
                     Some(Host::Ipv4(ip)) => ip.is_loopback(),
                     Some(Host::Ipv6(ip)) => ip.is_loopback(),
@@ -115,15 +96,56 @@ impl ManagementEndpoint {
     pub fn socket_path(&self) -> Option<&Path> {
         match &self.0 {
             EndpointValue::Socket(path) => Some(path),
-            EndpointValue::Http(_) => None,
+            EndpointValue::Http(..) => None,
+        }
+    }
+
+    /// Borrow the original HTTP(S) spelling, including an omitted root slash.
+    pub fn http_address(&self) -> Option<&str> {
+        match &self.0 {
+            EndpointValue::Http(_, address) => Some(address),
+            EndpointValue::Socket(_) => None,
         }
     }
 
     /// Borrow the validated HTTP(S) base URL, when this is an HTTP endpoint.
     pub fn http_url(&self) -> Option<&Url> {
         match &self.0 {
-            EndpointValue::Http(url) => Some(url),
+            EndpointValue::Http(url, _) => Some(url),
             EndpointValue::Socket(_) => None,
         }
+    }
+}
+
+/// A fixed destination port.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NonZeroPort(u16);
+
+impl NonZeroPort {
+    /// Reject port zero, which cannot identify a fixed destination.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the port is zero.
+    pub fn new(port: u16) -> Result<Self> {
+        crate::internal::validate::port(port).map_err(|failure| {
+            super::out_of_range(
+                failure,
+                crate::error::context!("NonZeroPort::new", Validate, Some("port")),
+            )
+        })?;
+        Ok(Self(port))
+    }
+    /// Return the validated value.
+    pub fn get(self) -> u16 {
+        self.0
+    }
+}
+
+#[test]
+fn fixed_port_excludes_ephemeral_zero() {
+    assert!(NonZeroPort::new(0).is_err());
+    for port in [1, u16::MAX] {
+        assert_eq!(NonZeroPort::new(port).unwrap().get(), port);
     }
 }

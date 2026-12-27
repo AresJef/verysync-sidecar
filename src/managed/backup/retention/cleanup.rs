@@ -1,5 +1,6 @@
 //! Optional cleanup for registered copies in an application-owned backup directory.
 
+use super::super::TraversalBudget;
 use super::{
     borrow_snapshot, inventory, io_error, native, private_tag, read_manifest, read_role, rejected,
     state, verify_tree, worker, Control, CopyRole, StateCopyKind, StateCopyRecoveryWitness,
@@ -22,16 +23,36 @@ use std::{
 #[non_exhaustive]
 pub struct StateCopyPolicy {
     /// Desired maximum number of copy directories, including protected copies.
-    pub max_copies: Option<usize>,
+    max_copies: Option<usize>,
     /// Desired maximum of measured logical bytes, including protected copies.
-    pub max_logical_bytes: Option<u64>,
+    max_logical_bytes: Option<u64>,
     /// Prefer to remove eligible copies older than this age.
-    pub max_age: Option<Duration>,
+    max_age: Option<Duration>,
     /// Admit abandoned incomplete snapshots and restores to the preview.
-    pub include_incomplete: bool,
+    include_incomplete: bool,
 }
 
 impl StateCopyPolicy {
+    /// Include abandoned incomplete copies.
+    pub fn include_incomplete(mut self, value: bool) -> Self {
+        self.include_incomplete = value;
+        self
+    }
+    /// Prefer copies older than this age.
+    pub fn max_age(mut self, value: Duration) -> Self {
+        self.max_age = Some(value);
+        self
+    }
+    /// Set the desired logical byte ceiling.
+    pub fn max_logical_bytes(mut self, value: u64) -> Self {
+        self.max_logical_bytes = Some(value);
+        self
+    }
+    /// Set the desired copy count.
+    pub fn max_copies(mut self, value: usize) -> Self {
+        self.max_copies = Some(value);
+        self
+    }
     /// Preserve all existing data until an explicit limit is supplied.
     pub fn new() -> Self {
         Self::default()
@@ -45,6 +66,8 @@ struct PlannedCopy {
     bytes: u64,
     identity: native::FileIdentity,
     contents: [u8; 32],
+    #[cfg(test)]
+    before_delete: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// The estimated effect of a read-only cleanup preview.
@@ -104,22 +127,25 @@ pub struct StateCopyCleanupResult {
 /// replacement as a current backup. Unregistered, active, and restored state
 /// directories are protected. Space estimates are logical bytes, not volume
 /// allocation. An unknown count or a protected copy can prevent the target.
+///
+/// # Errors
+///
+/// Returns `LocalIo` for filesystem failures or `Timeout` if the snapshot worker exceeds its
+/// deadline. Ownership and integrity checks must succeed.
 pub async fn preview_state_copy_cleanup(
-    directory: impl Into<PathBuf>,
+    directory: crate::LocalAbsolutePath,
     policy: StateCopyPolicy,
     replacement: Option<&StateCopyRecoveryWitness>,
-    max_children: usize,
-    timeout: Duration,
+    max_children: crate::managed::InventoryLimit,
+    timeout: crate::NonZeroTimeout,
 ) -> Result<StateCopyCleanupPlan> {
-    let directory = directory.into();
-    super::absolute(&directory)?;
-    if !(1..=1024).contains(&max_children) {
-        return Err(rejected(
-            "the cleanup preview requires a limit of 1 through 1024 children",
-        ));
-    }
+    let timeout = timeout.as_duration();
+    let directory = directory.into_path_buf();
+    let max_children = max_children.get();
     let replacement = replacement.cloned();
-    worker(timeout, move |control| {
+    const ENTRY: crate::ErrorLocation =
+        crate::ErrorLocation::new("preview_state_copy_cleanup", None);
+    worker(&ENTRY, timeout, move |control| {
         let directory = super::super::private_root(&directory)?;
         let observed = inventory(&directory, max_children, control)?;
         let parent = dir_id(&directory)?;
@@ -252,6 +278,8 @@ fn planned(
 ) -> Option<PlannedCopy> {
     let lease = admit(path, kind, replacement_device).ok()?;
     Some(PlannedCopy {
+        #[cfg(test)]
+        before_delete: None,
         name: path.file_name()?.to_owned(),
         kind,
         bytes,
@@ -322,17 +350,16 @@ fn tree_stamp(root: &Path, lease_name: &str, lease: &File, control: &Control) ->
         path: &Path,
         lease: (&str, &File),
         depth: usize,
-        remaining: &mut usize,
+        budget: &mut TraversalBudget,
         hash: &mut Sha256,
         control: &Control,
     ) -> Result<()> {
         control.check()?;
-        if depth > 64 || *remaining == 0 {
+        if depth > 64 {
             return Err(rejected(
                 "the state-copy cleanup reached its entry or depth bound",
             ));
         }
-        *remaining -= 1;
         let metadata = fs::symlink_metadata(path)
             .map_err(|error| io_error("inspect the state-copy cleanup entry", error))?;
         if super::linked(&metadata) || (!metadata.is_dir() && !metadata.is_file()) {
@@ -342,7 +369,7 @@ fn tree_stamp(root: &Path, lease_name: &str, lease: &File, control: &Control) ->
         }
         let relative = path
             .strip_prefix(root)
-            .expect("path is inside the selected copy");
+            .map_err(|_| rejected("the cleanup entry is outside the selected copy"))?;
         if path != root {
             let record = if relative == Path::new(lease.0) {
                 native::observed_file_stamp(lease.1)
@@ -365,24 +392,27 @@ fn tree_stamp(root: &Path, lease_name: &str, lease: &File, control: &Control) ->
         if metadata.is_dir() {
             let children = fs::read_dir(path)
                 .map_err(|error| io_error("list the state-copy cleanup entries", error))?;
-            let mut children = children
-                .take(*remaining + 1)
-                .collect::<io::Result<Vec<_>>>()
-                .map_err(|error| io_error("read the state-copy cleanup entries", error))?;
-            if children.len() > *remaining {
-                return Err(rejected("the state-copy cleanup reached its entry bound"));
-            }
-            children.sort_unstable_by_key(|entry| entry.file_name());
-            for entry in children {
-                if path == root && entry.file_name() == super::COPY_CLEANUP {
+            let mut names = Vec::new();
+            for child in children {
+                control.check()?;
+                let name = child
+                    .map_err(|error| io_error("read the state-copy cleanup entries", error))?
+                    .file_name();
+                if path == root && name == super::COPY_CLEANUP {
                     continue;
                 }
+                budget.enqueue(&name)?;
+                names.push(name);
+            }
+            names.sort_unstable();
+            for name in names {
+                budget.dequeue(&name);
                 visit(
                     root,
-                    &entry.path(),
+                    &path.join(name),
                     lease,
                     depth + 1,
-                    remaining,
+                    budget,
                     hash,
                     control,
                 )?;
@@ -391,13 +421,13 @@ fn tree_stamp(root: &Path, lease_name: &str, lease: &File, control: &Control) ->
         Ok(())
     }
     let mut hash = Sha256::new();
-    let mut remaining = super::super::MAX_ENTRIES;
+    let mut budget = TraversalBudget::new(super::super::MAX_ENTRIES - 1);
     visit(
         root,
         root,
         (lease_name, lease),
         0,
-        &mut remaining,
+        &mut budget,
         &mut hash,
         control,
     )?;
@@ -410,11 +440,18 @@ fn tree_stamp(root: &Path, lease_name: &str, lease: &File, control: &Control) ->
 /// coordinated by its copy leases. A changed or active copy is preserved. If
 /// removing a quarantined copy fails, the report preserves the first error;
 /// inspect the repository before retrying. The verified replacement remains in place.
+///
+/// # Errors
+///
+/// Returns `LocalIo` for filesystem failures or `Timeout` if the snapshot worker exceeds its
+/// deadline. Ownership and integrity checks must succeed.
 pub async fn apply_state_copy_cleanup(
     plan: StateCopyCleanupPlan,
-    timeout: Duration,
+    timeout: crate::NonZeroTimeout,
 ) -> Result<StateCopyCleanupResult> {
-    worker(timeout, move |control| {
+    let timeout = timeout.as_duration();
+    const ENTRY: crate::ErrorLocation = crate::ErrorLocation::new("apply_state_copy_cleanup", None);
+    worker(&ENTRY, timeout, move |control| {
         if dir_id(&plan.directory)? != plan.parent {
             return Err(rejected("the cleanup repository changed since preview"));
         }
@@ -447,8 +484,13 @@ pub async fn apply_state_copy_cleanup(
                 }
                 Ok(lease)
             });
+            // Revalidation may have crossed the deadline even for the last
+            // candidate. Do not start quarantine after cancellation or expiry.
+            if let Err(error) = control.check() {
+                result.error = Some(error);
+                break;
+            }
             let Ok(lease) = current else {
-                result.preserved += 1;
                 continue;
             };
             match remove_copy(&plan.directory, &path, copy, lease, control) {
@@ -514,7 +556,12 @@ fn remove_copy(
     {
         return Err(rejected("the isolated state copy changed during cleanup"));
     }
+    control.check()?;
     drop(lease);
+    #[cfg(test)]
+    if let Some(before_delete) = &copy.before_delete {
+        before_delete();
+    }
     fs::remove_dir_all(&moved)
         .and_then(|()| fs::remove_dir(&quarantine))
         .map_err(|error| io_error("remove the verified private state copy", error))
@@ -542,4 +589,71 @@ fn move_reservation(path: &Path) -> Result<native::FileIdentity> {
             Ok(stamp.identity)
         })
         .map_err(|error| io_error("verify the state-copy move reservation", error))
+}
+
+#[tokio::test]
+async fn cleanup_waits_for_an_admitted_deletion_and_reports_its_effect() -> Result<()> {
+    use std::sync::{Arc, Barrier};
+    let temporary = tempfile::tempdir().unwrap();
+    let repository = temporary.path().join("repository");
+    native::create_directory(&repository).unwrap();
+    for name in ["first", "second"] {
+        let directory = repository.join(name);
+        native::create_directory(&directory).unwrap();
+        drop(super::register(&directory, CopyRole::Snapshot)?);
+        super::super::write_private(
+            &directory.join(INCOMPLETE),
+            b"incomplete private snapshot\n",
+        )?;
+    }
+    let policy = StateCopyPolicy::new()
+        .max_copies(0)
+        .include_incomplete(true);
+    let mut plan = preview_state_copy_cleanup(
+        crate::LocalAbsolutePath::parse(&repository)?,
+        policy,
+        None,
+        crate::managed::InventoryLimit::new(16)?,
+        crate::NonZeroTimeout::from_secs(5)?,
+    )
+    .await?;
+    assert_eq!(plan.copies.len(), 2);
+    let removed = repository.join(&plan.copies[0].name);
+    let preserved = repository.join(&plan.copies[1].name);
+    let bytes = plan.copies[0].bytes;
+    let release = Arc::new(Barrier::new(2));
+    let gate = release.clone();
+    let (entered, mut started) = tokio::sync::mpsc::channel(1);
+    plan.copies[0].before_delete = Some(Arc::new(move || {
+        entered.blocking_send(()).unwrap();
+        gate.wait();
+    }));
+    let timeout = Duration::from_millis(500);
+    let task = tokio::spawn(apply_state_copy_cleanup(
+        plan,
+        crate::NonZeroTimeout::new(timeout)?,
+    ));
+    assert_eq!(started.recv().await, Some(()));
+    tokio::time::sleep(timeout).await;
+    let returned_early = task.is_finished();
+    release.wait();
+    let result = task.await.unwrap()?;
+    assert!(!returned_early);
+    assert_eq!((result.removed, result.preserved), (1, 1));
+    assert_eq!(result.released_logical_bytes, bytes);
+    assert!(matches!(result.error, Some(crate::Error::Timeout { .. })));
+    assert!(!removed.exists());
+    assert!(preserved.join(INCOMPLETE).is_file());
+    assert_eq!(fs::read_dir(&repository).unwrap().count(), 1);
+    tokio::task::yield_now().await;
+    assert_eq!(
+        fs::read_dir(&repository)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path(),
+        preserved
+    );
+    Ok(())
 }

@@ -1,6 +1,6 @@
 //! Generation observations and explicitly guarded owned lifecycle actions.
 
-use std::{fmt, time::Duration};
+use std::fmt;
 
 use super::{state::Generation, ManagedExit, ManagedInstance};
 use crate::{client::ControlIdentityObservation, DeviceId, Error, Result};
@@ -94,6 +94,11 @@ impl ManagedInstance {
     ///
     /// No request is sent. Recheck through a generation-guarded entry point
     /// when an observation precedes a lifecycle action.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the managed identity or generation cannot be verified. Inspect the
+    /// observation separately before assuming the process has stopped.
     pub fn require_control_generation(&self, expected: &ManagedControlGeneration) -> Result<()> {
         let reason = match self.check_control_generation(expected) {
             ManagedGenerationStatus::Current => return Ok(()),
@@ -110,19 +115,36 @@ impl ManagedInstance {
                 "the owned VerySync generation has an exit report. Inspect the report before requesting control"
             }
         };
-        Err(Error::ManagedFailure { reason })
+        Err(Error::ManagedFailure {
+            reason,
+            context: crate::error::context!(
+                "ManagedInstance::require_control_generation",
+                Dispatch
+            ),
+        })
     }
 
     /// Observe the owned device and engine version while the owner still admits control.
     ///
     /// The generation check brackets the management reads. The owner may exit
     /// after this observation. Borrowed readers expose only the logical identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the managed identity or generation cannot be verified. Inspect the
+    /// observation separately before assuming the process has stopped.
     pub async fn observe_owned_control_identity(&self) -> Result<ControlIdentityObservation> {
-        let generation = self.control_generation();
-        self.require_control_generation(&generation)?;
-        let identity = self.client().observe_control_identity().await?;
-        self.require_control_generation(&generation)?;
-        Ok(identity.with_generation(generation))
+        crate::error::at_entry!(
+            "ManagedInstance::observe_owned_control_identity",
+            async move {
+                let generation = self.control_generation();
+                self.require_control_generation(&generation)?;
+                let identity = self.client().observe_control_identity().await?;
+                self.require_control_generation(&generation)?;
+                Ok(identity.with_generation(generation))
+            }
+        )
+        .await
     }
 
     /// Request normal shutdown for the saved generation and wait for its exit.
@@ -130,18 +152,26 @@ impl ManagedInstance {
     /// A replaced or retired owner is refused before a shutdown request can be
     /// admitted. This operation uses the same owning shutdown path and deadline
     /// as [`ManagedInstance::shutdown`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the managed identity or generation cannot be verified. Inspect the
+    /// observation separately before assuming the process has stopped.
     pub async fn shutdown_control_generation(
         &mut self,
         expected: &ManagedControlGeneration,
-        timeout: Duration,
+        timeout: crate::NonZeroTimeout,
     ) -> Result<ManagedExit> {
-        self.require_control_generation(expected)?;
-        let report = self.shutdown(crate::OperationOptions::new(timeout)).await?;
-        if let Some(exit) = report.confirmed_exit().cloned() {
-            Ok(exit)
-        } else {
-            report.original
-        }
+        crate::error::at_entry!("ManagedInstance::shutdown_control_generation", async move {
+            self.require_control_generation(expected)?;
+            let report = self.shutdown(crate::OperationOptions::new(timeout)).await?;
+            if let Some(exit) = report.confirmed_exit().cloned() {
+                Ok(exit)
+            } else {
+                report.original
+            }
+        })
+        .await
     }
 }
 

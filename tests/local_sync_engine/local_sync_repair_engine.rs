@@ -6,7 +6,7 @@ use std::{path::Path, time::Duration};
 use verysync_sidecar::{
     sync::CreateLocalSyncJob, sync::LocalSyncJobId, sync::LocalSyncJobPatch, sync::LocalSyncMode,
     sync::LocalSyncPreview, sync::LocalSyncPreviewId, sync::LocalSyncRepairAction,
-    sync::LocalSyncRepairReply, sync::LocalSyncStatus, sync::StorageEndpoint, *,
+    sync::LocalSyncRepairReply, sync::LocalSyncStatus, *,
 };
 async fn terminal(core: &ManagedInstance, id: &LocalSyncJobId) -> TestResult<LocalSyncStatus> {
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -87,9 +87,23 @@ async fn public_marker_rebuild_and_baseline_recovery_restore_real_safety_guards_
         .create_job(
             &CreateLocalSyncJob::new(
                 "reviewed repair",
-                StorageEndpoint::local(TargetPath::local(&a))?,
-                StorageEndpoint::local(TargetPath::local(&b))?,
-                LocalSyncMode::Bidirectional,
+                verysync_sidecar::sync::StorageTarget::new(
+                    verysync_sidecar::sync::StorageBackend::Basic(TargetPath::local(
+                        verysync_sidecar::LocalAbsolutePath::parse(&a).unwrap(),
+                    )),
+                    1,
+                    verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+                )?,
+                verysync_sidecar::sync::StorageTarget::new(
+                    verysync_sidecar::sync::StorageBackend::Basic(TargetPath::local(
+                        verysync_sidecar::LocalAbsolutePath::parse(&b).unwrap(),
+                    )),
+                    1,
+                    verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+                )?,
+                LocalSyncMode::Bidirectional {
+                    conflict_policy: verysync_sidecar::sync::LocalSyncConflictPolicy::Manual,
+                },
             )?
             .ignore_permissions(true),
         )
@@ -111,7 +125,11 @@ async fn public_marker_rebuild_and_baseline_recovery_restore_real_safety_guards_
         .as_deref()
         .is_some_and(|e| e.contains("synchronization folder marker missing")));
     original_files(&a, &b)?;
-    let bounded = || OperationOptions::new(Duration::from_secs(12));
+    let bounded = || {
+        OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(12)).unwrap(),
+        )
+    };
     let receipt = core
         .client()
         .local_sync()
@@ -171,7 +189,7 @@ async fn public_marker_rebuild_and_baseline_recovery_restore_real_safety_guards_
     original_files(&a, &b)?;
     assert!(matches!(
         core.client().local_sync().recover_baseline(&job).await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     std::fs::write(
         a.join("after-recovery.txt"),

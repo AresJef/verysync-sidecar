@@ -90,11 +90,17 @@ fn fixture_settings(root: &Path, address: SocketAddr) -> TestResult<ManagedOptio
         .path()
         .file_name()
         .ok_or("fixed previous program name missing")?;
-    let selected = LocalProgram::new(root.join(name))?;
+    let selected = LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(root.join(name))?);
     Ok(ManagedOptions::new(
         selected,
-        root.join("c"),
-        ManagementEndpoint::http(&format!("http://{address}/"))?,
+        verysync_sidecar::LocalAbsolutePath::parse(root.join("c")).unwrap(),
+        verysync_sidecar::managed::ManagedBindTarget::LoopbackHttp {
+            endpoint: verysync_sidecar::managed::LoopbackEndpoint::new(ManagementEndpoint::http(
+                &format!("http://{address}/"),
+            )?)
+            .unwrap(),
+            local_api: verysync_sidecar::managed::HttpLocalApiPolicy::Preserve,
+        },
     )?
     .version_policy(VersionPolicy::AllowUnverified))
 }
@@ -133,7 +139,7 @@ async fn upgrade_receipt_child() -> TestResult {
         let current = verysync_sidecar::managed::observe_current_upgrade_program(
             &fixture_settings(&root, proxy)?,
             &receipt,
-            Duration::from_secs(5),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(5)).unwrap(),
         )
         .await?;
         assert_eq!(receipt.dispatch(), UpgradeDispatch::Preparing);
@@ -179,39 +185,44 @@ async fn upgrade_receipt_child() -> TestResult {
     .await?;
     let wait_before = phase == "before";
     let journal = root.clone();
-    let options = OperationOptions::new(Duration::from_secs(45)).save_upgrade_checkpoints(
-        move |checkpoint| {
-            let journal = journal.clone();
-            async move {
-                match checkpoint.stage {
-                    UpgradeCheckpointStage::BeforeUpload => {
-                        write_atomic(
-                            &journal.join("before.json"),
-                            &checkpoint.receipt.encode().map_err(io::Error::other)?,
-                        )?;
-                        if wait_before {
-                            std::future::pending::<()>().await;
-                        }
-                    }
-                    UpgradeCheckpointStage::RequestFinished => {
-                        if checkpoint.receipt.outcome() != UpgradeOutcome::Acknowledged {
-                            return Err(io::Error::other(
-                                "the synthetic acknowledgement was incomplete",
-                            ));
-                        }
-                        write_atomic(&journal.join("reply.txt"), b"acknowledged")?;
+    let options = OperationOptions::new(
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(45)).unwrap(),
+    )
+    .save_upgrade_checkpoints(move |checkpoint| {
+        let journal = journal.clone();
+        async move {
+            match checkpoint.stage {
+                UpgradeCheckpointStage::BeforeUpload => {
+                    write_atomic(
+                        &journal.join("before.json"),
+                        &checkpoint.receipt.encode().map_err(io::Error::other)?,
+                    )?;
+                    if wait_before {
                         std::future::pending::<()>().await;
                     }
-                    _ => return Err(io::Error::other("unexpected checkpoint stage")),
                 }
-                Ok(())
+                UpgradeCheckpointStage::RequestFinished => {
+                    if checkpoint.receipt.outcome() != UpgradeOutcome::Acknowledged {
+                        return Err(io::Error::other(
+                            "the synthetic acknowledgement was incomplete",
+                        ));
+                    }
+                    write_atomic(&journal.join("reply.txt"), b"acknowledged")?;
+                    std::future::pending::<()>().await;
+                }
+                _ => return Err(io::Error::other("unexpected checkpoint stage")),
             }
-        },
-    );
+            Ok(())
+        }
+    });
     let archive =
         PathBuf::from(std::env::var_os("VERYSYNC_TEST_ARCHIVE").ok_or("fixed archive is missing")?);
     let _ = core
-        .install_kernel_upgrade(archive, &baseline_asset()?, options)
+        .install_kernel_upgrade(
+            verysync_sidecar::LocalAbsolutePath::parse(archive).unwrap(),
+            &baseline_asset()?,
+            options,
+        )
         .await?;
     Err("the initiating process should have been stopped at its selected boundary".into())
 }

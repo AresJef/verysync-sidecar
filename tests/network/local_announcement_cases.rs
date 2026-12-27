@@ -9,7 +9,7 @@ async fn restart_normal(core: &mut ManagedInstance, state: &Path, peer: &DeviceI
     let identity = core.client().instance().device_id.clone();
     let exit = core
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(30),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
@@ -29,11 +29,15 @@ async fn setup(client: &Client, port: u16, multicast: &str, enabled: bool) -> Te
                     .listen_addresses(vec!["tcp://0.0.0.0:0".into()])
                     .global_discovery(false)
                     .local_discovery(enabled)
-                    .local_discovery_port(port)
+                    .local_discovery_port(verysync_sidecar::admin::BindPort::Fixed(
+                        verysync_sidecar::NonZeroPort::new(port)?,
+                    ))
                     .local_discovery_multicast(multicast)
                     .reconnection_interval_seconds(5),
             ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?;
     crate::preferences::assert_completed(&changed);
@@ -155,7 +159,7 @@ async fn probe_pending_device_after_unknown_native_announcement() -> TestResult 
     let announcing_stop = tokio::time::Instant::now();
     let announcing_exit = announcing
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(30),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
@@ -184,7 +188,7 @@ async fn probe_pending_device_after_unknown_native_announcement() -> TestResult 
     let receiving_stop = tokio::time::Instant::now();
     let exit = receiving
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(30),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
@@ -277,12 +281,24 @@ async fn actual_local_announcements_discover_dynamic_peers_and_stop_after_restar
     let af = a
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                rw,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     let bf = b
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(ro, TargetPath::local(&receiver)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                ro,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&receiver).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     a.client()
         .folders()
@@ -448,9 +464,15 @@ async fn actual_local_announcements_discover_dynamic_peers_and_stop_after_restar
     let shutdown = tokio::time::Instant::now();
     let timeout = Duration::from_secs(30);
     let (c_exit, b_exit, a_exit) = tokio::try_join!(
-        c.shutdown(verysync_sidecar::OperationOptions::new(timeout)),
-        b.shutdown(verysync_sidecar::OperationOptions::new(timeout)),
-        a.shutdown(verysync_sidecar::OperationOptions::new(timeout))
+        c.shutdown(verysync_sidecar::OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(timeout).unwrap()
+        )),
+        b.shutdown(verysync_sidecar::OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(timeout).unwrap()
+        )),
+        a.shutdown(verysync_sidecar::OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(timeout).unwrap()
+        ))
     )?;
     for exit in [
         crate::lifecycle::confirmed_exit(c_exit)?,

@@ -1107,12 +1107,21 @@ class Archives(unittest.TestCase):
         output = io.BytesIO()
         with tarfile.open(fileobj=output, mode="w:gz") as tar:
             for name, data in self.files.items():
-                member = tarfile.TarInfo("verysync-sidecar-0.1.2/" + name)
+                member = tarfile.TarInfo(f"verysync-sidecar-{self.data['version']}/" + name)
                 member.size = len(data)
                 tar.addfile(member, io.BytesIO(data))
         content = output.getvalue()
         self.data["package_sha256"] = sha256(content).hexdigest()
         return content
+
+    def test_series_guide_must_ship_in_archive(self):
+        self.data["version"] = "0.3.0"
+        self.files["Cargo.toml"] = self.files["Cargo.toml"].replace(b"0.1.2", b"0.3.0")
+        self.files["docs/public/migration-0.1-to-0.2.md"] = b"Historical"
+        with self.assertRaisesRegex(ValueError, "migration guide"):
+            release.validate_package(self.data, self.archive())
+        self.files["docs/public/migration-0.2-to-0.3.md"] = b"Migration"
+        self.assertEqual(release.validate_package(self.data, self.archive()), self.files)
 
     def test_archive_limits_and_members(self):
         self.assertEqual(release.validate_package(self.data, self.archive()), self.files)

@@ -24,6 +24,10 @@ pub struct PrivateServiceProcess {
 
 impl PrivateServiceProcess {
     /// Launch with dedicated configuration and readiness pipes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the fixture log or child process cannot be opened.
     pub fn spawn(command: &mut Command, log: &Path) -> TestResult<Self> {
         let child = command
             .stdin(Stdio::piped())
@@ -43,6 +47,10 @@ impl PrivateServiceProcess {
     }
 
     /// Check readiness and reap the peer on failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if configuration delivery fails or the peer does not report readiness.
     pub fn ready(&mut self, configuration: &Value, protocol: &str) -> TestResult<Value> {
         let result = self.exchange(configuration, protocol);
         if let Err(error) = result {
@@ -88,6 +96,10 @@ impl PrivateServiceProcess {
     }
 
     /// Terminate and reap the owned child.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the peer cannot be stopped or its exit cannot be confirmed.
     pub fn stop(&mut self) -> TestResult {
         if let Some(child) = self.child.as_mut() {
             if child.try_wait()?.is_none() {
@@ -109,6 +121,10 @@ impl Drop for PrivateServiceProcess {
 }
 
 /// Validate exactly one bounded readiness frame.
+///
+/// # Errors
+///
+/// Returns an error if the readiness record cannot be read or fails protocol validation.
 pub fn read_ready(output: impl Read, protocol: &str) -> TestResult<Value> {
     let mut line = Vec::new();
     BufReader::new(output.take(READY_LIMIT + 1)).read_until(b'\n', &mut line)?;
@@ -123,6 +139,10 @@ pub fn read_ready(output: impl Read, protocol: &str) -> TestResult<Value> {
 }
 
 /// Read a bounded LDAP or management JSONL log.
+///
+/// # Errors
+///
+/// Returns an error if the observation log cannot be read or decoded.
 pub fn observations(path: &Path) -> TestResult<Vec<Value>> {
     let mut bytes = Vec::new();
     File::open(path)?

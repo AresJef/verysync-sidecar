@@ -37,7 +37,7 @@ async fn native_preview_preserves_binary_media_and_rejects_empty_or_non_image_su
     .await?;
     let client = Client::connect(server.options()?).await?;
     let path = ResourcePath::root(ResourceVolumeId::parse("image-volume")?, PathStyle::Unix)
-        .child("preview %.png")?;
+        .child(&verysync_sidecar::files::PathSegment::parse("preview %.png").unwrap())?;
     let result = client.files().resource_thumbnail(&path).await?;
     assert_eq!(result.body_bytes(), image);
     assert!(result.media_type().contains(KEY));
@@ -68,7 +68,7 @@ async fn unix_newline_resource_name_is_percent_encoded_without_normalization() -
     let server=ScriptedServer::start(vec![linux_version(),mock_server::identity(),mock_server::identity(),Reply::json(serde_json::json!({"path":"line\nbreak.txt","name":"line\nbreak.txt","size":4,"mode":420,"modified":"opaque","isDir":false}))]).await?;
     let client = Client::connect(server.options()?).await?;
     let path = ResourcePath::root(ResourceVolumeId::parse("mount")?, PathStyle::Unix)
-        .child("line\nbreak.txt")?;
+        .child(&verysync_sidecar::files::PathSegment::parse("line\nbreak.txt").unwrap())?;
     client.files().resource_info(&path).await?;
     assert!(server
         .finish()
@@ -102,14 +102,16 @@ async fn known_provider_release_absence_is_typed_without_retry_or_erasing_other_
     .await?;
     let client = Client::connect(server.options()?).await?;
     assert!(
-        matches!(client.upgrades().query_provider_once(std::time::Duration::from_secs(30)).await.and_then(|report| report.result),Err(Error::UpgradeReleaseUnavailable{response})if response.body_bytes()==missing)
+        matches!(client.upgrades().query_provider_once(verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap()).await.and_then(|report| report.result),Err(Error::UpgradeReleaseUnavailable { response, .. })if response.body_bytes()==missing)
     );
     assert!(
-        matches!(client.upgrades().request_provider_upgrade(std::time::Duration::from_secs(30)).await.and_then(|report| report.result),Err(Error::UpgradeReleaseUnavailable{response})if response.status()==500)
+        matches!(client.upgrades().request_provider_upgrade(verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap()).await.and_then(|report| report.result),Err(Error::UpgradeReleaseUnavailable { response, .. })if response.status()==500)
     );
     let error = client
         .upgrades()
-        .request_provider_upgrade(std::time::Duration::from_secs(30))
+        .request_provider_upgrade(
+            verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+        )
         .await
         .and_then(|report| report.result)
         .unwrap_err();
@@ -143,8 +145,8 @@ async fn resource_paths_are_encoded_once_and_missing_checksums_keep_private_diag
     .await?;
     let client = Client::connect(server.options()?).await?;
     let path = ResourcePath::root(ResourceVolumeId::parse("mount ?%")?, PathStyle::Unix)
-        .child("nested")?
-        .child("二 ?%2e%2e.txt")?;
+        .child(&verysync_sidecar::files::PathSegment::parse("nested").unwrap())?
+        .child(&verysync_sidecar::files::PathSegment::parse("二 ?%2e%2e.txt").unwrap())?;
     let error = client
         .files()
         .resource_checksum(&path, ResourceChecksum::Sha256)
@@ -152,7 +154,7 @@ async fn resource_paths_are_encoded_once_and_missing_checksums_keep_private_diag
         .unwrap_err();
     assert!(!format!("{error:?} {error}").contains(KEY));
     assert!(
-        matches!(error,Error::InvalidResponse{response,..}if response.body_bytes().windows(KEY.len()).any(|s|s==KEY.as_bytes()))
+        matches!(error,Error::InvalidResponse { response:Some(response),.. }if response.body_bytes().windows(KEY.len()).any(|s|s==KEY.as_bytes()))
     );
     let requests = server.finish().await?;
     assert!(requests.last().unwrap().starts_with("GET /prefix/rest/f/api/resources/mount%20%3F%25/nested/%E4%BA%8C%20%3F%252e%252e.txt?checksum=sha256 "));
@@ -164,7 +166,7 @@ async fn resource_selection_uses_root_route_and_nested_escaped_volume_relative_u
 {
     use verysync_sidecar::{
         files::ResourceArchiveFormat, files::ResourcePath, files::ResourceTransferOptions,
-        files::ResourceVolumeId, PathStyle, TargetPath,
+        files::ResourceVolumeId, PathStyle,
     };
     let archive = b"PK synthetic opaque archive payload";
     let server=ScriptedServer::start(vec![
@@ -174,18 +176,18 @@ async fn resource_selection_uses_root_route_and_nested_escaped_volume_relative_u
     ]).await?;
     let client = Client::connect(server.options()?).await?;
     let base = ResourcePath::root(ResourceVolumeId::parse("volume")?, PathStyle::Unix)
-        .child("base 二 %,dir")?;
+        .child(&verysync_sidecar::files::PathSegment::parse("base 二 %,dir").unwrap())?;
     let output = tempfile::tempdir()?.keep().join("selection.zip");
     let result = client
         .files()
         .download_selected_resources(
             &base,
             &[
-                TargetPath::remote(PathStyle::Unix, "reports/二%,x.txt")?,
-                TargetPath::remote(PathStyle::Unix, "line\nbreak.txt")?,
+                verysync_sidecar::RelativeSubpath::parse("reports/二%,x.txt").unwrap(),
+                verysync_sidecar::RelativeSubpath::parse("line\nbreak.txt").unwrap(),
             ],
             ResourceArchiveFormat::Zip,
-            &output,
+            &verysync_sidecar::LocalAbsolutePath::parse(&output).unwrap(),
             &ResourceTransferOptions::default(),
         )
         .await?;
@@ -218,51 +220,53 @@ async fn resource_mutation_roots_and_cross_volume_ids_are_rejected_before_reques
     let server = ScriptedServer::start(vec![linux_version(), mock_server::identity()]).await?;
     let client = Client::connect(server.options()?).await?;
     let root = ResourcePath::root(ResourceVolumeId::parse("source-volume")?, PathStyle::Unix);
-    let child = root.clone().child("file")?;
+    let child = root
+        .clone()
+        .child(&verysync_sidecar::files::PathSegment::parse("file").unwrap())?;
     let other = ResourcePath::root(ResourceVolumeId::parse("other-volume")?, PathStyle::Unix)
-        .child("file")?;
+        .child(&verysync_sidecar::files::PathSegment::parse("file").unwrap())?;
     assert!(matches!(
         client.files().create_resource_directory(&root).await,
-        Err(Error::InvalidPath { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert!(matches!(
         client
             .files()
             .delete_resource(&root, ResourceDeleteScope::RecursiveDirectory)
             .await,
-        Err(Error::InvalidPath { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert!(matches!(
         client.files().write_resource_text(&root, "refused").await,
-        Err(Error::InvalidPath { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert!(matches!(
         client
             .files()
             .copy_resource(&root, &child, ResourceConflictPolicy::RejectExisting)
             .await,
-        Err(Error::InvalidPath { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert!(matches!(
         client
             .files()
             .move_resource(&child, &root, ResourceConflictPolicy::RejectExisting)
             .await,
-        Err(Error::InvalidPath { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert!(matches!(
         client
             .files()
             .copy_resource(&child, &other, ResourceConflictPolicy::RejectExisting)
             .await,
-        Err(Error::ResourceMutationRejected { .. })
+        Err(Error::PreconditionFailed { .. })
     ));
     assert!(matches!(
         client
             .files()
             .move_resource(&child, &other, ResourceConflictPolicy::OverwriteAndMerge)
             .await,
-        Err(Error::ResourceMutationRejected { .. })
+        Err(Error::PreconditionFailed { .. })
     ));
     assert_eq!(server.finish().await?.len(), 2);
     Ok(())
@@ -309,8 +313,10 @@ async fn resource_copy_encodes_native_destination_uri_inside_query_and_reads_bot
     let result = client
         .files()
         .copy_resource(
-            &root.clone().child("from %.bin")?,
-            &root.child("to 二 %.bin")?,
+            &root
+                .clone()
+                .child(&verysync_sidecar::files::PathSegment::parse("from %.bin").unwrap())?,
+            &root.child(&verysync_sidecar::files::PathSegment::parse("to 二 %.bin").unwrap())?,
             ResourceConflictPolicy::RejectExisting,
         )
         .await?;
@@ -384,7 +390,7 @@ async fn resource_keep_both_ambiguous_parent_changes_are_unknown_without_retries
     let client = Client::connect(server.options()?).await?;
     let root = ResourcePath::root(ResourceVolumeId::parse("volume")?, PathStyle::Unix);
     assert!(
-        matches!(client.files().copy_resource(&root.clone().child("source.bin")?,&root.child("target.bin")?,ResourceConflictPolicy::KeepBoth).await,Err(Error::MutationOutcomeUnknown{source,..})if matches!(source.as_ref(),Error::ResourceMutationRejected{..}))
+        matches!(client.files().copy_resource(&root.clone().child(&verysync_sidecar::files::PathSegment::parse("source.bin").unwrap())?,&root.child(&verysync_sidecar::files::PathSegment::parse("target.bin").unwrap())?,ResourceConflictPolicy::KeepBoth).await,Err(Error::MutationOutcomeUnknown { source,.. })if matches!(source.as_ref(),Error::PreconditionFailed { .. }))
     );
     assert_eq!(
         server
@@ -491,9 +497,14 @@ async fn verified_file_relocation_reads_both_paths_after_one_lost_response() -> 
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
         let root = ResourcePath::root(ResourceVolumeId::parse("volume")?, PathStyle::Unix);
-        let from = root.clone().child("source.bin")?;
-        let to = root.child("archive.bin")?;
-        let options = OperationOptions::new(Duration::from_secs(5));
+        let from = root
+            .clone()
+            .child(&verysync_sidecar::files::PathSegment::parse("source.bin").unwrap())?;
+        let to =
+            root.child(&verysync_sidecar::files::PathSegment::parse("archive.bin").unwrap())?;
+        let options = OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(5)).unwrap(),
+        );
         let conflict = if keep {
             ResourceConflictPolicy::KeepBoth
         } else {
@@ -601,7 +612,7 @@ async fn verified_resource_removal_distinguishes_absence_partial_change_and_deni
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
         let path = ResourcePath::root(ResourceVolumeId::parse("v")?, PathStyle::Unix)
-            .child("directory")?;
+            .child(&verysync_sidecar::files::PathSegment::parse("directory").unwrap())?;
         let report = client
             .files()
             .delete_resource_and_verify(
@@ -611,7 +622,9 @@ async fn verified_resource_removal_distinguishes_absence_partial_change_and_deni
                 } else {
                     ResourceDeleteScope::RecursiveDirectory
                 },
-                OperationOptions::new(Duration::from_secs(5)),
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(5)).unwrap(),
+                ),
             )
             .await?;
         assert_eq!(report.outcome, outcome, "{case} {report:?}");

@@ -28,8 +28,13 @@ async fn native_advanced_template_and_folder_edits_preserve_data_and_remain_inde
         .client()
         .folders()
         .create(
-            &CreateFolderOptions::new(old.clone(), TargetPath::local(old_path.clone()))
-                .paused(true),
+            &CreateFolderOptions::new(
+                old.clone(),
+                TargetPath::local(
+                    verysync_sidecar::LocalAbsolutePath::parse(old_path.clone()).unwrap(),
+                ),
+            )
+            .paused(true),
         )
         .await?;
     let before = core.client().admin().configuration().await?;
@@ -58,7 +63,7 @@ async fn native_advanced_template_and_folder_edits_preserve_data_and_remain_inde
             )?
         }
         .json_body(&body)?;
-        assert_eq!(core.client().raw_request(&request).await?.status(), 200);
+        assert_eq!(core.client().raw_request(request).await?.status(), 200);
         assert_eq!(
             core.client()
                 .admin()
@@ -78,7 +83,7 @@ async fn native_advanced_template_and_folder_edits_preserve_data_and_remain_inde
         .ignore_delete(true)
         .puller_pause_seconds(17)
         .puller_delay_seconds(2)
-        .max_conflicts(-1)
+        .max_conflicts(verysync_sidecar::folders::ConflictCopyLimit::Unlimited)
         .disable_sparse_files(true)
         .copy_ownership_from_parent(true)
         .modification_time_window_seconds(2)
@@ -105,11 +110,13 @@ async fn native_advanced_template_and_folder_edits_preserve_data_and_remain_inde
                 .watcher(false)
                 .watcher_delay_seconds(0.5)
                 .watcher_timeout_seconds(7)
-                .progress_interval_seconds(-1)
+                .progress_interval_seconds(
+                    verysync_sidecar::folders::ScanProgressInterval::NativeDefault,
+                )
                 .disable_initial_scan(true),
-        )?
-        .advanced_configuration(advanced.clone())?
-        .pull_order(FolderPullOrder::Alphabetic)?
+        )
+        .advanced_configuration(advanced.clone())
+        .pull_order(FolderPullOrder::Alphabetic)
         .selective_enabled(false);
     let requested = serde_json::to_value(&patch)?;
     let updated = core
@@ -117,7 +124,9 @@ async fn native_advanced_template_and_folder_edits_preserve_data_and_remain_inde
         .admin()
         .change_preferences(
             verysync_sidecar::admin::PreferenceChange::FolderDefaults(&patch),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?;
 
@@ -172,7 +181,9 @@ async fn native_advanced_template_and_folder_edits_preserve_data_and_remain_inde
         .folders()
         .create(&CreateFolderOptions::new(
             new.clone(),
-            TargetPath::local(new_path.clone()),
+            TargetPath::local(
+                verysync_sidecar::LocalAbsolutePath::parse(new_path.clone()).unwrap(),
+            ),
         ))
         .await?;
     assert!(inherited.paused);
@@ -200,7 +211,9 @@ async fn native_advanced_template_and_folder_edits_preserve_data_and_remain_inde
             &FolderAdvancedPatch::default()
                 .hashers(4)
                 .copiers(5)
-                .max_conflicts(3),
+                .max_conflicts(verysync_sidecar::folders::ConflictCopyLimit::Copies(
+                    std::num::NonZeroU32::new(3).unwrap(),
+                )),
         )
         .await?;
     assert!(changed.requested_fields_match);
@@ -225,7 +238,7 @@ async fn native_advanced_template_and_folder_edits_preserve_data_and_remain_inde
     let mut snapshot = core.client().admin().configuration().await?;
     snapshot.set_folder_defaults(
         &FolderDefaultsPatch::default()
-            .advanced_configuration(FolderAdvancedPatch::default().hashers(6))?,
+            .advanced_configuration(FolderAdvancedPatch::default().hashers(6)),
     )?;
     assert!(
         core.client()
@@ -244,7 +257,7 @@ async fn native_advanced_template_and_folder_edits_preserve_data_and_remain_inde
     );
     let stopped = core
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
@@ -298,7 +311,7 @@ async fn native_advanced_template_and_folder_edits_preserve_data_and_remain_inde
     }
     let stopped = core
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;

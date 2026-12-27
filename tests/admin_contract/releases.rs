@@ -72,7 +72,7 @@ fn standard_legacy_arm_families_and_controller_abis_are_not_aliases() -> TestRes
 }
 #[test]
 fn unknown_versions_and_combinations_fail_without_io_or_runtime() -> TestResult {
-    assert!(PinnedVersion::new("latest").is_err());
+    assert!("latest".parse::<PinnedVersion>().is_err());
     assert!(PinnedVersion::new("v2.33.2/escape").is_err());
     let unknown = PinnedVersion::new("v999.0.0")?;
     let target = ProgramTarget::new(
@@ -81,7 +81,7 @@ fn unknown_versions_and_combinations_fail_without_io_or_runtime() -> TestResult 
         BuildVariant::Standard,
     );
     assert!(OfficialProgram::select(&unknown, target).is_err());
-    let known = PinnedVersion::new("v2.33.2")?;
+    let known = "v2.33.2".parse::<PinnedVersion>()?;
     assert!(OfficialProgram::select(
         &known,
         ProgramTarget::new(
@@ -92,7 +92,9 @@ fn unknown_versions_and_combinations_fail_without_io_or_runtime() -> TestResult 
     )
     .is_err());
     let path = std::env::temp_dir().join("synthetic-nonexistent-program");
-    let source = EngineSource::Local(LocalProgram::new(path.clone())?);
+    let source = EngineSource::Local(LocalProgram::new(
+        verysync_sidecar::LocalAbsolutePath::parse(&path)?,
+    ));
     assert!(matches!(source,EngineSource::Local(p)if p.path()==path));
     let source = EngineSource::from(OfficialProgram::select(&known, target)?);
     assert!(matches!(source, EngineSource::Official(_)));
@@ -102,22 +104,30 @@ fn unknown_versions_and_combinations_fail_without_io_or_runtime() -> TestResult 
 #[test]
 fn caller_pins_are_canonical_and_do_not_extend_the_catalog() -> TestResult {
     use verysync_sidecar::releases::PinnedProgramSpec;
-    let spec = PinnedProgramSpec {
-        version: "v2.33.3".into(),
-        target: ProgramTarget::new(
-            ProgramOs::Linux,
-            ProgramArchitecture::Amd64,
-            BuildVariant::Standard,
-        ),
-        url: "https://example.invalid/SYNTHETIC_PATH_TOKEN/SYNTHETIC_FILENAME.tar.gz".parse()?,
-        archive_bytes: 123,
-        archive_sha256: "ab".repeat(32),
-        format: ArchiveFormat::TarGz,
-        executable_name: "verysync".into(),
-        binary_sha256: Some("cd".repeat(32)),
+    use verysync_sidecar::releases::{DownloadSourceUrl, PinnedVersion};
+    let target = ProgramTarget::new(
+        ProgramOs::Linux,
+        ProgramArchitecture::Amd64,
+        BuildVariant::Standard,
+    );
+    let url = DownloadSourceUrl::parse(
+        "https://example.invalid/SYNTHETIC_PATH_TOKEN/SYNTHETIC_FILENAME.tar.gz",
+    )?;
+    let build = |target, url, bytes, digest, name| {
+        PinnedProgramSpec::new(
+            PinnedVersion::new("v2.33.3").unwrap(),
+            target,
+            url,
+            bytes,
+            digest,
+            ArchiveFormat::TarGz,
+            name,
+        )
+        .with_binary_sha256("cd".repeat(32))
     };
+    let spec = build(target, url.clone(), 123, "ab".repeat(32), "verysync".into());
     let asset = OfficialProgram::from_pinned_manifest(spec.clone())?;
-    assert_eq!(asset.download_url(), &spec.url);
+    assert_eq!(asset.download_url().as_str(), spec.url().as_str());
     let source = EngineSource::from(asset.clone());
     for debug in [format!("{asset:?}"), format!("{source:?}")] {
         assert!(!debug.contains("SYNTHETIC_PATH_TOKEN"));
@@ -138,58 +148,72 @@ fn caller_pins_are_canonical_and_do_not_extend_the_catalog() -> TestResult {
         "archive.part",
         "program.part",
     ] {
-        rejected(PinnedProgramSpec {
-            executable_name: name.into(),
-            ..spec.clone()
-        });
+        rejected(build(
+            target,
+            url.clone(),
+            123,
+            "ab".repeat(32),
+            name.into(),
+        ));
     }
     for version in ["latest", "2.33.2", "v02.33.2"] {
-        rejected(PinnedProgramSpec {
-            version: version.into(),
-            ..spec.clone()
-        });
+        assert!(PinnedVersion::new(version).is_err());
     }
-    for archive_bytes in [0, 256 * 1024 * 1024 + 1] {
-        rejected(PinnedProgramSpec {
-            archive_bytes,
-            ..spec.clone()
-        });
+    for bytes in [0, 256 * 1024 * 1024 + 1] {
+        rejected(build(
+            target,
+            url.clone(),
+            bytes,
+            "ab".repeat(32),
+            "verysync".into(),
+        ));
     }
     for digest in ["AA".repeat(32), "0".repeat(63), "g".repeat(64)] {
-        rejected(PinnedProgramSpec {
-            archive_sha256: digest.clone(),
-            ..spec.clone()
-        });
-        rejected(PinnedProgramSpec {
-            binary_sha256: Some(digest),
-            ..spec.clone()
-        });
+        rejected(build(
+            target,
+            url.clone(),
+            123,
+            digest.clone(),
+            "verysync".into(),
+        ));
+        rejected(spec.clone().with_binary_sha256(digest));
     }
-    for url in [
+    for address in [
         "http://localhost/a.tar.gz",
         "https://a:b@example.invalid/a.tar.gz",
         "https://example.invalid/a.tar.gz?q",
         "https://example.invalid/a.tar.gz#f",
         "https://example.invalid/a.zip",
     ] {
-        rejected(PinnedProgramSpec {
-            url: url.parse()?,
-            ..spec.clone()
-        });
+        assert!(DownloadSourceUrl::parse(address)
+            .and_then(|url| OfficialProgram::from_pinned_manifest(build(
+                target,
+                url,
+                123,
+                "ab".repeat(32),
+                "verysync".into()
+            )))
+            .is_err());
     }
-    for url in ["http://127.0.0.1/a.tar.gz", "http://[::1]/a.tar.gz"] {
-        OfficialProgram::from_pinned_manifest(PinnedProgramSpec {
-            url: url.parse()?,
-            ..spec.clone()
-        })?;
+    for address in ["http://127.0.0.1/a.tar.gz", "http://[::1]/a.tar.gz"] {
+        OfficialProgram::from_pinned_manifest(build(
+            target,
+            DownloadSourceUrl::parse(address)?,
+            123,
+            "ab".repeat(32),
+            "verysync".into(),
+        ))?;
     }
-    rejected(PinnedProgramSpec {
-        target: ProgramTarget::new(
+    rejected(build(
+        ProgramTarget::new(
             ProgramOs::Windows,
             ProgramArchitecture::S390x,
             BuildVariant::Standard,
         ),
-        ..spec
-    });
+        url,
+        123,
+        "ab".repeat(32),
+        "verysync".into(),
+    ));
     Ok(())
 }

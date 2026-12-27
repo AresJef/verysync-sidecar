@@ -44,15 +44,27 @@ async fn actual_engine_keys_register_distinct_local_ids_and_preserve_permissions
         .client()
         .folders()
         .join(
-            &JoinFolderOptions::new(rw, TargetPath::local(root.join("original files")))
-                .paused(true),
+            &JoinFolderOptions::new(
+                rw,
+                TargetPath::local(
+                    verysync_sidecar::LocalAbsolutePath::parse(root.join("original files"))
+                        .unwrap(),
+                ),
+            )
+            .paused(true),
         )
         .await?;
     let second = b
         .client()
         .folders()
         .join(
-            &JoinFolderOptions::new(ro, TargetPath::local(root.join("joined files"))).paused(true),
+            &JoinFolderOptions::new(
+                ro,
+                TargetPath::local(
+                    verysync_sidecar::LocalAbsolutePath::parse(root.join("joined files")).unwrap(),
+                ),
+            )
+            .paused(true),
         )
         .await?;
     for result in [&first, &second] {
@@ -102,8 +114,13 @@ async fn rejected_keys_wrong_target_and_duplicate_groups_do_not_register() -> Te
         .folders()
         .validate_share_key(&keys.read_write_key)
         .await?;
-    let options =
-        JoinFolderOptions::new(prepared, TargetPath::local(root.join("kept sample"))).paused(true);
+    let options = JoinFolderOptions::new(
+        prepared,
+        TargetPath::local(
+            verysync_sidecar::LocalAbsolutePath::parse(root.join("kept sample")).unwrap(),
+        ),
+    )
+    .paused(true);
     let wrong = b.client().folders().join(&options).await;
     assert!(matches!(wrong, Err(Error::IdentityMismatch { .. })));
     assert!(b.client().folders().list().await?.is_empty());
@@ -116,8 +133,13 @@ async fn rejected_keys_wrong_target_and_duplicate_groups_do_not_register() -> Te
         .folders()
         .validate_share_key(&keys.read_only_key)
         .await?;
-    let duplicate =
-        JoinFolderOptions::new(fresh, TargetPath::local(root.join("not-created"))).paused(true);
+    let duplicate = JoinFolderOptions::new(
+        fresh,
+        TargetPath::local(
+            verysync_sidecar::LocalAbsolutePath::parse(root.join("not-created")).unwrap(),
+        ),
+    )
+    .paused(true);
     assert!(matches!(
         a.client().folders().join(&duplicate).await,
         Err(Error::ShareAlreadyConfigured { .. })
@@ -167,7 +189,7 @@ async fn key_registered_folders_receive_real_data_over_private_loopback() -> Tes
         } else {
             request
         };
-        let response = client.raw_request(&request).await?;
+        let response = client.raw_request(request).await?;
         assert_eq!(response.status(), 200);
         if response.body_bytes().is_empty() {
             Ok(serde_json::Value::Null)
@@ -245,12 +267,28 @@ async fn key_registered_folders_receive_real_data_over_private_loopback() -> Tes
     let af = a
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(rw, TargetPath::local(a_path.clone())).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                rw,
+                TargetPath::local(
+                    verysync_sidecar::LocalAbsolutePath::parse(a_path.clone()).unwrap(),
+                ),
+            )
+            .paused(true),
+        )
         .await?;
     let bf = b
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(ro, TargetPath::local(b_path.clone())).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                ro,
+                TargetPath::local(
+                    verysync_sidecar::LocalAbsolutePath::parse(b_path.clone()).unwrap(),
+                ),
+            )
+            .paused(true),
+        )
         .await?;
     for (client, folder, peer_id, peer_address) in [
         (a.client(), &af.configuration, &b_id, &b_addr),

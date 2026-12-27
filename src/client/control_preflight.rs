@@ -9,7 +9,10 @@ use crate::{
 impl Client {
     /// Report known risks. Selected reads check only engine identity and platform.
     pub async fn preflight(&self, reads: PreflightReads) -> OperationPreflightReport {
-        self.identity_preflight(Capability::Connection, reads).await
+        crate::error::at_entry!("Client::preflight", async move {
+            self.identity_preflight(Capability::Connection, reads).await
+        })
+        .await
     }
 
     async fn identity_preflight(
@@ -55,16 +58,24 @@ impl Client {
 impl crate::sync::LocalSyncClient<'_> {
     /// Validate Local Sync endpoints without creating a job or contacting either endpoint.
     /// Selected reads check the management identity only.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for an invalid job definition. Inspect the report for failures of
+    /// the selected reads.
     pub async fn preflight_job(
         self,
         options: &crate::CreateLocalSyncJob,
         reads: PreflightReads,
     ) -> Result<OperationPreflightReport> {
-        self.0.local_sync_creation_body(options)?;
-        Ok(self
-            .0
-            .identity_preflight(Capability::LocalSync, reads)
-            .await)
+        crate::error::at_entry!("LocalSyncClient::preflight_job", async move {
+            self.0.local_sync_creation_body(options)?;
+            Ok(self
+                .0
+                .identity_preflight(Capability::LocalSync, reads)
+                .await)
+        })
+        .await
     }
 }
 
@@ -77,20 +88,23 @@ impl crate::admin::AdminClient<'_> {
     /// to change the listener, TLS configuration and ability to bind a new
     /// address remain untested.
     pub async fn preflight_gui_listener(self, reads: PreflightReads) -> OperationPreflightReport {
-        let mut report = self.0.preflight_report(Capability::GuiListener);
-        if reads == PreflightReads::SelectedOperation {
-            report.observation = Some(match self.0.preflight_identity().await {
-                Ok(()) => {
-                    let read = self.gui_listener().await.map(|_| ());
-                    match self.0.preflight_identity().await {
-                        Ok(()) => PreflightObservation::from_read(read, true, false),
-                        Err(error) => PreflightObservation::from_read(Err(error), false, false),
+        crate::error::at_entry!("AdminClient::preflight_gui_listener", async move {
+            let mut report = self.0.preflight_report(Capability::GuiListener);
+            if reads == PreflightReads::SelectedOperation {
+                report.observation = Some(match self.0.preflight_identity().await {
+                    Ok(()) => {
+                        let read = self.gui_listener().await.map(|_| ());
+                        match self.0.preflight_identity().await {
+                            Ok(()) => PreflightObservation::from_read(read, true, false),
+                            Err(error) => PreflightObservation::from_read(Err(error), false, false),
+                        }
                     }
-                }
-                Err(error) => PreflightObservation::from_read(Err(error), false, false),
-            });
-        }
-        report
+                    Err(error) => PreflightObservation::from_read(Err(error), false, false),
+                });
+            }
+            report
+        })
+        .await
     }
 }
 
@@ -104,64 +118,79 @@ impl crate::managed::UpgradesClient<'_> {
     /// Installation permission, the requested archive's contents, and whether
     /// an upgrade succeeds remain separate checks.
     /// **Compatibility only.** The v2.33.2 hardcoded feed can serve plaintext HTTP assets and lacks Windows ARM64 packages. No automatic fallback.
+    ///
+    /// # Errors
+    ///
+    /// Returns `UnlistedProgramVersion` or `UnsupportedProgramTarget` if the requested fixed
+    /// build cannot be selected. Inspect the report for read failures.
     pub async fn preflight_upgrade(
         self,
         source: UpgradePreflightSource<'_>,
         reads: PreflightReads,
     ) -> Result<OperationPreflightReport> {
-        let mut report = self.0.preflight_report(Capability::EngineDownloadUpgrade);
-        let version = &self.0.instance().version;
-        let mut source_evidence = match source {
-            UpgradePreflightSource::ServerProvider => UpgradeSourceEvidence::ServerProvider {
-                recorded_windows_arm64_gap: version.version == BASELINE_ENGINE_VERSION
-                    && version.os == "windows"
-                    && version.arch == "arm64",
-                observed_release: None,
-            },
-            UpgradePreflightSource::FixedArchive {
-                version: pinned,
-                target,
-            } => match OfficialProgram::select(pinned, target) {
-                Ok(program) => UpgradeSourceEvidence::FixedArchiveListed {
-                    program: Box::new(program),
-                    matches_target_os_arch: matches_target_os_arch(version, target),
+        crate::error::at_entry!("UpgradesClient::preflight_upgrade", async move {
+            let mut report = self.0.preflight_report(Capability::EngineDownloadUpgrade);
+            let version = &self.0.instance().version;
+            let mut source_evidence = match source {
+                UpgradePreflightSource::ServerProvider => UpgradeSourceEvidence::ServerProvider {
+                    recorded_windows_arm64_gap: version.version == BASELINE_ENGINE_VERSION
+                        && version.os == "windows"
+                        && version.arch == "arm64",
+                    observed_release: None,
                 },
-                Err(Error::UnlistedProgramVersion) => UpgradeSourceEvidence::FixedArchiveUnlisted {
-                    version_listed: false,
-                },
-                Err(Error::UnsupportedProgramTarget { .. }) => {
-                    UpgradeSourceEvidence::FixedArchiveUnlisted {
-                        version_listed: true,
-                    }
-                }
-                Err(error) => return Err(error),
-            },
-            UpgradePreflightSource::ExplicitUrl => UpgradeSourceEvidence::ExplicitUrlUninspected,
-        };
-        if reads == PreflightReads::SelectedOperation {
-            report.observation = Some(match self.0.preflight_identity().await {
-                Ok(()) => {
-                    if let UpgradeSourceEvidence::ServerProvider {
-                        observed_release, ..
-                    } = &mut source_evidence
-                    {
-                        let read = self.0.check_kernel_upgrade_inner(None).await;
-                        match self.0.preflight_identity().await {
-                            Ok(()) => {
-                                let read = read.map(|metadata| *observed_release = Some(metadata));
-                                PreflightObservation::from_read(read, true, false)
-                            }
-                            Err(error) => PreflightObservation::from_read(Err(error), false, false),
+                UpgradePreflightSource::FixedArchive {
+                    version: pinned,
+                    target,
+                } => match OfficialProgram::select(pinned, target) {
+                    Ok(program) => UpgradeSourceEvidence::FixedArchiveListed {
+                        program: Box::new(program),
+                        matches_target_os_arch: matches_target_os_arch(version, target),
+                    },
+                    Err(Error::UnlistedProgramVersion { .. }) => {
+                        UpgradeSourceEvidence::FixedArchiveUnlisted {
+                            version_listed: false,
                         }
-                    } else {
-                        PreflightObservation::from_read(Ok(()), true, false)
                     }
+                    Err(Error::UnsupportedProgramTarget { .. }) => {
+                        UpgradeSourceEvidence::FixedArchiveUnlisted {
+                            version_listed: true,
+                        }
+                    }
+                    Err(error) => return Err(error),
+                },
+                UpgradePreflightSource::ExplicitUrl => {
+                    UpgradeSourceEvidence::ExplicitUrlUninspected
                 }
-                Err(error) => PreflightObservation::from_read(Err(error), false, false),
-            });
-        }
-        report.upgrade_source = Some(source_evidence);
-        Ok(report)
+            };
+            if reads == PreflightReads::SelectedOperation {
+                report.observation = Some(match self.0.preflight_identity().await {
+                    Ok(()) => {
+                        if let UpgradeSourceEvidence::ServerProvider {
+                            observed_release, ..
+                        } = &mut source_evidence
+                        {
+                            let read = self.0.check_kernel_upgrade_inner(None).await;
+                            match self.0.preflight_identity().await {
+                                Ok(()) => {
+                                    let read =
+                                        read.map(|metadata| *observed_release = Some(metadata));
+                                    PreflightObservation::from_read(read, true, false)
+                                }
+                                Err(error) => {
+                                    PreflightObservation::from_read(Err(error), false, false)
+                                }
+                            }
+                        } else {
+                            PreflightObservation::from_read(Ok(()), true, false)
+                        }
+                    }
+                    Err(error) => PreflightObservation::from_read(Err(error), false, false),
+                });
+            }
+            report.upgrade_source = Some(source_evidence);
+            Ok(report)
+        })
+        .await
     }
 }
 
@@ -170,8 +199,14 @@ pub(super) fn compare_preflight_platform(
     expected: &EngineVersion,
 ) -> Result<()> {
     if actual.os != expected.os || actual.arch != expected.arch {
-        return Err(Error::InvalidConfiguration {
+        return Err(Error::InvalidInput {
             reason: "the engine OS or architecture changed since connection",
+            issue: crate::InputIssue::Format,
+            context: crate::error::context!(
+                "UpgradesClient::preflight_upgrade",
+                Validate,
+                Some("source")
+            ),
         });
     }
     Ok(())

@@ -158,14 +158,26 @@ async fn transfer_with_filter(exclude_first: bool) -> TestResult {
     let send_folder = sender
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(rw, TargetPath::local(&from)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                rw,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&from).unwrap()),
+            )
+            .paused(true),
+        )
         .await?
         .configuration
         .id;
     let recv_folder = receiver
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(ro, TargetPath::local(&to)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                ro,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&to).unwrap()),
+            )
+            .paused(true),
+        )
         .await?
         .configuration
         .id;

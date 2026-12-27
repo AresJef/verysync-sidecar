@@ -70,7 +70,7 @@ async fn native_business_install_reports_verified_target_after_lost_reply() -> T
         ConnectOptions::new(proxy, key)
             .version_policy(VersionPolicy::AllowUnverified)
             .expected_device_id(identity.clone())
-            .request_timeout(Duration::from_secs(35))?,
+            .request_timeout(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(35)).unwrap()),
     )
     .await?;
     let tracing = std::env::var_os("VERYSYNC_S29_PHASE_DIR").is_some()
@@ -78,9 +78,9 @@ async fn native_business_install_reports_verified_target_after_lost_reply() -> T
     begin_business_upgrade("s30-install-drop", tracing).await?;
     armed.store(true, Ordering::SeqCst);
     let job = core.install_kernel_upgrade(
-        archive,
+        verysync_sidecar::LocalAbsolutePath::parse(archive).unwrap(),
         &asset,
-        OperationOptions::new(Duration::from_secs(45)),
+        OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(45)).unwrap()),
     );
     let report = tokio::select! {
         result = job => result?,
@@ -144,7 +144,7 @@ async fn native_business_install_reports_verified_target_after_lost_reply() -> T
     let current = verysync_sidecar::managed::observe_current_upgrade_program(
         &settings,
         &reopened,
-        Duration::from_secs(5),
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(5)).unwrap(),
     )
     .await?;
     assert_eq!(current.comparison, UpgradeProgramMatch::Target);
@@ -152,7 +152,7 @@ async fn native_business_install_reports_verified_target_after_lost_reply() -> T
     assert_eq!(current.original_outcome, UpgradeOutcome::Unknown);
     assert_eq!(current.operation_id, disk.operation_id);
     assert!(core
-        .observe_upgrade_program(&reopened, Duration::from_secs(5))
+        .observe_upgrade_program(&reopened, verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(5)).unwrap())
         .await?
         .current_sha256
         .is_none());

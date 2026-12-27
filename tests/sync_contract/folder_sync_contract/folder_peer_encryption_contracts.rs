@@ -34,7 +34,7 @@ async fn folder_peer_workflow_does_not_repeat_writes_or_treat_changed_neighbors_
     for (case, outcome) in [
         ("already", OperationCompletion::Completed),
         ("lost", OperationCompletion::Completed),
-        ("neighbor changed", OperationCompletion::PartiallyCompleted),
+        ("neighbor changed", OperationCompletion::GoalNotMet),
     ] {
         let mut observed = members.clone();
         observed[0]["encryptionPassword"] = PASSWORD.into();
@@ -65,7 +65,11 @@ async fn folder_peer_workflow_does_not_repeat_writes_or_treat_changed_neighbors_
         }
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
-        let change = FolderPeerChange::EncryptionPassword(Some(PASSWORD));
+        let change = FolderPeerChange::EncryptionPassword(
+            &verysync_sidecar::folders::FolderPeerEncryption::Set(
+                verysync_sidecar::folders::EncryptionPassword::parse(PASSWORD)?,
+            ),
+        );
         assert!(!format!("{change:?}").contains(PASSWORD));
         let report = client
             .folders()
@@ -73,7 +77,9 @@ async fn folder_peer_workflow_does_not_repeat_writes_or_treat_changed_neighbors_
                 &FolderId::parse(FOLDER)?,
                 &DeviceId::parse(&peer)?,
                 change,
-                OperationOptions::new(Duration::from_secs(6)),
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(6)).unwrap(),
+                ),
             )
             .await?;
         assert_eq!(report.completion(), outcome, "{case} {report:?}");
@@ -145,7 +151,16 @@ async fn folder_peer_encryption_preserves_other_settings_and_reports_actual_pass
         let peer_id = DeviceId::parse(&peer)?;
         let update = client
             .folders()
-            .set_peer_encryption_password(&folder_id, &peer_id, requested)
+            .set_peer_encryption_password(
+                &folder_id,
+                &peer_id,
+                &match requested {
+                    Some(value) => verysync_sidecar::folders::FolderPeerEncryption::Set(
+                        verysync_sidecar::folders::EncryptionPassword::parse(value)?,
+                    ),
+                    None => verysync_sidecar::folders::FolderPeerEncryption::Clear,
+                },
+            )
             .await?;
         assert_eq!(update.password_is_set, expected_state);
         assert_eq!(update.requested_password_matches, expected_match);
@@ -193,13 +208,15 @@ async fn folder_peer_encryption_requires_a_unique_existing_association_before_wr
             .set_peer_encryption_password(
                 &FolderId::parse(FOLDER)?,
                 &DeviceId::parse(&peer)?,
-                Some(PASSWORD),
+                &verysync_sidecar::folders::FolderPeerEncryption::Set(
+                    verysync_sidecar::folders::EncryptionPassword::parse(PASSWORD)?,
+                ),
             )
             .await;
         if duplicate {
             assert!(matches!(result, Err(Error::InvalidResponse { .. })));
         } else {
-            assert!(matches!(result, Err(Error::FolderPeerNotAssociated)));
+            assert!(matches!(result, Err(Error::FolderPeerNotAssociated { .. })));
         }
         assert!(server
             .finish()
@@ -234,7 +251,9 @@ async fn folder_peer_encryption_invalid_post_write_readback_is_uncertain_and_red
             .set_peer_encryption_password(
                 &FolderId::parse(FOLDER)?,
                 &DeviceId::parse(&peer)?,
-                Some(PASSWORD),
+                &verysync_sidecar::folders::FolderPeerEncryption::Set(
+                    verysync_sidecar::folders::EncryptionPassword::parse(PASSWORD)?,
+                ),
             )
             .await
             .expect_err("write outcome must stay uncertain");
@@ -338,25 +357,22 @@ async fn legacy_introduction_keeps_exact_error_and_no_writes() -> TestResult {
                 &FolderId::parse(FOLDER)?,
                 &DeviceId::parse(&introducer)?,
                 &DeviceId::parse(&peer)?,
-                OperationOptions::new(Duration::from_secs(4)),
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(4)).unwrap(),
+                ),
             )
             .await;
         match case {
             "stable withdrawal" => assert!(report?.both_absent()),
-            "read refused" => assert!(matches!(
-                report,
-                Err(
-                    verysync_sidecar::folders::FolderIntroductionObservationError::ReadFailed {
-                        source: Error::AccessDenied { .. },
-                        ..
-                    }
-                )
-            )),
+            "read refused" => assert!(matches!(report, Err(Error::AccessDenied { .. }))),
             _ => {
                 let error = report.unwrap_err();
                 assert!(matches!(
                     error,
-                    verysync_sidecar::folders::FolderIntroductionObservationError::Changed { .. }
+                    Error::StateChanged {
+                        kind: verysync_sidecar::operation::ChangeKind::Introduction { .. },
+                        ..
+                    }
                 ));
                 println!("workflow legacy {case}: {error}");
             }
@@ -373,9 +389,8 @@ async fn legacy_introduction_keeps_exact_error_and_no_writes() -> TestResult {
 async fn detailed_introduction_reports_stage_changes_source_and_no_writes() -> TestResult {
     use std::error::Error as _;
     use verysync_sidecar::{
-        folders::FolderIntroductionChange as Change,
-        folders::FolderIntroductionObservationError as Failure,
-        folders::FolderIntroductionReadStage as Stage, OperationOptions,
+        folders::FolderIntroductionChange as Change, folders::FolderIntroductionReadStage as Stage,
+        operation::ChangeKind, OperationOptions,
     };
     let introducer = ID.replacen('A', "B", 1);
     let peer = ID.replacen('A', "C", 1);
@@ -408,7 +423,9 @@ async fn detailed_introduction_reports_stage_changes_source_and_no_writes() -> T
                 &FolderId::parse(FOLDER)?,
                 &DeviceId::parse(&introducer)?,
                 &DeviceId::parse(&peer)?,
-                OperationOptions::new(Duration::from_secs(4)),
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(4)).unwrap(),
+                ),
             )
             .await;
         if case == "stable withdrawal" {
@@ -434,26 +451,21 @@ async fn detailed_introduction_reports_stage_changes_source_and_no_writes() -> T
                 error.source()
             );
             match error {
-                Failure::Changed {
-                    stage: actual,
-                    ref changes,
+                Error::StateChanged {
+                    kind:
+                        ChangeKind::Introduction {
+                            stage: actual,
+                            ref changes,
+                        },
+                    ..
                 } => {
                     assert_eq!(actual, stage);
                     assert_eq!(changes, &expected);
                     assert!(error.source().is_none());
                 }
-                Failure::ReadFailed {
-                    stage: actual,
-                    ref source,
-                } if case == "read refused" => {
-                    assert_eq!(actual, stage);
-                    assert!(matches!(source, Error::AccessDenied { .. }));
-                    assert!(matches!(
-                        error
-                            .source()
-                            .and_then(|value| value.downcast_ref::<Error>()),
-                        Some(Error::AccessDenied { .. })
-                    ));
+                Error::AccessDenied { .. } if case == "read refused" => {
+                    assert_eq!(error.http_status(), Some(403));
+                    assert!(error.source().is_none());
                 }
                 _ => return Err(format!("unexpected diagnostic for {case}").into()),
             }
@@ -462,6 +474,94 @@ async fn detailed_introduction_reports_stage_changes_source_and_no_writes() -> T
         assert_eq!(requests.len(), reads);
         assert!(requests.iter().all(|r| r.starts_with("GET ")));
         println!("workflow detailed {case}: {reads} GET, zero modifications");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_peer_patches_mask_nested_and_neighbor_passwords() -> TestResult {
+    use verysync_sidecar::{folders::FolderPeerChange, OperationOptions};
+    let peer = ID.replacen('A', "B", 1);
+    let other = ID.replacen('A', "C", 1);
+    let password = "synthetic-new-peer-credential";
+    let neighbor = "independent-neighbor-credential";
+    let members = json!([
+        {"deviceID":peer,"encryptionPassword":"previous"},
+        {"deviceID":other,"encryptionPassword":neighbor}
+    ]);
+    let generation = || Reply::json(json!({"myID":ID,"startTime":"owned-generation"}));
+    for workflow in [false, true] {
+        let mut replies = vec![linux_version(), generation()];
+        if workflow {
+            replies.extend([linux_version(), generation()]);
+        }
+        replies.extend([generation(), devices(&peer), folder(&members)]);
+        if workflow {
+            replies.push(generation());
+        }
+        let echo = json!({"devices":[{"encryptionPassword":password},{"encryptionPassword":neighbor}],"key":KEY});
+        let raw = serde_json::to_vec(&echo)?;
+        replies.push(Reply {
+            body: raw.clone(),
+            ..Reply::status(403)
+        });
+        let server = ScriptedServer::start(replies).await?;
+        let client = Client::connect(server.options()?).await?;
+        let folder_id = FolderId::parse(FOLDER)?;
+        let device = DeviceId::parse(&peer)?;
+        let (error, entry) = if workflow {
+            (
+                client
+                    .folders()
+                    .change_peer_and_verify(
+                        &folder_id,
+                        &device,
+                        FolderPeerChange::EncryptionPassword(
+                            &verysync_sidecar::folders::FolderPeerEncryption::Set(
+                                verysync_sidecar::folders::EncryptionPassword::parse(password)?,
+                            ),
+                        ),
+                        OperationOptions::new(
+                            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap(),
+                        ),
+                    )
+                    .await?
+                    .original
+                    .unwrap_err(),
+                "FoldersClient::change_peer_and_verify",
+            )
+        } else {
+            (
+                client
+                    .folders()
+                    .set_peer_encryption_password(
+                        &folder_id,
+                        &device,
+                        &verysync_sidecar::folders::FolderPeerEncryption::Set(
+                            verysync_sidecar::folders::EncryptionPassword::parse(password)?,
+                        ),
+                    )
+                    .await
+                    .unwrap_err(),
+                "FoldersClient::set_peer_encryption_password",
+            )
+        };
+        assert_eq!(error.location().entry(), entry);
+        let response = error.response().ok_or("missing patch response")?;
+        assert_eq!(response.body_bytes(), raw);
+        let preview = response.safe_text_preview();
+        for text in [preview.as_str(), &preview.to_string()] {
+            for secret in [password, neighbor, KEY] {
+                assert!(!text.contains(secret));
+            }
+        }
+        let requests = server.finish().await?;
+        let writes: Vec<_> = requests
+            .iter()
+            .filter(|r| r.starts_with("PATCH "))
+            .collect();
+        assert_eq!(writes.len(), 1);
+        assert!(writes[0].contains(password) && writes[0].contains(neighbor));
     }
     Ok(())
 }

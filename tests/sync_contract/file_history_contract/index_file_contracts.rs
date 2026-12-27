@@ -118,7 +118,7 @@ async fn indexed_file_refuses_wrong_target_paths_and_missing_folder_before_looku
     ] {
         assert!(matches!(
             client.sync().index_file_info(&folder, &path).await,
-            Err(Error::InvalidPath { .. })
+            Err(Error::InvalidInput { .. })
         ));
     }
     assert!(matches!(
@@ -183,7 +183,7 @@ async fn indexed_file_rejects_incomplete_native_schema_and_keeps_not_found_witho
             matches!(
                 (&error, kind),
                 (Error::InvalidResponse { .. }, 0) | (Error::Api { .. }, 1)
-            ) || matches!((&error,kind),(Error::Http { response },2) if response.status()==404)
+            ) || matches!((&error,kind),(Error::Http { response, .. },2) if response.status()==404)
         );
         assert!(!format!("{error:?} {error}").contains(KEY));
         assert_eq!(server.finish().await?.len(), 5);
@@ -276,7 +276,7 @@ async fn native_index_file_diagnostics_refuses_bad_paths_and_preserves_schema_er
     ] {
         assert!(matches!(
             client.sync().index_file_diagnostics(&folder, &path).await,
-            Err(Error::InvalidPath { .. })
+            Err(Error::InvalidInput { .. })
         ));
     }
     assert!(matches!(
@@ -317,7 +317,7 @@ async fn native_index_file_diagnostics_refuses_bad_paths_and_preserves_schema_er
             matches!(
                 (&error, kind),
                 (Error::InvalidResponse { .. }, 0) | (Error::Api { .. }, 1)
-            ) || matches!((&error,kind),(Error::Http{response},2)if response.status()==500)
+            ) || matches!((&error,kind),(Error::Http { response, .. },2)if response.status()==500)
         );
         assert!(!format!("{error:?}").contains(KEY));
         assert_eq!(server.finish().await?.len(), 5);

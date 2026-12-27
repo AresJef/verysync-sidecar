@@ -532,7 +532,11 @@ async fn local_sync_actor(
     options: ConnectOptions,
 ) -> TestResult {
     let path = root.join("run.json");
-    let limits = || OperationOptions::new(Duration::from_secs(8));
+    let limits = || {
+        OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(8)).unwrap(),
+        )
+    };
     if role == "B" {
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
@@ -664,7 +668,7 @@ async fn control_receipt_child() -> TestResult {
 
     assert_eq!(role, "A");
     let client = Client::connect(options).await?;
-    let mut save = |receipt: ControlOperationReceipt| -> std::pin::Pin<
+    let save = |receipt: ControlOperationReceipt| -> std::pin::Pin<
         Box<dyn std::future::Future<Output = io::Result<()>> + Send>,
     > {
         let root = root.clone();
@@ -690,7 +694,10 @@ async fn control_receipt_child() -> TestResult {
         let operation = client.admin().prepare_gui_listener_change(&patch)?;
         let report = client
             .admin()
-            .execute_gui_listener_change(operation, Some(&mut save))
+            .execute_gui_listener_change(
+                operation,
+                Some(verysync_sidecar::operation::CheckpointSink::new(save)),
+            )
             .await;
         report.result?;
         report.receipt
@@ -702,7 +709,10 @@ async fn control_receipt_child() -> TestResult {
         )?;
         let report = client
             .devices()
-            .execute_removal(operation, Some(&mut save))
+            .execute_removal(
+                operation,
+                Some(verysync_sidecar::operation::CheckpointSink::new(save)),
+            )
             .await;
         assert!(report.result?.configuration_absent);
         report.receipt

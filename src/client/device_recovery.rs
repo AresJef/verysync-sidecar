@@ -63,20 +63,34 @@ impl ControlOperationReceipt {
     ///
     /// Supply the endpoint and its credentials again. The original request
     /// status stays in the receipt. A peer with valid keys can register again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the observation cannot be initialized for the selected identity.
+    /// Inspect the report for incomplete reads or changed state.
     pub async fn observe_device_removal(
         &self,
         options: ConnectOptions,
     ) -> Result<DeviceRemovalRecovery> {
-        let (peer, _) = self.device_removal_intent()?;
-        let reader =
-            ReadOnlyControl::connect(options, self.target_device_id(), self.version_fingerprint())
+        crate::error::at_entry!(
+            "ControlOperationReceipt::observe_device_removal",
+            async move {
+                let (peer, _) = self.device_removal_intent()?;
+                let reader = ReadOnlyControl::connect(
+                    options,
+                    self.target_device_id(),
+                    self.version_fingerprint(),
+                )
                 .await?;
-        let (identity, registration) = reader.device_registration(peer).await?;
-        Ok(DeviceRemovalRecovery {
-            identity,
-            configuration_absent: registration.configuration_absent,
-            remaining_folder_associations: registration.remaining_folder_associations,
-        })
+                let (identity, registration) = reader.device_registration(peer).await?;
+                Ok(DeviceRemovalRecovery {
+                    identity,
+                    configuration_absent: registration.configuration_absent,
+                    remaining_folder_associations: registration.remaining_folder_associations,
+                })
+            }
+        )
+        .await
     }
 }
 
@@ -162,13 +176,19 @@ impl Client {
     fn prepare_peer_removal(
         &self,
         peer: &DeviceId,
-        disconnect_timeout: Option<Duration>,
+        mode: crate::DeviceRemovalMode,
+        mode_context: crate::ErrorContext,
     ) -> Result<PreparedControlOperation> {
+        let disconnect_timeout = match mode {
+            crate::DeviceRemovalMode::Direct => None,
+            crate::DeviceRemovalMode::DisconnectFirst { timeout } => Some(timeout),
+        };
         let receipt = ControlOperationReceipt::for_device_removal(
             self.instance().device_id.clone(),
             &self.instance().version.version,
             peer.clone(),
             disconnect_timeout,
+            mode_context,
         )?;
         Ok(PreparedControlOperation {
             endpoint: self.endpoint().clone(),
@@ -182,10 +202,16 @@ impl Client {
         save: &mut Option<crate::CheckpointSink<'_>>,
         started: Instant,
         responses: &mut RemovalResponses,
+        deadline_context: crate::ErrorContext,
     ) -> Result<DeviceRemoval> {
-        let (peer, timeout) = receipt.device_removal_intent()?;
+        let (peer, timeout) = match receipt.device_removal_intent() {
+            Ok(intent) => intent,
+            Err(error) => return Err(crate::core::validation_at(error, deadline_context)),
+        };
         let peer = peer.clone();
-        let deadline = timeout.map(removal_deadline).transpose()?;
+        let deadline = timeout
+            .map(|timeout| removal_deadline(timeout, deadline_context))
+            .transpose()?;
         let run = async {
             super::save_checkpoint(save, receipt.clone()).await?;
             let _guard = self.connection.mutation_lock.lock().await;
@@ -213,7 +239,10 @@ impl Client {
             super::save_checkpoint(save, checkpoint).await?;
             self.observe_control_identity().await?;
             if deadline.is_some() && !self.peer_disconnected(&peer).await? {
-                return Err(Error::ConfigurationChanged);
+                return Err(Error::StateChanged {
+                    kind: crate::ChangeKind::Configuration,
+                    context: crate::error::context!("DevicesClient::execute_removal", Observe),
+                });
             }
             require_removal_time(deadline)?;
             receipt.note_submission(
@@ -257,12 +286,13 @@ impl Client {
         deadline: tokio::time::Instant,
         pause_status: &mut Option<u16>,
     ) -> Result<()> {
-        let mut progress =
-            receipt
-                .device_removal_progress()
-                .ok_or(Error::InvalidConfiguration {
-                    reason: "the operation receipt does not describe device removal",
-                })?;
+        let mut progress = receipt
+            .device_removal_progress()
+            .ok_or(Error::InvalidInput {
+                reason: "the operation receipt does not describe device removal",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!("DevicesClient::execute_removal", Validate),
+            })?;
         if already_paused {
             progress.pause_request = None;
         } else {
@@ -278,8 +308,10 @@ impl Client {
             progress.pause_response_status = *pause_status;
             receipt.note_device_removal_progress(progress);
             if !self.devices().get(peer).await?.paused {
-                return Err(Error::ManagedFailure {
+                return Err(Error::PreconditionFailed {
+                    condition: crate::Precondition::PeerPauseUnobserved,
                     reason: "peer pause was not observed before removal",
+                    context: crate::error::context!("DevicesClient::execute_removal", Dispatch),
                 });
             }
         }
@@ -306,6 +338,11 @@ impl Client {
 }
 impl crate::devices::DevicesClient<'_> {
     /// Prepare one removal of this exact remote registration, without sending a request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the requested removal cannot be prepared for this device. No request
+    /// is dispatched during preparation.
     pub fn prepare_removal(
         self,
         peer: &DeviceId,
@@ -313,26 +350,37 @@ impl crate::devices::DevicesClient<'_> {
     ) -> Result<PreparedControlOperation> {
         self.0.prepare_peer_removal(
             peer,
-            match mode {
-                crate::DeviceRemovalMode::Direct => None,
-                crate::DeviceRemovalMode::DisconnectFirst { timeout } => Some(timeout),
-            },
+            mode,
+            crate::error::context!("DevicesClient::prepare_removal", Validate, Some("mode")),
         )
     }
 
     /// Remove this registration once. Only disconnect-first mode can pause
     /// the peer. A peer retaining valid keys can register again.
+    ///
+    /// # Errors
+    ///
+    /// Returns `LocalDeviceProtected` for the local identity. A pause can take effect even if
+    /// deletion fails.
+    /// Preflight failures and explicit access refusals can return directly. If dispatch leaves the
+    /// outcome uncertain, keep [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// and check the affected state before retrying.
     pub async fn remove(
         self,
         peer: &DeviceId,
         mode: crate::DeviceRemovalMode,
         options: crate::OperationOptions,
     ) -> Result<DeviceRemoval> {
-        let context = options.start()?;
-        let operation = self.prepare_removal(peer, mode)?;
-        self.execute_removal_in(operation, None, Some(&context))
-            .await
-            .result
+        crate::error::at_entry!("DevicesClient::remove", async move {
+            let context = options.start()?;
+            let mode_context =
+                || crate::error::context!("DevicesClient::remove", Validate, Some("mode"));
+            let operation = self.0.prepare_peer_removal(peer, mode, mode_context())?;
+            self.execute_removal_in(operation, None, Some(&context), mode_context())
+                .await
+                .result
+        })
+        .await
     }
 
     /// Execute a prepared removal with an optional caller-owned durable checkpoint.
@@ -345,12 +393,29 @@ impl crate::devices::DevicesClient<'_> {
     ///
     /// If the DELETE reply is lost, reopen the receipt and inspect the device
     /// before deciding whether any further action is needed.
+    ///
+    /// Inspect the returned result for preflight failures or explicit refusals.
+    /// Preserve [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// if a submitted change could have taken effect.
     pub async fn execute_removal(
         self,
         operation: PreparedControlOperation,
         checkpoint: Option<crate::CheckpointSink<'_>>,
     ) -> ControlOperationResult<DeviceRemoval> {
-        self.execute_removal_in(operation, checkpoint, None).await
+        crate::error::at_entry!("DevicesClient::execute_removal", async move {
+            self.execute_removal_in(
+                operation,
+                checkpoint,
+                None,
+                crate::error::context!(
+                    "DevicesClient::execute_removal",
+                    Validate,
+                    Some("operation")
+                ),
+            )
+            .await
+        })
+        .await
     }
 
     async fn execute_removal_in(
@@ -358,6 +423,7 @@ impl crate::devices::DevicesClient<'_> {
         operation: PreparedControlOperation,
         mut checkpoint: Option<crate::CheckpointSink<'_>>,
         context: Option<&crate::operation_options::OperationContext>,
+        deadline_context: crate::ErrorContext,
     ) -> ControlOperationResult<DeviceRemoval> {
         let started = Instant::now();
         let PreparedControlOperation {
@@ -375,6 +441,7 @@ impl crate::devices::DevicesClient<'_> {
                     &mut checkpoint,
                     started,
                     &mut responses,
+                    deadline_context,
                 );
                 match context {
                     Some(context) => context.wait(context.deadline, "remove peer", removal).await,
@@ -402,11 +469,7 @@ impl crate::devices::DevicesClient<'_> {
             )
         });
         let result = result.map_err(|error| {
-            if (staged
-                || matches!(
-                    error,
-                    Error::Timeout { .. } | Error::OperationWaitCancelled { .. }
-                ))
+            if (staged || matches!(error, Error::Timeout { .. } | Error::Cancelled { .. }))
                 && (delete != ControlSubmission::NotSubmitted || pause_may_have_applied)
                 && !matches!(error, Error::MutationOutcomeUnknown { .. })
             {
@@ -419,16 +482,18 @@ impl crate::devices::DevicesClient<'_> {
     }
 }
 
-fn removal_deadline(timeout: Duration) -> Result<tokio::time::Instant> {
-    tokio::runtime::Handle::try_current().map_err(|_| Error::InvalidConfiguration {
-        reason: "explicit device disconnect/removal requires Tokio",
-    })?;
+fn removal_deadline(
+    timeout: Duration,
+    context: crate::ErrorContext,
+) -> Result<tokio::time::Instant> {
+    crate::error::require_runtime(crate::error::context!(
+        "DevicesClient::execute_removal",
+        Preflight
+    ))?;
     tokio::time::Instant::now()
         .checked_add(timeout)
         .filter(|_| !timeout.is_zero())
-        .ok_or(Error::InvalidConfiguration {
-            reason: "device disconnect/removal deadline must be positive and representable",
-        })
+        .ok_or_else(|| crate::control_operation::invalid_removal_deadline(context))
 }
 
 fn require_removal_time(deadline: Option<tokio::time::Instant>) -> Result<()> {
@@ -441,5 +506,7 @@ fn require_removal_time(deadline: Option<tokio::time::Instant>) -> Result<()> {
 fn removal_timeout() -> Error {
     Error::Timeout {
         operation: EXPLICIT_REMOVAL,
+        source: None,
+        context: crate::error::context!("DevicesClient::execute_removal", Receive),
     }
 }

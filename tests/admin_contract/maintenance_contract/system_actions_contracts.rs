@@ -12,6 +12,7 @@ async fn native_restart_validates_its_receipt_without_relaunch_polling_or_retry(
         serde_json::json!({"ok":"private-other-result","futurePrivate":KEY}),
         serde_json::json!({"ok":false,"futurePrivate":KEY}),
         serde_json::json!({"futurePrivate":KEY}),
+        serde_json::json!(["restarting"]),
         serde_json::Value::Null,
     ] {
         let success = body.get("ok").and_then(serde_json::Value::as_str) == Some("restarting");
@@ -28,7 +29,14 @@ async fn native_restart_validates_its_receipt_without_relaunch_polling_or_retry(
             result?;
         } else {
             let error = result.unwrap_err();
-            assert!(matches!(error, Error::MutationOutcomeUnknown { .. }));
+            assert!(error.is_outcome_unknown());
+            assert!(matches!(
+                error.operation_cause(),
+                Error::InvalidResponse {
+                    issue: verysync_sidecar::operation::ResponseIssue::Decode,
+                    ..
+                }
+            ));
             assert!(!format!("{error:?}").contains(KEY));
         }
         let requests = server.finish().await?;

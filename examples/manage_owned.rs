@@ -40,16 +40,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "Supply one mode, program path, state directory, connection type and address.".into(),
         );
     }
-    let endpoint = match transport.to_str() {
-        Some("http") => {
-            ManagementEndpoint::http(address.to_str().ok_or("HTTP URL must be UTF-8")?)?
+    let target = match transport.to_str() {
+        Some("http") => verysync_sidecar::managed::ManagedBindTarget::LoopbackHttp {
+            endpoint: verysync_sidecar::managed::LoopbackEndpoint::new(ManagementEndpoint::http(
+                address.to_str().ok_or("HTTP URL must be UTF-8")?,
+            )?)?,
+            local_api: verysync_sidecar::managed::HttpLocalApiPolicy::Preserve,
+        },
+        Some("socket") if address == state.join("gui.sock") => {
+            verysync_sidecar::managed::ManagedBindTarget::UnixSocket {
+                local_api: verysync_sidecar::managed::UnixLocalApiPolicy::Preserve,
+            }
         }
-        Some("socket") => ManagementEndpoint::unix_socket(PathBuf::from(address))?,
+        Some("socket") => return Err("Use gui.sock in the selected state directory.".into()),
         _ => return Err("transport must be http or socket".into()),
     };
-    let mut program = LocalProgram::new(program_path)?;
-    if let Ok(hex) = std::env::var("VERYSYNC_EXAMPLE_PROGRAM_SHA256") {
-        if hex.len() != 64 {
+    let mut program = LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(program_path)?);
+    if let Some(hex) = std::env::var_os("VERYSYNC_EXAMPLE_PROGRAM_SHA256") {
+        let hex = hex.to_str().ok_or("The program SHA-256 must be ASCII.")?;
+        if hex.len() != 64 || !hex.is_ascii() {
             return Err("The expected program SHA-256 must have 64 hexadecimal characters.".into());
         }
         let mut digest = [0; 32];
@@ -58,7 +67,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         program = program.expected_sha256(digest);
     }
-    let options = ManagedOptions::new(program, state, endpoint)?;
+    let options = ManagedOptions::new(
+        program,
+        verysync_sidecar::LocalAbsolutePath::parse(state)?,
+        target,
+    )?;
     match mode {
         "owned" | "persistent" => {
             let lifetime = if mode == "persistent" {
@@ -75,7 +88,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(
                     instance
                         .shutdown(verysync_sidecar::OperationOptions::new(
-                            Duration::from_secs(15),
+                            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15))?,
                         ))
                         .await?
                         .original?,

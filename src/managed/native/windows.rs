@@ -189,9 +189,10 @@ fn owner_sid() -> io::Result<String> {
             &mut length,
         );
     }
-    if length == 0 || length > 65536 {
+    if !(size_of::<TOKEN_USER>()..=65536).contains(&(length as usize)) {
         return Err(io::Error::other("invalid token information size"));
     }
+    let capacity = length;
     let mut storage = vec![0usize; (length as usize).div_ceil(size_of::<usize>())];
     // SAFETY: Aligned writable storage covers the requested size; token is live.
     if unsafe {
@@ -205,6 +206,9 @@ fn owner_sid() -> io::Result<String> {
     } == 0
     {
         return Err(io::Error::last_os_error());
+    }
+    if !(size_of::<TOKEN_USER>()..=capacity as usize).contains(&(length as usize)) {
+        return Err(io::Error::other("incomplete token user information"));
     }
     // SAFETY: Successful TokenUser result contains a valid SID within the buffer.
     let sid = unsafe { (*storage.as_ptr().cast::<TOKEN_USER>()).User.Sid };
@@ -326,7 +330,18 @@ fn private_acl(file: &File, directory: bool) -> io::Result<()> {
         }
         // SAFETY: Checked allowed-ACE type and size in a valid OS descriptor.
         let ace = unsafe { &*raw.cast::<ACCESS_ALLOWED_ACE>() };
-        let principal = ptr::from_ref(&ace.SidStart).cast_mut().cast();
+        // Retain the provenance of the complete ACE, including its variable SID.
+        let offset = core::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+        let available = usize::from(header.AceSize) - offset;
+        if available < 8 {
+            return Err(io::Error::other("incomplete state SID header"));
+        }
+        let principal = raw.wrapping_byte_add(offset);
+        // SAFETY: The checked SID header includes the subauthority count at byte one.
+        let count = unsafe { *principal.cast::<u8>().add(1) };
+        if available < 8 + usize::from(count) * size_of::<u32>() {
+            return Err(io::Error::other("incomplete state SID"));
+        }
         // SAFETY: ACE SID validated before comparison to independently owned SIDs.
         if ace.Mask != FILE_ALL_ACCESS || unsafe { IsValidSid(principal) } == 0 {
             return Err(io::Error::other("invalid state ACE"));
@@ -368,21 +383,72 @@ pub(in crate::managed) fn retain_private_directory(path: &Path) -> io::Result<Fi
     Ok(file)
 }
 
-pub(in crate::managed) fn create_directory(path: &Path) -> io::Result<()> {
+fn private_sddl(inheritance: &str) -> io::Result<String> {
     let caller = owner_sid()?;
     let mut sddl = format!("O:{caller}D:P");
     for principal in allowed_principals(&caller) {
         use std::fmt::Write;
-        write!(sddl, "(A;OICI;FA;;;{principal})").expect("writing to a String cannot fail");
+        write!(sddl, "(A;{inheritance};FA;;;{principal})")
+            .expect("writing to a String cannot fail");
     }
-    create_directory_with_sddl(path, &sddl)?;
+    Ok(sddl)
+}
+
+pub(in crate::managed) fn create_directory(path: &Path) -> io::Result<()> {
+    create_directory_with_sddl(path, &private_sddl("OICI")?)?;
     retain_private_directory(path).map(drop)
 }
 
+fn creation_path(path: &Path) -> io::Result<Vec<u16>> {
+    use std::path::{Component, Prefix};
+
+    // Match std's maybe_verbatim threshold, including the terminator. Windows
+    // reserves 12 units of MAX_PATH for a possible child of a new directory.
+    const LEGACY_MAX_PATH: usize = 248;
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains NUL",
+        ));
+    }
+    let mut wide: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    if bytes.is_empty()
+        || bytes.starts_with(br"\\?\")
+        || bytes.starts_with(br"\\.\")
+        || bytes.starts_with(br"\??\")
+        || (wide.len() < LEGACY_MAX_PATH && path.is_absolute())
+    {
+        return Ok(wide);
+    }
+
+    // GetFullPathNameW normalizes separators and dot components without
+    // resolving links. Verbatim names bypass that normalization in CreateFileW.
+    let absolute = std::path::absolute(path)?;
+    wide.clear();
+    let (prefix, skip) = match absolute.components().next() {
+        Some(Component::Prefix(component)) => match component.kind() {
+            Prefix::Disk(_) => (r"\\?\", 0),
+            // Replace the two leading separators, keeping server and share.
+            Prefix::UNC(_, _) => (r"\\?\UNC\", 2),
+            _ => ("", 0),
+        },
+        _ => ("", 0),
+    };
+    wide.extend(prefix.encode_utf16());
+    wide.extend(absolute.as_os_str().encode_wide().skip(skip));
+    wide.push(0);
+    Ok(wide)
+}
+
 #[allow(unsafe_code)]
-fn create_directory_with_sddl(path: &Path, sddl: &str) -> io::Result<()> {
+fn create_with_sddl<T>(
+    path: &Path,
+    sddl: &str,
+    create: impl FnOnce(&[u16], &SECURITY_ATTRIBUTES) -> io::Result<T>,
+) -> io::Result<T> {
     let sddl: Vec<_> = sddl.encode_utf16().chain(Some(0)).collect();
-    let wide: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let wide = creation_path(path)?;
     let mut descriptor = ptr::null_mut();
     // SAFETY: NUL-terminated SDDL, revision 1 and writable output.
     if unsafe {
@@ -402,12 +468,18 @@ fn create_directory_with_sddl(path: &Path, sddl: &str) -> io::Result<()> {
         lpSecurityDescriptor: descriptor,
         bInheritHandle: 0,
     };
-    // SAFETY: Live descriptor and native path. Privacy applies atomically when
-    // creating the directory, before any identity or credential file exists.
-    if unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    create(&wide, &attributes)
+}
+
+#[allow(unsafe_code)]
+fn create_directory_with_sddl(path: &Path, sddl: &str) -> io::Result<()> {
+    create_with_sddl(path, sddl, |wide, attributes| {
+        // SAFETY: The terminated path and descriptor remain live through creation.
+        if unsafe { CreateDirectoryW(wide.as_ptr(), attributes) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    })
 }
 
 fn options() -> OpenOptions {
@@ -419,12 +491,16 @@ fn options() -> OpenOptions {
 }
 
 pub(crate) fn open_private(path: &Path, read_only: bool) -> io::Result<File> {
-    let mut options = options();
-    options.read(true);
-    if !read_only {
-        options.write(true).create(true);
-    }
-    let file = options.open(path)?;
+    let file = if read_only {
+        options().read(true).open(path)?
+    } else {
+        // OPEN_ALWAYS applies the descriptor only when creating a new file.
+        control_with_sddl(
+            path,
+            &private_sddl("")?,
+            windows_sys::Win32::Storage::FileSystem::OPEN_ALWAYS,
+        )?
+    };
     validate_control_file(file)
 }
 
@@ -460,6 +536,9 @@ pub(in crate::managed) fn download_registration_busy(path: &Path, error: &io::Er
     use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
     error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
         && open_existing_private_writable(path).is_ok_and(|file| {
+            if crate::managed::transfer_staging::check_staging_io().is_err() {
+                return false;
+            }
             matches!(
                 crate::internal::fs_safe::LockedFile::exclusive(file),
                 Err(std::fs::TryLockError::WouldBlock)
@@ -496,6 +575,7 @@ pub(in crate::managed) fn remove_download_entry(
     let disposition = FILE_DISPOSITION_INFO_EX {
         Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     };
+    crate::managed::transfer_staging::check_staging_io()?;
     // SAFETY: The verified removal handle and buffer remain live. Windows
     // removes the opened link on close, leaving any published link in place.
     if unsafe {
@@ -519,6 +599,7 @@ pub(in crate::managed) fn remove_download_entry(
             return Err(error);
         }
         let legacy = FILE_DISPOSITION_INFO { DeleteFile: true };
+        crate::managed::transfer_staging::check_staging_io()?;
         // SAFETY: Only the unsupported disposition class changes. The same
         // checked DELETE handle remains open through this call.
         if unsafe {
@@ -536,13 +617,81 @@ pub(in crate::managed) fn remove_download_entry(
     Ok(())
 }
 
+#[allow(unsafe_code)]
+pub(in crate::managed) fn create_direct_output(directory: &File, path: &Path) -> io::Result<File> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, CREATE_NEW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ,
+        FILE_GENERIC_WRITE,
+    };
+
+    let file = create_with_sddl(path, &private_sddl("")?, |wide, attributes| {
+        // SAFETY: The terminated path and protected descriptor outlive CreateFileW.
+        // CREATE_NEW applies the private DACL before the output becomes visible.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
+                FILE_SHARE_READ,
+                attributes,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: CreateFileW returned a live handle whose sole ownership moves to File.
+        Ok(unsafe { File::from_raw_handle(handle) })
+    })?;
+    let validation = file.metadata().and_then(|metadata| {
+        if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected a regular download file",
+            ));
+        }
+        private_acl(&file, false)
+    });
+    if let Err(error) = validation {
+        let _ = remove_download_entry(directory, path, &file);
+        return Err(error);
+    }
+    Ok(file)
+}
+
+#[allow(unsafe_code)]
+fn control_with_sddl(path: &Path, sddl: &str, disposition: u32) -> io::Result<File> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    };
+
+    create_with_sddl(path, sddl, |wide, attributes| {
+        // SAFETY: The terminated path and descriptor remain live through the call.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                attributes,
+                disposition,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: The successful call transfers sole ownership of the handle to File.
+        Ok(unsafe { File::from_raw_handle(handle) })
+    })
+}
+
 pub(crate) fn create_private(path: &Path) -> io::Result<File> {
-    let file = options()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(path)?;
-    validate_control_file(file)
+    use windows_sys::Win32::Storage::FileSystem::CREATE_NEW;
+    validate_control_file(control_with_sddl(path, &private_sddl("")?, CREATE_NEW)?)
 }
 
 pub(in crate::managed) fn protect_generated(path: &Path) -> io::Result<()> {
@@ -676,6 +825,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn creation_paths_preserve_namespaces_and_extend_long_drive_and_unc_names() -> io::Result<()> {
+        let check = |input: &str, expected: &str| -> io::Result<()> {
+            let expected: Vec<_> = expected.encode_utf16().chain(Some(0)).collect();
+            assert_eq!(creation_path(Path::new(input))?, expected);
+            Ok(())
+        };
+        for short in [
+            r"C:\short. ",
+            "C:/short",
+            r"\\server\share\short",
+            "//server/share/short",
+        ] {
+            check(short, short)?;
+        }
+        // The 248-unit threshold includes the terminating NUL.
+        let below = format!(r"C:\{}", "a".repeat(243));
+        check(&below, &below)?;
+        let boundary = format!("{below}b");
+        check(&boundary, &format!(r"\\?\{boundary}"))?;
+
+        let component = "a".repeat(90);
+        let suffix = format!(r"{component}\{component}\{component}.bin");
+        for root in [r"C:\", "C:/", r"\\server\share\", "//server/share/"] {
+            let extended = if root.starts_with("C:") {
+                r"\\?\C:\"
+            } else {
+                r"\\?\UNC\server\share\"
+            };
+            let expected = format!("{extended}{suffix}");
+            check(&format!("{root}{suffix}"), &expected)?;
+            check(
+                &format!("{root}skip/.././/{}", suffix.replace('\\', "/")),
+                &expected,
+            )?;
+            check(&expected, &expected)?;
+        }
+        for prefix in [r"\\.\C:\", r"\??\C:\", r"\\?\C:\", r"\\?\UNC\server\share\"] {
+            let original = format!("{prefix}keep/./{suffix}");
+            check(&original, &original)?;
+        }
+        for input in ["C:\\bad\0name", "\\\\?\\C:\\bad\0name"] {
+            assert_eq!(
+                creation_path(Path::new(input)).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn windows_private_directories_and_controls_reopen_for_the_actual_caller() -> io::Result<()> {
         let caller = owner_sid()?;
         if std::env::var_os("VSS_WINDOWS_REQUIRE_SYSTEM").is_some() {
@@ -706,6 +905,71 @@ mod tests {
             retain_private_directory(&extra).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
+        for parent in [fixture.path(), &path, &extra] {
+            use windows_sys::Win32::Storage::FileSystem::CREATE_NEW;
+            let created = parent.join("created");
+            private_acl(&create_private(&created)?, false)?;
+            let lock = parent.join("lock");
+            let mut file = open_private(&lock, false)?;
+            private_acl(&file, false)?;
+            std::io::Write::write_all(&mut file, content)?;
+            drop(file);
+            private_acl(&open_private(&lock, false)?, false)?;
+            assert_eq!(std::fs::read(&lock)?, content);
+
+            let insecure = parent.join("insecure");
+            let shared = format!("{}(A;;FR;;;WD)", private_sddl("")?);
+            let mut file = control_with_sddl(&insecure, &shared, CREATE_NEW)?;
+            std::io::Write::write_all(&mut file, content)?;
+            drop(file);
+            assert_eq!(
+                create_private(&insecure).unwrap_err().kind(),
+                io::ErrorKind::AlreadyExists
+            );
+            assert_eq!(
+                open_private(&insecure, false).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(
+                open_private(&insecure, true).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(std::fs::read(&insecure)?, content);
+
+            let directory = download_parent(parent)?;
+            let direct = parent.join("direct");
+            let file = create_direct_output(&directory, &direct)?;
+            private_acl(&file, false)?;
+            remove_download_entry(&directory, &direct, &file)?;
+            drop(file);
+            assert!(!direct.try_exists()?);
+        }
+        // Keep the private parent below the legacy limit so only the leaf
+        // requires extended-length handling, even on a short temporary root.
+        let mut parent = path.clone();
+        while parent.as_os_str().encode_wide().count() < 180 {
+            let remaining = 189 - parent.as_os_str().encode_wide().count() - 1;
+            parent.push("p".repeat(remaining.min(100)));
+            create_directory(&parent)?;
+        }
+        let long_direct = parent.join(format!("{}.bin", "f".repeat(100)));
+        assert!(long_direct.as_os_str().encode_wide().count() > 260);
+        assert!(!long_direct
+            .as_os_str()
+            .as_encoded_bytes()
+            .starts_with(br"\\?\"));
+        let directory = download_parent(&parent)?;
+        let file = create_direct_output(&directory, &long_direct)?;
+        private_acl(&file, false)?;
+        assert_eq!(
+            create_direct_output(&directory, &long_direct)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        remove_download_entry(&directory, &long_direct, &file)?;
+        drop(file);
+        assert!(!long_direct.try_exists()?);
         println!(
             "Windows native ACL evidence: caller_is_system={}, expected_principals={}, private state, lease and controls reopened, extra ACL rejected",
             caller == SYSTEM,
@@ -768,22 +1032,24 @@ mod tests {
     }
 }
 
-#[cfg(feature = "download")]
 pub(super) struct PinnedHandle {
+    #[cfg(feature = "download")]
     path: std::path::PathBuf,
+    #[cfg(feature = "download")]
     identity: super::FileIdentity,
     file: std::sync::Arc<std::sync::Mutex<Option<File>>>,
 }
 
-#[cfg(feature = "download")]
 mod preparation {
     use super::*;
+    use crate::internal::limits::MAX_PINNED_HANDLES;
     use crate::managed::native::{preparation::leaf, Directory, FileIdentity};
+    use std::collections::HashMap;
     use std::path::{Component, PathBuf, Prefix, PrefixComponent};
-    use std::sync::{Arc, Mutex, Weak};
-    use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_TRAVERSE,
-    };
+    use std::sync::{Arc, LazyLock, Mutex, Weak};
+    #[cfg(feature = "download")]
+    use windows_sys::Win32::Storage::FileSystem::DELETE;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_TRAVERSE};
 
     fn volume_root(prefix: PrefixComponent<'_>) -> PathBuf {
         let mut current = PathBuf::from(prefix.as_os_str());
@@ -791,11 +1057,13 @@ mod preparation {
         current
     }
 
+    #[cfg(feature = "download")]
     fn open_stage_for_removal(path: &Path) -> io::Result<File> {
         // The source must not move between validation and publication.
         retry_sharing_violation(|| open_for_removal(path, FILE_SHARE_READ))
     }
 
+    #[cfg(feature = "download")]
     fn retry_sharing_violation(open: impl Fn() -> io::Result<File>) -> io::Result<File> {
         let mut attempt = 0;
         loop {
@@ -846,6 +1114,7 @@ mod preparation {
         Ok(())
     }
 
+    #[cfg(feature = "download")]
     // Overlap handles in both directions so delete sharing is never granted.
     // A failed restoration invalidates the directory for every subsequent operation.
     struct RestorePin<'a> {
@@ -855,6 +1124,7 @@ mod preparation {
         error: &'a mut Option<io::Error>,
     }
 
+    #[cfg(feature = "download")]
     impl Drop for RestorePin<'_> {
         fn drop(&mut self) {
             let strict = retry_sharing_violation(|| pin(self.path, 0)).and_then(|file| {
@@ -871,50 +1141,88 @@ mod preparation {
         }
     }
 
+    type Registry = HashMap<FileIdentity, Weak<Mutex<Option<File>>>>;
+
+    fn reserve_pin(
+        pins: &mut Registry,
+        identity: FileIdentity,
+    ) -> io::Result<(Arc<Mutex<Option<File>>>, bool)> {
+        if let Some(shared) = pins.get(&identity).and_then(Weak::upgrade) {
+            return Ok((shared, false));
+        }
+        pins.retain(|_, slot| slot.strong_count() != 0);
+        let watermark = MAX_PINNED_HANDLES / 4;
+        if pins.len() <= watermark && pins.capacity() > MAX_PINNED_HANDLES {
+            pins.shrink_to(watermark);
+        }
+        if pins.len() >= MAX_PINNED_HANDLES {
+            return Err(io::Error::other("directory pin limit reached"));
+        }
+        let slot = Arc::new(Mutex::new(None));
+        pins.insert(identity, Arc::downgrade(&slot));
+        Ok((slot, true))
+    }
+
     impl PinnedHandle {
         fn open(path: &Path) -> io::Result<Self> {
-            // Independent walks of the same path must not install a second strict
-            // pin during publication. Only live walks own the shared handle.
-            type Entry = (PathBuf, Weak<Mutex<Option<File>>>);
-            static PINS: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+            // A write-sharing probe cannot block a concurrent publication.
+            // Deny delete throughout the handoff, including for alternate spellings.
+            let probe = pin_with_share(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE)?;
+            let identity = observed_file_stamp(&probe)?.identity;
+            static PINS: LazyLock<Mutex<Registry>> = LazyLock::new(Mutex::default);
             let mut pins = PINS
                 .lock()
                 .map_err(|_| io::Error::other("directory pin registry poisoned"))?;
-            pins.retain(|(_, slot)| slot.strong_count() != 0);
-            let existing = pins
-                .iter()
-                .find(|(key, _)| key.as_os_str() == path.as_os_str())
-                .and_then(|(_, slot)| slot.upgrade());
-            let (file, identity) = if let Some(shared) = existing {
-                drop(pins);
-                let guard = shared
-                    .lock()
-                    .map_err(|_| io::Error::other("directory pin poisoned"))?;
-                let identity = observed_file_stamp(pinned(&guard)?)?.identity;
-                // Reopen every component to reject reparse points and changed paths.
-                verify_identity(&pin(path, 0)?, identity)?;
-                drop(guard);
-                (shared, identity)
-            } else {
-                // Reserve the slot before opening so other walks wait only on this path.
-                let file = Arc::new(Mutex::new(None));
+            let (file, fresh) = reserve_pin(&mut pins, identity)?;
+            if fresh {
+                // Lock the new slot before exposing it. Never wait on a live slot
+                // while holding the process-wide registry.
                 let mut guard = file
                     .lock()
                     .map_err(|_| io::Error::other("directory pin poisoned"))?;
-                pins.push((path.to_owned(), Arc::downgrade(&file)));
                 drop(pins);
                 let strict = pin(path, 0)?;
-                let identity = observed_file_stamp(&strict)?.identity;
+                verify_identity(&strict, identity)?;
                 *guard = Some(strict);
-                drop(guard);
-                (file, identity)
-            };
+            } else {
+                drop(pins);
+                let guard = file
+                    .lock()
+                    .map_err(|_| io::Error::other("directory pin poisoned"))?;
+                verify_identity(pinned(&guard)?, identity)?;
+            }
             Ok(Self {
+                #[cfg(feature = "download")]
                 path: path.to_owned(),
+                #[cfg(feature = "download")]
                 identity,
                 file,
             })
         }
+    }
+
+    #[test]
+    fn registry_reuses_live_pins_refuses_overflow_and_shrinks() -> io::Result<()> {
+        let identity = |volume| FileIdentity {
+            volume,
+            file: [0; 16],
+        };
+        let mut pins = Registry::new();
+        let mut held = Vec::new();
+        for volume in 0..MAX_PINNED_HANDLES {
+            held.push(reserve_pin(&mut pins, identity(volume as u64))?.0);
+        }
+        let capacity = pins.capacity();
+        assert!(Arc::ptr_eq(
+            &held[0],
+            &reserve_pin(&mut pins, identity(0))?.0
+        ));
+        assert!(reserve_pin(&mut pins, identity(u64::MAX)).is_err());
+        held.clear();
+        let _new = reserve_pin(&mut pins, identity(u64::MAX))?;
+        assert_eq!(pins.len(), 1);
+        assert!(pins.capacity() < capacity);
+        Ok(())
     }
 
     impl Directory {
@@ -941,6 +1249,7 @@ mod preparation {
             Ok(observed_file_stamp(pinned(&guard)?)?.identity)
         }
 
+        #[cfg(feature = "download")]
         fn private_identity(&self, file: &File) -> io::Result<FileIdentity> {
             let identity = observed_file_stamp(file)?.identity;
             verify_identity(&retain_private_directory(&self.path)?, identity)?;
@@ -979,6 +1288,16 @@ mod preparation {
                 _ancestors: ancestors,
             })
         }
+        // Only archive preparation opens untrusted children on Windows.
+        #[cfg(any(test, feature = "download"))]
+        pub(crate) fn open_regular_in(&self, path: &Path) -> io::Result<File> {
+            let _guard = self.lock_pin()?;
+            open_observed_resource(&self.path.join(leaf(path)?), false)
+        }
+    }
+
+    #[cfg(feature = "download")]
+    impl Directory {
         pub(crate) fn check_private(&self) -> io::Result<()> {
             let guard = self.lock_pin()?;
             self.private_identity(pinned(&guard)?).map(drop)
@@ -993,10 +1312,6 @@ mod preparation {
             let directory = Self::walk(&path)?;
             directory.check_private()?;
             Ok(directory)
-        }
-        pub(crate) fn open_regular_in(&self, path: &Path) -> io::Result<File> {
-            let _guard = self.lock_pin()?;
-            open_observed_resource(&self.path.join(leaf(path)?), false)
         }
         pub(crate) fn create_private_file_in(&self, path: &Path) -> io::Result<File> {
             let guard = self.lock_pin()?;
@@ -1076,6 +1391,37 @@ mod preparation {
                 return Err(io::Error::other("published file changed"));
             }
             Ok(())
+        }
+
+        #[allow(unsafe_code)]
+        pub(in crate::managed) fn publish_generation(
+            &self,
+            source: Directory,
+            destination: &Path,
+            moved: &mut bool,
+        ) -> io::Result<()> {
+            use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+
+            let sibling = |path: &Path| -> io::Result<Vec<u16>> {
+                let name = path.strip_prefix(&self.path).map_err(io::Error::other)?;
+                creation_path(&self.path.join(leaf(name)?))
+            };
+            let from = sibling(&source.path)?;
+            let to = sibling(destination)?;
+            let guard = self.lock_pin()?;
+            let identity = self.private_identity(pinned(&guard)?)?;
+            // The verified source keeps the marker nonempty until the move.
+            self.with_publication_pins(guard, identity, &[], || {
+                drop(source);
+                // SAFETY: Both sibling paths are live, terminated UTF-16 buffers.
+                // MoveFileW never replaces a racing destination.
+                if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // Restoration can still fail after the directory has moved.
+                *moved = true;
+                Ok(())
+            })
         }
 
         pub(in crate::managed) fn replace_cache_index(
@@ -1173,6 +1519,7 @@ mod preparation {
         }
     }
 
+    #[cfg(feature = "download")]
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -1386,4 +1733,26 @@ pub(in crate::managed) fn link_download(
     // The private directory and checked non-reparse source are held without
     // delete sharing by the caller. CreateHardLink never replaces an entry.
     std::fs::hard_link(source, destination)
+}
+
+#[allow(unsafe_code)]
+pub(in crate::managed) fn pipe_available(reader: &std::io::PipeReader) -> io::Result<usize> {
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+    let mut available = 0;
+    // SAFETY: The private reader is live and has a single consumer. Only the
+    // byte count is requested, and no buffer or optional output is supplied.
+    if unsafe {
+        PeekNamedPipe(
+            reader.as_raw_handle(),
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            &mut available,
+            ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(available as usize)
 }

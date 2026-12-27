@@ -5,7 +5,7 @@ use verysync_sidecar::{
     admin::GeneralOptionsPatch, devices::CreateDeviceOptions, devices::DeviceAdvancedPatch,
     devices::DeviceCompression, devices::DevicePatch, folders::FolderScanPatch,
     folders::JoinFolderOptions, network::DeviceTransport, network::NetworkPatch, sync::EngineEvent,
-    sync::EventKind, sync::EventOptions, sync::EventStreamItem, *,
+    sync::EventKind, sync::EventStreamItem, sync::EventStreamPolicy, *,
 };
 
 async fn listener(core: &ManagedInstance) -> TestResult<std::net::SocketAddr> {
@@ -65,8 +65,8 @@ fn items(
     folder: &FolderId,
     peer: &DeviceId,
 ) -> TestResult<u64> {
-    assert!(event.cursor.last_id > *last_id);
-    *last_id = event.cursor.last_id;
+    assert!(event.cursor.last_id() > *last_id);
+    *last_id = event.cursor.last_id();
     if event.kind != EventKind::Unknown("RemoteIndexUpdated".into()) {
         return Ok(0);
     }
@@ -91,8 +91,11 @@ async fn native_full_index_upgrade_policy_changes_actual_unchanged_index_resend(
         let base = options(&root.join("a"))?;
         let settings = ManagedOptions::new(
             super::upgrade_source()?,
-            base.state_directory(),
-            base.management_endpoint().clone(),
+            verysync_sidecar::LocalAbsolutePath::parse(base.state_directory()).unwrap(),
+            crate::test_net::managed_bind_target(
+                base.state_directory(),
+                base.management_endpoint(),
+            )?,
         )?
         .version_policy(VersionPolicy::AllowUnverified);
         let mut a = ManagedInstance::start(settings).await?;
@@ -113,7 +116,12 @@ async fn native_full_index_upgrade_policy_changes_actual_unchanged_index_resend(
                                 .overwrite_remote_device_names_on_connect(false)
                                 .disable_system_sleep_on_sync(false),
                         ),
-                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                        verysync_sidecar::OperationOptions::new(
+                            verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(
+                                30,
+                            ))
+                            .unwrap(),
+                        ),
                     )
                     .await?,
             );
@@ -125,7 +133,12 @@ async fn native_full_index_upgrade_policy_changes_actual_unchanged_index_resend(
                         verysync_sidecar::admin::PreferenceChange::Network(
                             &NetworkPatch::default().reconnection_interval_seconds(5),
                         ),
-                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                        verysync_sidecar::OperationOptions::new(
+                            verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(
+                                30,
+                            ))
+                            .unwrap(),
+                        ),
                     )
                     .await?,
             );
@@ -137,7 +150,10 @@ async fn native_full_index_upgrade_policy_changes_actual_unchanged_index_resend(
                     verysync_sidecar::admin::PreferenceChange::General(
                         &GeneralOptionsPatch::default().send_full_index_on_upgrade(selected),
                     ),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap(),
+                    ),
                 )
                 .await?,
         );
@@ -158,7 +174,7 @@ async fn native_full_index_upgrade_policy_changes_actual_unchanged_index_resend(
                             .allowed_transports(vec![DeviceTransport::Tcp])
                             .advanced_configuration(
                                 DeviceAdvancedPatch::default().num_connections(1),
-                            )?,
+                            ),
                     ),
                 )
                 .await?;
@@ -180,12 +196,26 @@ async fn native_full_index_upgrade_policy_changes_actual_unchanged_index_resend(
         let af = a
             .client()
             .folders()
-            .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
+            .join(
+                &JoinFolderOptions::new(
+                    rw,
+                    TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap()),
+                )
+                .paused(true),
+            )
             .await?;
         let bf = b
             .client()
             .folders()
-            .join(&JoinFolderOptions::new(ro, TargetPath::local(&received)).paused(true))
+            .join(
+                &JoinFolderOptions::new(
+                    ro,
+                    TargetPath::local(
+                        verysync_sidecar::LocalAbsolutePath::parse(&received).unwrap(),
+                    ),
+                )
+                .paused(true),
+            )
             .await?;
         for (client, folder) in [
             (a.client(), &af.configuration.id),
@@ -202,12 +232,21 @@ async fn native_full_index_upgrade_policy_changes_actual_unchanged_index_resend(
                 )
                 .await?;
         }
-        let event_options = EventOptions::default()
-            .poll_interval(Duration::from_millis(20))?
+        let event_options = EventStreamPolicy::default()
+            .poll_interval(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_millis(20)).unwrap(),
+            )?
             .queue_capacity(256)?
             .reconnect_attempts(0)?;
-        let mut events = b.client().subscribe_events(event_options.clone()).await?;
-        let mut last_id = events.cursor().last_id;
+        let mut events = b
+            .client()
+            .sync()
+            .subscribe_events(
+                verysync_sidecar::sync::ManagementEventSource::default(),
+                event_options.clone(),
+            )
+            .await?;
+        let mut last_id = events.cursor().last_id();
         a.client()
             .folders()
             .share_with(&af.configuration.id, &bid)
@@ -276,12 +315,21 @@ async fn native_full_index_upgrade_policy_changes_actual_unchanged_index_resend(
             .map(|name| std::fs::read(b.state_directory().join(name)))
             .collect::<std::io::Result<Vec<_>>>()?;
         // A new source-bound head excludes the demonstrated initial full index.
-        let mut events = b.client().subscribe_events(event_options).await?;
-        let receiver_generation = events.cursor().engine_started_at.clone();
-        let mut last_id = events.cursor().last_id;
+        let mut events = b
+            .client()
+            .sync()
+            .subscribe_events(
+                verysync_sidecar::sync::ManagementEventSource::default(),
+                event_options,
+            )
+            .await?;
+        let receiver_generation = events.cursor().engine_started_at().map(str::to_owned);
+        let mut last_id = events.cursor().last_id();
         a.restart(
             Some(base.program().clone()),
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(35)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(35)).unwrap(),
+            ),
         )
         .await?
         .transition
@@ -305,7 +353,7 @@ async fn native_full_index_upgrade_policy_changes_actual_unchanged_index_resend(
                 event = events.next() => {
                     let EventStreamItem::Event(event) = event.ok_or("post-upgrade index stream ended")??
                         else { return Err("post-upgrade index continuity lost".into()); };
-                    assert_eq!(event.cursor.engine_started_at, receiver_generation);
+                    assert_eq!(event.cursor.engine_started_at(), receiver_generation.as_deref());
                     resent_items += items(event, &mut last_id, &bf.configuration.id, &aid)?;
                 }
                 _ = tokio::time::sleep(Duration::from_millis(25)) => {}

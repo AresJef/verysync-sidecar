@@ -52,9 +52,9 @@ pub(super) async fn inspect_admission(
         return Ok(None);
     }
     if result["admitted_bytes"].as_i64() != Some(selected * 1024)
-        || !result["waiting_for_admission_count"]
+        || result["waiting_for_admission_count"]
             .as_u64()
-            .is_some_and(|n| n > 0)
+            .is_none_or(|n| n == 0)
         || result["selected_kib"].as_i64() != Some(selected)
     {
         return Err("invalid strict admission receipt".into());

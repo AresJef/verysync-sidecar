@@ -127,6 +127,10 @@ impl ConcurrentHttpServer {
     }
 
     /// Queue two writes before the current-thread runtime can process either request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if either connection fails or cannot send the request.
     pub async fn queue_duplicate_requests(
         &self,
         port: u16,
@@ -153,6 +157,10 @@ impl ConcurrentHttpServer {
     }
 
     /// Wait for accepted requests to settle.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server stops before acknowledging the drain.
     pub async fn drain(&self) -> Result {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.commands.send(tx).await.map_err(|_| "server stopped")?;
@@ -161,6 +169,10 @@ impl ConcurrentHttpServer {
     }
 
     /// Surface a failed handler while a scenario is still awaiting its operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the worker was already joined, failed to join or reported a handler error.
     pub async fn stopped(&mut self) -> Result<usize> {
         self.owner
             .join_next()
@@ -169,6 +181,10 @@ impl ConcurrentHttpServer {
     }
 
     /// Stop accepting and return the completed request count.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the worker was already joined, failed to join or reported a handler error.
     pub async fn finish(self) -> Result<usize> {
         let Self {
             commands,
@@ -184,6 +200,10 @@ impl ConcurrentHttpServer {
 }
 
 /// Accept only expected disconnects on cancellable replies.
+///
+/// # Errors
+///
+/// Returns an error if the write fails for a reason other than a client disconnect.
 pub fn cancellable(result: io::Result<()>) -> io::Result<()> {
     match result {
         Err(e) if http_wire::net::is_client_disconnect(&e) => Ok(()),

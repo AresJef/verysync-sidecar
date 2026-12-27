@@ -84,7 +84,7 @@ async fn recovery_guards_modes_and_marker_body_failure_is_not_success() -> TestR
             .folders()
             .request_override_remote_changes(&folder)
             .await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::PreconditionFailed { .. })
     ));
     client
         .folders()
@@ -109,8 +109,8 @@ async fn recovery_guards_modes_and_marker_body_failure_is_not_success() -> TestR
 async fn selective_browse_presence_flags_opaque_cursor_and_destructive_intent_are_exact(
 ) -> TestResult {
     use verysync_sidecar::{
-        folders::SelectiveAction, folders::SelectiveBrowseOptions, folders::SelectiveScope,
-        folders::SelectiveSearchOptions, FolderId, PathStyle, TargetPath,
+        folders::FolderScope, folders::SelectiveAction, folders::SelectiveBrowseOptions,
+        folders::SelectiveSearchOptions, FolderId,
     };
     let folder =
         serde_json::json!({"id":"scope ?%","label":"synthetic","path":"/synthetic","paused":false});
@@ -134,11 +134,12 @@ async fn selective_browse_presence_flags_opaque_cursor_and_destructive_intent_ar
         .folders()
         .browse_selective(
             &folder,
-            &SelectiveBrowseOptions::new(SelectiveScope::FolderRoot).levels(2),
+            &SelectiveBrowseOptions::new(FolderScope::Root).levels(2),
         )
         .await?;
     assert_eq!(tree.entries.len(), 1);
-    let options = SelectiveSearchOptions::new(format!("needle {KEY}"))?.limit(1);
+    let options = SelectiveSearchOptions::new(format!("needle {KEY}"))?
+        .limit(verysync_sidecar::PageSize::new(1).unwrap());
     let first = client.folders().search_selective(&folder, &options).await?;
     let error = client
         .folders()
@@ -147,7 +148,8 @@ async fn selective_browse_presence_flags_opaque_cursor_and_destructive_intent_ar
         .unwrap_err();
     assert!(matches!(error, Error::InvalidResponse { .. }));
     assert!(!format!("{error:?} {error}").contains(KEY));
-    let target = SelectiveScope::Path(TargetPath::remote(PathStyle::Unix, "nested/二 ?%.bin")?);
+    let target =
+        FolderScope::Subpath(verysync_sidecar::RelativeSubpath::parse("nested/二 ?%.bin").unwrap());
     let error = client
         .folders()
         .request_selection(&folder, &target, SelectiveAction::RemoveFromAll)
@@ -158,16 +160,12 @@ async fn selective_browse_presence_flags_opaque_cursor_and_destructive_intent_ar
         .folders()
         .browse_selective(
             &folder,
-            &SelectiveBrowseOptions::new(SelectiveScope::FolderRoot).directories_only(true),
+            &SelectiveBrowseOptions::new(FolderScope::Root).directories_only(true),
         )
         .await?;
-    for options in [
-        SelectiveBrowseOptions::new(SelectiveScope::FolderRoot).levels(0),
-        SelectiveBrowseOptions::new(SelectiveScope::Path(TargetPath::remote(
-            PathStyle::Unix,
-            "../escape",
-        )?)),
-    ] {
+    assert!(verysync_sidecar::RelativeSubpath::parse("../escape").is_err());
+    {
+        let options = SelectiveBrowseOptions::new(FolderScope::Root).levels(0);
         assert!(client
             .folders()
             .browse_selective(&folder, &options)
@@ -211,8 +209,7 @@ async fn selective_browse_presence_flags_opaque_cursor_and_destructive_intent_ar
 async fn scheduling_partial_bandwidth_and_priority_scope_preserve_protocol_and_failures(
 ) -> TestResult {
     use verysync_sidecar::{
-        folders::BandwidthPatch, folders::FolderPullOrder, sync::ListPage, FolderId, PathStyle,
-        TargetPath,
+        folders::BandwidthPatch, folders::FolderPullOrder, sync::ListPage, FolderId,
     };
     let folder = serde_json::json!({"id":"scope /?%","label":"synthetic","path":"/synthetic","paused":false,"order":"alphabetic","secret":KEY});
     let options = serde_json::json!({"maxSendKbps":0,"maxRecvKbps":0,"limitBandwidthInLan":false,"secret":KEY});
@@ -240,9 +237,15 @@ Reply::json(serde_json::json!({"queued":[]}))]);replies}).await?;
         .admin()
         .change_preferences(
             verysync_sidecar::admin::PreferenceChange::Bandwidth(
-                &BandwidthPatch::default().max_send_kib_per_second(64),
+                &BandwidthPatch::default().max_send_kib_per_second(
+                    verysync_sidecar::RateLimitKibPerSecond::Limited(
+                        std::num::NonZeroU32::new(64).unwrap(),
+                    ),
+                ),
             ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?;
     assert!(matches!(result.original, Ok(Some(_))));
@@ -273,18 +276,25 @@ Reply::json(serde_json::json!({"queued":[]}))]);replies}).await?;
         .is_err());
     for patch in [
         BandwidthPatch::default(),
-        BandwidthPatch::default().max_receive_kib_per_second(u32::MAX),
+        BandwidthPatch::default().max_receive_kib_per_second(
+            verysync_sidecar::RateLimitKibPerSecond::Limited(
+                std::num::NonZeroU32::new(u32::MAX).unwrap(),
+            ),
+        ),
     ] {
         assert!(client
             .admin()
             .change_preferences(
                 verysync_sidecar::admin::PreferenceChange::Bandwidth(&patch),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap()
+                )
             )
             .await
             .is_err());
     }
-    let file = TargetPath::remote(PathStyle::Unix, "last ?%.bin")?;
+    let file = verysync_sidecar::RelativeSubpath::parse("last ?%.bin")?;
     let page = ListPage::new(2, 3)?;
     let need = client
         .folders()
@@ -327,7 +337,7 @@ Reply::json(serde_json::json!({"queued":[]}))]);replies}).await?;
 #[tokio::test]
 async fn priority_refuses_paused_or_changed_targets_and_device_rates_do_not_overflow() -> TestResult
 {
-    use verysync_sidecar::{devices::DevicePatch, sync::ListPage, DeviceId, FolderId, TargetPath};
+    use verysync_sidecar::{devices::DevicePatch, sync::ListPage, DeviceId, FolderId};
     let remote = "BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB";
     let server=ScriptedServer::start(vec![
         linux_version(),identity(),
@@ -335,7 +345,7 @@ async fn priority_refuses_paused_or_changed_targets_and_device_rates_do_not_over
         Reply::json(serde_json::json!({"myID":remote})),
     ]).await?;
     let client = Client::connect(server.options()?).await?;
-    let file = TargetPath::remote(verysync_sidecar::PathStyle::Unix, "relative.bin")?;
+    let file = verysync_sidecar::RelativeSubpath::parse("relative.bin")?;
     let folder = FolderId::parse("scope")?;
     let page = ListPage::new(1, 10)?;
     assert!(matches!(
@@ -350,7 +360,11 @@ async fn priority_refuses_paused_or_changed_targets_and_device_rates_do_not_over
         .devices()
         .update(
             &DeviceId::parse(remote)?,
-            &DevicePatch::default().max_send_kib_per_second(u32::MAX)
+            &DevicePatch::default().max_send_kib_per_second(
+                verysync_sidecar::RateLimitKibPerSecond::Limited(
+                    std::num::NonZeroU32::new(u32::MAX).unwrap()
+                )
+            )
         )
         .await
         .is_err());
@@ -387,7 +401,7 @@ async fn ignore_http_success_parse_rejection_is_typed_and_get_preserves_stored_e
         .await
         .unwrap_err();
     assert!(!format!("{error:?} {error}").contains(KEY));
-    let Error::IgnorePatternsRejected { snapshot } = error else {
+    let Error::IgnorePatternsRejected { snapshot, .. } = error else {
         return Err("expected parse rejection".into());
     };
     assert_eq!(snapshot.patterns.as_deref(), Some(rules.patterns()));
@@ -480,14 +494,16 @@ async fn scan_scopes_encode_repeated_subpaths_and_refuse_invalid_or_changed_targ
     ] {
         assert!(matches!(
             client.sync().request_scan_subpaths(&folder, &paths).await,
-            Err(Error::InvalidPath { .. })
+            Err(Error::InvalidInput { .. })
         ));
     }
     for patch in [
         FolderScanPatch::default(),
         FolderScanPatch::default().watcher_delay_seconds(f64::NAN),
         FolderScanPatch::default().watcher_delay_seconds(-1.0),
-        FolderScanPatch::default().progress_interval_seconds(-2),
+        FolderScanPatch::default().progress_interval_seconds(
+            verysync_sidecar::folders::ScanProgressInterval::Seconds(std::num::NonZeroU32::MAX),
+        ),
         FolderScanPatch::default().rescan_interval_seconds(u32::MAX),
     ] {
         assert!(matches!(
@@ -495,7 +511,7 @@ async fn scan_scopes_encode_repeated_subpaths_and_refuse_invalid_or_changed_targ
                 .sync()
                 .update_scan_configuration(&folder, &patch)
                 .await,
-            Err(Error::InvalidConfiguration { .. })
+            Err(Error::InvalidInput { .. })
         ));
     }
     assert!(client
@@ -620,7 +636,7 @@ async fn scan_remote_windows_scope_uses_target_syntax_without_host_rewriting() -
                 .sync()
                 .request_scan_subpaths(&folder, &[TargetPath::remote(PathStyle::Windows, path)?])
                 .await,
-            Err(Error::InvalidPath { .. })
+            Err(Error::InvalidInput { .. })
         ));
     }
     client

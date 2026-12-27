@@ -21,7 +21,16 @@ class FastChecks(unittest.TestCase):
             fast.guards()
         scripts = [call.args[0][3].name for call in run.call_args_list]
         self.assertEqual(scripts[0], "check-test-hygiene.py")
-        self.assertCountEqual(scripts[1:], ["check-test-inventory.py", "check-repo-hygiene.py", "run-python-tests.py"])
+        self.assertCountEqual(scripts[1:], ["check-test-inventory.py", "check-repo-hygiene.py", "run-python-tests.py",
+                                            "check-public-inputs.py", "check-error-contracts.py"])
+
+    def test_guards_share_one_index_and_require_error_docs_by_default(self):
+        with patch.object(fast.subprocess, "run") as run:
+            fast.guards()
+        commands = {call.args[0][3].name: call.args[0] for call in run.call_args_list}
+        export = commands["check-public-inputs.py"]
+        contracts = commands["check-error-contracts.py"]
+        self.assertEqual(contracts[4:], ["--index", export[export.index("--export-index") + 1]])
 
     def test_host_dispatch_is_explicit_and_runs_once(self):
         archive = Path("..") / "published.crate"
@@ -81,6 +90,16 @@ class FastChecks(unittest.TestCase):
                 fast.main()
             result.returncode = 7
             self.assertEqual(fast.main(), 7)
+
+    def test_required_case_in_multi_target_suite(self):
+        argv = ["fast", "cargo", "--expect-test", "validation", "--", "cargo", "test", "--lib", "--test", "input"]
+        result = subprocess.CompletedProcess([], 0, stdout=log(["library"]) + log(["validation"]))
+        with patch.object(fast.sys, "argv", argv), patch.object(fast.sys, "stdout", io.StringIO()), \
+                patch.object(fast.subprocess, "run", return_value=result):
+            self.assertEqual(fast.main(), 0)
+            result.stdout = log(["library"]) + log(["different"])
+            with self.assertRaisesRegex(ValueError, "validation"):
+                fast.main()
 
     def test_local_runs_clear_fixture_and_package_inputs(self):
         keys = {

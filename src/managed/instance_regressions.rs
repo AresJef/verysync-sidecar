@@ -13,7 +13,7 @@ fn source(binary_variable: &str, sha_variable: &str) -> TestResult<LocalProgram>
     let digest = std::env::var(sha_variable)?;
     let sha = crate::internal::hex_digest::decode_fixed(&digest)
         .ok_or("an explicit test program SHA-256 is required")?;
-    Ok(LocalProgram::new(program)?.expected_sha256(sha))
+    Ok(LocalProgram::new(crate::LocalAbsolutePath::parse(program)?).expected_sha256(sha))
 }
 
 fn baseline() -> TestResult<LocalProgram> {
@@ -29,7 +29,14 @@ fn endpoint(listener: &TcpListener) -> TestResult<ManagementEndpoint> {
 
 fn settings(program: LocalProgram, state: &Path) -> TestResult<ManagedOptions> {
     let socket = crate::internal::test_net::bind_loopback_excluding_default()?;
-    Ok(ManagedOptions::new(program, state, endpoint(&socket)?)?)
+    Ok(ManagedOptions::new(
+        program,
+        crate::LocalAbsolutePath::parse(state)?,
+        crate::managed::ManagedBindTarget::LoopbackHttp {
+            endpoint: crate::managed::LoopbackEndpoint::new(endpoint(&socket)?)?,
+            local_api: crate::managed::HttpLocalApiPolicy::Preserve,
+        },
+    )?)
 }
 
 async fn next_exit(mut receiver: watch::Receiver<Option<ManagedExit>>) -> TestResult<ManagedExit> {
@@ -66,8 +73,9 @@ async fn deep_repair_queued_shutdown_never_dispatches_to_the_replacement() -> Te
     let queued_client = first.client().clone();
     let gate = queued_client.test_hold_write_gate().await;
     let exit = first.exit.clone();
-    let mut queued =
-        std::pin::pin!(first.shutdown(crate::OperationOptions::new(Duration::from_secs(45))));
+    let mut queued = std::pin::pin!(first.shutdown(crate::OperationOptions::new(
+        crate::NonZeroTimeout::new(Duration::from_secs(45)).unwrap()
+    )));
     pending_once(queued.as_mut()).await;
     direct.admin().request_shutdown().await?;
     let old = next_exit(exit).await?;
@@ -83,10 +91,12 @@ async fn deep_repair_queued_shutdown_never_dispatches_to_the_replacement() -> Te
     assert_eq!(queued_client.test_shutdown_calls(), 0);
     next.client().system_status().await?;
     assert_eq!(
-        next.shutdown(crate::OperationOptions::new(Duration::from_secs(10)))
-            .await?
-            .original?
-            .code,
+        next.shutdown(crate::OperationOptions::new(
+            crate::NonZeroTimeout::new(Duration::from_secs(10)).unwrap()
+        ))
+        .await?
+        .original?
+        .code,
         Some(0)
     );
     assert_eq!(next.client().test_shutdown_calls(), 1);
@@ -102,7 +112,9 @@ async fn deep_repair_force_wait_distinguishes_normal_forced_and_missing() -> Tes
     let settings = settings(baseline()?, &path)?;
     let mut instance = ManagedInstance::start(settings.clone()).await?;
     let normal = instance
-        .shutdown(crate::OperationOptions::new(Duration::from_secs(10)))
+        .shutdown(crate::OperationOptions::new(
+            crate::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+        ))
         .await?
         .original?;
     let (send, closing) = mpsc::channel();
@@ -111,7 +123,7 @@ async fn deep_repair_force_wait_distinguishes_normal_forced_and_missing() -> Tes
     let (report, observed) = watch::channel(None);
     instance.exit = observed;
     {
-        let mut wait = std::pin::pin!(instance.force_stop(Duration::from_secs(5)));
+        let mut wait = std::pin::pin!(instance.force_stop(crate::NonZeroTimeout::from_secs(5)?));
         pending_once(wait.as_mut()).await;
         report.send(Some(normal.clone()))?;
         assert_eq!(wait.await?, normal);
@@ -121,13 +133,18 @@ async fn deep_repair_force_wait_distinguishes_normal_forced_and_missing() -> Tes
     instance.exit = observed;
     drop(missing);
     assert!(matches!(
-        instance.force_stop(Duration::from_secs(5)).await,
+        instance
+            .force_stop(crate::NonZeroTimeout::from_secs(5)?)
+            .await,
         Err(Error::ManagedFailure {
-            reason: "owner ended without an exit report"
+            reason: "owner ended without an exit report",
+            ..
         })
     ));
     let mut next = ManagedInstance::start(settings).await?;
-    let forced = next.force_stop(Duration::from_secs(10)).await?;
+    let forced = next
+        .force_stop(crate::NonZeroTimeout::from_secs(10)?)
+        .await?;
     assert!(forced.forced && forced.tree_stopped && forced.state_released);
     assert_eq!(next.client().test_shutdown_calls(), 0);
     println!("force-stop evidence: normal-report race distinguished from missing report and actual forced exit, no API posts");
@@ -136,23 +153,30 @@ async fn deep_repair_force_wait_distinguishes_normal_forced_and_missing() -> Tes
 
 async fn rejects_stale_owner(old: &mut ManagedInstance, destination: &Path) -> TestResult {
     let refused = old
-        .backup_state(StateBackupOptions::new(destination)?)
+        .backup_state(StateBackupOptions::new(crate::LocalAbsolutePath::parse(
+            destination,
+        )?)?)
         .await;
     assert!(
         matches!(
             refused,
-            Err(Error::StateBackupRejected {
-                reason: "state no longer matches this normally stopped owner and program"
+            Err(Error::InvalidArtifact {
+                reason: "state no longer matches this normally stopped owner and program",
+                ..
             })
         ),
         "{refused:?}"
     );
     assert!(!destination.exists());
     assert!(matches!(
-        old.run_database_command(DatabaseCommand::Statistics, Duration::from_secs(5))
-            .await,
+        old.run_database_command(
+            DatabaseCommand::Statistics,
+            crate::NonZeroTimeout::from_secs(5)?
+        )
+        .await,
         Err(Error::ManagedFailure {
-            reason: "private state does not match this stopped owner and program"
+            reason: "private state does not match this stopped owner and program",
+            ..
         })
     ));
     Ok(())
@@ -175,10 +199,12 @@ async fn deep_repair_stopped_provenance_tracks_the_new_program_and_failed_run() 
     let sample = b"synthetic stopped-generation sample";
     std::fs::write(state.join("sample.bin"), sample)?;
     assert_eq!(
-        old.shutdown(crate::OperationOptions::new(Duration::from_secs(10)))
-            .await?
-            .original?
-            .code,
+        old.shutdown(crate::OperationOptions::new(
+            crate::NonZeroTimeout::new(Duration::from_secs(10)).unwrap()
+        ))
+        .await?
+        .original?
+        .code,
         Some(0)
     );
     // The only layout change is our run record. Restore the old layout
@@ -189,7 +215,9 @@ async fn deep_repair_stopped_provenance_tracks_the_new_program_and_failed_run() 
     assert_ne!(current.program_info().sha256, previous);
     assert_eq!(
         current
-            .shutdown(crate::OperationOptions::new(Duration::from_secs(10)))
+            .shutdown(crate::OperationOptions::new(
+                crate::NonZeroTimeout::new(Duration::from_secs(10)).unwrap()
+            ))
             .await?
             .original?
             .code,
@@ -199,12 +227,14 @@ async fn deep_repair_stopped_provenance_tracks_the_new_program_and_failed_run() 
     for n in 1..=2 {
         let target = fixture.path().join(format!("snapshot-{n}"));
         let backup = current
-            .backup_state(StateBackupOptions::new(&target)?)
+            .backup_state(StateBackupOptions::new(crate::LocalAbsolutePath::parse(
+                &target,
+            )?)?)
             .await?;
         let opened = StateBackup::open(
-            &target,
+            crate::LocalAbsolutePath::parse(&target)?,
             backup.info().manifest_sha256,
-            Duration::from_secs(10),
+            crate::NonZeroTimeout::from_secs(10)?,
         )
         .await?;
         assert_eq!(
@@ -221,7 +251,10 @@ async fn deep_repair_stopped_provenance_tracks_the_new_program_and_failed_run() 
         );
         let restored = fixture.path().join(format!("restored-{n}"));
         opened
-            .restore_to(&restored, Duration::from_secs(10))
+            .restore_to(
+                crate::LocalAbsolutePath::parse(&restored)?,
+                crate::NonZeroTimeout::from_secs(10)?,
+            )
             .await?;
         assert_eq!(std::fs::read(restored.join("sample.bin"))?, sample);
     }
@@ -230,19 +263,28 @@ async fn deep_repair_stopped_provenance_tracks_the_new_program_and_failed_run() 
         ManagedInstance::start(settings(bad, &state)?)
             .await
             .map_err(Error::from),
-        Err(Error::ProgramRejected { .. })
+        Err(Error::InvalidArtifact { .. })
     ));
     rejects_stale_owner(&mut current, &fixture.path().join("rejected-after-failure")).await?;
     let mut entered = ManagedInstance::start(settings(program, &state)?).await?;
-    assert!(entered.force_stop(Duration::from_secs(10)).await?.forced);
+    assert!(
+        entered
+            .force_stop(crate::NonZeroTimeout::from_secs(10)?)
+            .await?
+            .forced
+    );
     let destination = fixture.path().join("rejected-after-force");
     assert!(current
-        .backup_state(StateBackupOptions::new(&destination)?)
+        .backup_state(StateBackupOptions::new(crate::LocalAbsolutePath::parse(
+            &destination
+        )?)?)
         .await
         .is_err());
     assert!(!destination.exists());
     assert!(entered
-        .backup_state(StateBackupOptions::new(&destination)?)
+        .backup_state(StateBackupOptions::new(crate::LocalAbsolutePath::parse(
+            &destination
+        )?)?)
         .await
         .is_err());
     assert!(!destination.exists());
@@ -261,15 +303,24 @@ async fn deep_repair_cancelled_preparation_never_recertifies_the_previous_owner(
     let program = baseline()?;
     let mut first = ManagedInstance::start(settings(program.clone(), &path)?).await?;
     let exit = first
-        .shutdown(crate::OperationOptions::new(Duration::from_secs(10)))
+        .shutdown(crate::OperationOptions::new(
+            crate::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+        ))
         .await?
         .original?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced);
     let generation_file = path.join(GENERATION);
     let before = std::fs::read(&generation_file)?;
     let blocked = crate::internal::test_net::bind_loopback_excluding_default()?;
-    let options = ManagedOptions::new(program, &path, endpoint(&blocked)?)?
-        .startup_timeout(Duration::from_secs(30))?;
+    let options = ManagedOptions::new(
+        program,
+        crate::LocalAbsolutePath::parse(&path)?,
+        crate::managed::ManagedBindTarget::LoopbackHttp {
+            endpoint: crate::managed::LoopbackEndpoint::new(endpoint(&blocked)?)?,
+            local_api: crate::managed::HttpLocalApiPolicy::Preserve,
+        },
+    )?
+    .startup_timeout(crate::NonZeroTimeout::from_secs(30)?);
     let attempt = tokio::spawn(ManagedInstance::start(options));
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
@@ -314,13 +365,17 @@ async fn deep_repair_pipe_is_refused_before_start_and_lease_can_be_reacquired() 
         .status()?
         .success());
     let state = fixture.path().join("state");
-    let wrong =
-        settings(LocalProgram::new(&pipe)?, &state)?.startup_timeout(Duration::from_secs(4))?;
+    let wrong = settings(
+        LocalProgram::new(crate::LocalAbsolutePath::parse(&pipe)?),
+        &state,
+    )?
+    .startup_timeout(crate::NonZeroTimeout::from_secs(4)?);
     let started = Instant::now();
     assert!(matches!(
         ManagedInstance::start(wrong).await.map_err(Error::from),
-        Err(Error::ProgramRejected {
-            reason: "executable must be a regular file"
+        Err(Error::InvalidArtifact {
+            reason: "executable must be a regular file",
+            ..
         })
     ));
     assert!(started.elapsed() < Duration::from_secs(4));
@@ -329,7 +384,9 @@ async fn deep_repair_pipe_is_refused_before_start_and_lease_can_be_reacquired() 
     let mut core = ManagedInstance::start(settings(baseline()?, &state)?).await?;
     core.client().system_status().await?;
     let exit = core
-        .shutdown(crate::OperationOptions::new(Duration::from_secs(10)))
+        .shutdown(crate::OperationOptions::new(
+            crate::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+        ))
         .await?
         .original?;
     assert!(exit.tree_stopped && exit.state_released && exit.code == Some(0));
@@ -373,15 +430,19 @@ async fn deep_repair_macos_state_and_backup_refuse_inherited_read_grants() -> Te
     let sample = b"synthetic file with a private fingerprint";
     std::fs::write(state.join("sample.bin"), sample)?;
     assert_eq!(
-        core.shutdown(crate::OperationOptions::new(Duration::from_secs(10)))
-            .await?
-            .original?
-            .code,
+        core.shutdown(crate::OperationOptions::new(
+            crate::NonZeroTimeout::new(Duration::from_secs(10)).unwrap()
+        ))
+        .await?
+        .original?
+        .code,
         Some(0)
     );
     let rejected_backup = parent.join("backup");
     let error = core
-        .backup_state(StateBackupOptions::new(&rejected_backup)?)
+        .backup_state(StateBackupOptions::new(crate::LocalAbsolutePath::parse(
+            &rejected_backup,
+        )?)?)
         .await
         .unwrap_err();
     let Error::LocalIo { source, .. } = &error else {
@@ -401,10 +462,17 @@ async fn deep_repair_macos_state_and_backup_refuse_inherited_read_grants() -> Te
     };
     let clean_backup = fixture.path().join("private-backup");
     let backed_up = core
-        .backup_state(StateBackupOptions::new(&clean_backup)?)
+        .backup_state(StateBackupOptions::new(crate::LocalAbsolutePath::parse(
+            &clean_backup,
+        )?)?)
         .await?;
     let manifest = backed_up.info().manifest_sha256;
-    let reopened = StateBackup::open(&clean_backup, manifest, Duration::from_secs(10)).await?;
+    let reopened = StateBackup::open(
+        crate::LocalAbsolutePath::parse(&clean_backup)?,
+        manifest,
+        crate::NonZeroTimeout::from_secs(10)?,
+    )
+    .await?;
     let expected_sample = Sha256::digest(sample);
     assert_eq!(
         Sha256::digest(std::fs::read(clean_backup.join("data").join("sample.bin"))?),
@@ -412,7 +480,10 @@ async fn deep_repair_macos_state_and_backup_refuse_inherited_read_grants() -> Te
     );
     let restored = fixture.path().join("restored");
     reopened
-        .restore_to(&restored, Duration::from_secs(10))
+        .restore_to(
+            crate::LocalAbsolutePath::parse(&restored)?,
+            crate::NonZeroTimeout::from_secs(10)?,
+        )
         .await?;
     assert_eq!(
         Sha256::digest(std::fs::read(restored.join("sample.bin"))?),

@@ -13,6 +13,7 @@ use std::{
 fn unknown() -> Error {
     Error::ManagedFailure {
         reason: "app settings are not a known library-generated file; they were not replaced",
+        context: crate::error::context!("ManagedInstance::start", Dispatch),
     }
 }
 

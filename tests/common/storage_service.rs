@@ -10,15 +10,62 @@ use std::{
     process::Command,
     time::Duration,
 };
-use verysync_sidecar::{sync::StorageEndpoint, sync::StorageProtocol};
+use verysync_sidecar::sync::{
+    NativeTimeoutOverride, StorageBackend, StorageProtocol, StorageRemoteUri, StorageTarget,
+};
+
+pub fn remote_target(protocol: StorageProtocol, address: &str) -> TestResult<StorageTarget> {
+    let uri = StorageRemoteUri::parse(protocol, address)?;
+    let backend = match protocol {
+        StorageProtocol::Ftp => StorageBackend::Ftp(uri),
+        StorageProtocol::Sftp => StorageBackend::Sftp {
+            uri,
+            key: None,
+            channels: None,
+            compression: None,
+            insecure_tls: Some(true),
+        },
+        StorageProtocol::WebDav => StorageBackend::WebDav {
+            uri,
+            insecure_tls: None,
+        },
+        StorageProtocol::Smb => StorageBackend::Smb {
+            uri,
+            guest: None,
+            domain: None,
+        },
+    };
+    Ok(StorageTarget::new(
+        backend,
+        1,
+        NativeTimeoutOverride::Seconds(std::num::NonZeroU16::new(6).unwrap()),
+    )?)
+}
+
+// Exercise the same snapshot admission as a caller editing a native readback.
+pub fn configured_target(
+    endpoint: &verysync_sidecar::sync::StorageEndpoint,
+    settings: serde_json::Value,
+) -> TestResult<StorageTarget> {
+    let mut value = serde_json::to_value(endpoint)?;
+    value
+        .as_object_mut()
+        .ok_or("expected endpoint")?
+        .extend(settings.as_object().ok_or("expected settings")?.clone());
+    let snapshot = serde_json::from_value(value)?;
+    Ok(StorageTarget::from_snapshot(
+        &snapshot,
+        verysync_sidecar::PathStyle::Unix,
+    )?)
+}
 
 pub struct Service {
     child: PrivateServiceProcess,
     pub ca_cert: Option<std::path::PathBuf>,
     pub ca_sha256: Option<String>,
     pub leaf_sha256: Option<String>,
-    pub endpoint: StorageEndpoint,
-    pub bad_endpoint: StorageEndpoint,
+    pub endpoint: StorageTarget,
+    pub bad_endpoint: StorageTarget,
     pub share: PathBuf,
     #[allow(dead_code)] // Only the opt-in archive target reads peer observations.
     pub observation_log: PathBuf,
@@ -170,7 +217,7 @@ impl Service {
             StorageProtocol::Smb => "smb",
             StorageProtocol::WebDav => "webdav",
         };
-        let placeholder = StorageEndpoint::remote(
+        let placeholder = remote_target(
             protocol,
             &format!(
                 "{}://127.0.0.1/",
@@ -269,30 +316,26 @@ impl Service {
             "/"
         };
         let host = if private { "localhost" } else { "127.0.0.1" };
-        let endpoint =
-            StorageEndpoint::remote(protocol, &format!("{scheme}://{host}:{port}{path}"))?
-                .connection_timeout_seconds(6);
-        let endpoint = if protocol == StorageProtocol::Sftp {
-            endpoint.insecure_tls(true)?
-        } else {
-            endpoint
-        };
+        let endpoint = remote_target(protocol, &format!("{scheme}://{host}:{port}{path}"))?;
         service.endpoint = if ftp_mode == FtpPeerMode::Anonymous {
             endpoint
                 .clone()
                 .credentials("anonymous", "anonymous@synthetic.invalid")?
         } else if smb_auth == Some("guest") {
-            endpoint.clone().smb_guest(true)?
+            configured_target(endpoint.endpoint(), serde_json::json!({"guest":true}))?
         } else {
-            let endpoint = endpoint.clone().credentials(user.clone(), password)?;
+            let endpoint = endpoint.clone().credentials(&user, &password)?;
             if smb_auth == Some("domain") {
-                endpoint.smb_domain("VS-SYNTHETIC")?
+                configured_target(
+                    endpoint.endpoint(),
+                    serde_json::json!({"domain":"VS-SYNTHETIC"}),
+                )?
             } else {
                 endpoint
             }
         };
         service.bad_endpoint =
-            endpoint.credentials(user, "deliberately-incorrect-synthetic-password")?;
+            endpoint.credentials(&user, "deliberately-incorrect-synthetic-password")?;
         Ok(service)
     }
     pub fn stop(&mut self) -> TestResult<()> {

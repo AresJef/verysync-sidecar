@@ -145,7 +145,7 @@ pub struct FolderAdvancedPatch {
     #[serde(rename = "pullerDelayS", skip_serializing_if = "Option::is_none")]
     puller_delay_seconds: Option<u32>,
     #[serde(rename = "maxConflicts", skip_serializing_if = "Option::is_none")]
-    max_conflicts: Option<i32>,
+    max_conflicts: Option<ConflictCopyLimit>,
     #[serde(rename = "disableSparseFiles", skip_serializing_if = "Option::is_none")]
     disable_sparse_files: Option<bool>,
     #[serde(
@@ -254,8 +254,8 @@ impl FolderAdvancedPatch {
         self.puller_delay_seconds = Some(value);
         self
     }
-    /// Retained conflict-copy limit; minus one requests no numeric limit.
-    pub fn max_conflicts(mut self, value: i32) -> Self {
+    /// Select how many conflict copies to retain.
+    pub fn max_conflicts(mut self, value: ConflictCopyLimit) -> Self {
         self.max_conflicts = Some(value);
         self
     }
@@ -349,61 +349,178 @@ impl FolderAdvancedPatch {
         self.tags = Some(value);
         self
     }
-    pub(crate) fn validate(&self) -> Result<()> {
-        if matches!(self.folder_type, Some(crate::FolderType::Unknown(_)))
-            || matches!(
-                self.block_pull_order,
-                Some(crate::BlockPullOrder::Unknown(_))
-            )
-            || matches!(
-                self.copy_range_method,
-                Some(crate::CopyRangeMethod::Unknown(_))
-            )
-        {
-            return Err(invalid(
-                "unknown folder policy cannot be submitted by a typed mutation",
-            ));
+    /// Check all selections and the encoded patch bound before writing.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for an invalid field selection or incompatible values. Returns
+    /// `LimitExceeded` when selected data exceeds a patch budget.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(limit) = self.max_conflicts {
+            limit.wire()?;
+        }
+        if let Some(tags) = &self.tags {
+            let at_tags = |failure, resource| {
+                crate::core::bounded_input(
+                    failure,
+                    resource,
+                    crate::InputIssue::Format,
+                    crate::error::context!("FolderAdvancedPatch::validate", Validate, Some("tags")),
+                )
+            };
+            crate::internal::validate::patch_array(tags.len(), false)
+                .map_err(|e| at_tags(e, crate::LimitResource::InputItems))?;
+            for tag in tags {
+                crate::internal::validate::patch_text(tag)
+                    .map_err(|e| at_tags(e, crate::LimitResource::InputBytes))?;
+                if tag.chars().any(char::is_control) {
+                    return Err(Error::InvalidInput {
+                        reason: "folder tag contains a control character",
+                        issue: crate::InputIssue::Format,
+                        context: crate::error::context!(
+                            "FolderAdvancedPatch::validate",
+                            Validate,
+                            Some("tags")
+                        ),
+                    });
+                }
+            }
+        }
+        let invalid_field = |context| Error::InvalidInput {
+            reason: "unknown folder policy cannot be submitted by a typed mutation",
+            issue: crate::InputIssue::Format,
+            context,
+        };
+        if matches!(self.folder_type, Some(crate::FolderType::Unknown(_))) {
+            return Err(invalid_field(crate::error::context!(
+                "FolderAdvancedPatch::validate",
+                Validate,
+                Some("folder_type")
+            )));
+        }
+        if matches!(
+            self.block_pull_order,
+            Some(crate::BlockPullOrder::Unknown(_))
+        ) {
+            return Err(invalid_field(crate::error::context!(
+                "FolderAdvancedPatch::validate",
+                Validate,
+                Some("block_pull_order")
+            )));
+        }
+        if matches!(
+            self.copy_range_method,
+            Some(crate::CopyRangeMethod::Unknown(_))
+        ) {
+            return Err(invalid_field(crate::error::context!(
+                "FolderAdvancedPatch::validate",
+                Validate,
+                Some("copy_range_method")
+            )));
         }
         if let Some(filter) = &self.extended_attribute_filter {
-            filter.validate()?;
+            // The wire guard rejects unknown extensions before checking generic
+            // patch limits. For those two limits use the filter's own domain.
+            let validation = match filter.validate_for_write() {
+                Err(
+                    Error::LimitExceeded {
+                        resource: crate::LimitResource::InputItems,
+                        limit: crate::internal::limits::MAX_PATCH_ARRAY_ITEMS,
+                        ..
+                    }
+                    | Error::LimitExceeded {
+                        resource: crate::LimitResource::InputBytes,
+                        limit: crate::internal::limits::MAX_PATCH_TEXT_BYTES,
+                        ..
+                    },
+                ) => filter.validate(),
+                result => result,
+            };
+            validation.map_err(|error| {
+                crate::core::validation_at(
+                    error,
+                    crate::error::context!(
+                        "FolderAdvancedPatch::validate",
+                        Validate,
+                        Some("extended_attribute_filter")
+                    ),
+                )
+            })?;
         }
-        if [
-            self.copiers,
-            self.hashers,
-            self.puller_pause_seconds,
-            self.puller_delay_seconds,
-            self.max_concurrent_writes,
-        ]
-        .into_iter()
-        .flatten()
-        .any(|v| v > i32::MAX as u32)
-            || self.max_conflicts.is_some_and(|v| v < -1)
-            || self.tags.as_ref().is_some_and(|values| {
-                values.len() > 256
-                    || values
-                        .iter()
-                        .any(|v| v.len() > 1024 || v.chars().any(char::is_control))
-            })
-        {
-            return Err(invalid(
-                "advanced folder selection exceeds its explicit bounds",
-            ));
+        for (number, context) in [
+            (
+                self.copiers,
+                crate::error::context!("FolderAdvancedPatch::validate", Validate, Some("copiers")),
+            ),
+            (
+                self.hashers,
+                crate::error::context!("FolderAdvancedPatch::validate", Validate, Some("hashers")),
+            ),
+            (
+                self.puller_pause_seconds,
+                crate::error::context!(
+                    "FolderAdvancedPatch::validate",
+                    Validate,
+                    Some("puller_pause_seconds")
+                ),
+            ),
+            (
+                self.puller_delay_seconds,
+                crate::error::context!(
+                    "FolderAdvancedPatch::validate",
+                    Validate,
+                    Some("puller_delay_seconds")
+                ),
+            ),
+            (
+                self.max_concurrent_writes,
+                crate::error::context!(
+                    "FolderAdvancedPatch::validate",
+                    Validate,
+                    Some("max_concurrent_writes")
+                ),
+            ),
+        ] {
+            if number.is_some_and(|v| v > i32::MAX as u32) {
+                return Err(Error::InvalidInput {
+                    reason: "advanced folder number exceeds the signed native range",
+                    issue: crate::InputIssue::OutOfRange,
+                    context,
+                });
+            }
         }
         if let Some(value) = &self.minimum_disk_free {
-            value.validate()?;
+            value.validate().map_err(|error| {
+                crate::core::validation_at(
+                    error,
+                    crate::error::context!(
+                        "FolderAdvancedPatch::validate",
+                        Validate,
+                        Some("minimum_disk_free")
+                    ),
+                )
+            })?;
         }
-        let body = serde_json::to_value(self)
-            .map_err(|_| invalid("advanced folder patch cannot be encoded"))?;
-        if body.as_object().is_none_or(|fields| fields.is_empty()) {
-            return Err(invalid(
-                "advanced folder patch must contain at least one field",
-            ));
+        if self.is_empty() {
+            return Err(Error::InvalidInput {
+                reason: "advanced folder patch must contain at least one field",
+                issue: crate::InputIssue::Missing,
+                context: crate::error::context!("FolderAdvancedPatch::validate", Validate, None),
+            });
         }
-        Ok(())
+        crate::admin::preferences::validate_patch_budget(self).map_err(|error| {
+            crate::core::validation_at(
+                super::patch_size_error(error),
+                crate::error::context!("FolderAdvancedPatch::validate", Validate),
+            )
+        })
     }
     pub(crate) fn body(&self) -> Result<serde_json::Value> {
         self.validate()?;
-        serde_json::to_value(self).map_err(|_| invalid("advanced folder patch cannot be encoded"))
+        serde_json::to_value(self).map_err(|source| crate::Error::EncodingFailed {
+            source: crate::OpaqueError::new(source, crate::ErrorCategory::LocalSystem),
+            context: crate::error::context!("FoldersClient::update", Persist),
+        })
     }
     pub(crate) fn validate_existing(&self, current: &crate::FolderConfig) -> Result<()> {
         if let Some(desired) = &self.folder_type {
@@ -431,5 +548,178 @@ impl fmt::Debug for FolderAdvancedPatch {
     }
 }
 fn invalid(reason: &'static str) -> Error {
-    Error::InvalidConfiguration { reason }
+    Error::InvalidInput {
+        reason,
+        issue: crate::InputIssue::Format,
+        context: crate::error::context!(
+            "FolderAdvancedPatch::validate",
+            Validate,
+            Some("folder_type")
+        ),
+    }
+}
+
+impl FolderAdvancedPatch {
+    /// Count the explicitly selected fields.
+    pub fn selected_field_count(&self) -> usize {
+        usize::from(self.folder_type.is_some())
+            + usize::from(self.block_pull_order.is_some())
+            + usize::from(self.copy_range_method.is_some())
+            + usize::from(self.extended_attribute_filter.is_some())
+            + usize::from(self.ignore_permissions.is_some())
+            + usize::from(self.auto_normalize.is_some())
+            + usize::from(self.minimum_disk_free.is_some())
+            + usize::from(self.copiers.is_some())
+            + usize::from(self.hashers.is_some())
+            + usize::from(self.ignore_delete.is_some())
+            + usize::from(self.puller_pause_seconds.is_some())
+            + usize::from(self.puller_delay_seconds.is_some())
+            + usize::from(self.max_conflicts.is_some())
+            + usize::from(self.disable_sparse_files.is_some())
+            + usize::from(self.copy_ownership_from_parent.is_some())
+            + usize::from(self.modification_time_window_seconds.is_some())
+            + usize::from(self.max_concurrent_writes.is_some())
+            + usize::from(self.disable_fsync.is_some())
+            + usize::from(self.case_sensitive_filesystem.is_some())
+            + usize::from(self.junctions_as_directories.is_some())
+            + usize::from(self.sync_ownership.is_some())
+            + usize::from(self.send_ownership.is_some())
+            + usize::from(self.sync_extended_attributes.is_some())
+            + usize::from(self.send_extended_attributes.is_some())
+            + usize::from(self.block_indexing.is_some())
+            + usize::from(self.backup_only.is_some())
+            + usize::from(self.auto_repair_marker.is_some())
+            + usize::from(self.puller_session_enabled.is_some())
+            + usize::from(self.ants_puller_enabled.is_some())
+            + usize::from(self.ignore_live_photos.is_some())
+            + usize::from(self.tags.is_some())
+    }
+    /// Whether no fields are selected.
+    pub fn is_empty(&self) -> bool {
+        self.selected_field_count() == 0
+    }
+    /// Explicitly remove all tags.
+    pub fn clear_tags(self) -> Self {
+        self.tags(Vec::new())
+    }
+    pub(crate) fn validate_for_write(&self) -> crate::Result<()> {
+        self.validate()
+    }
+}
+
+/// The number of conflict copies to retain.
+#[derive(Clone, Copy)]
+#[non_exhaustive]
+pub enum ConflictCopyLimit {
+    /// Retain every conflict copy.
+    Unlimited,
+    /// Disable this feature.
+    Disabled,
+    /// Select a positive value through i32::MAX.
+    Copies(std::num::NonZeroU32),
+}
+crate::internal::redact::private_debug!(ConflictCopyLimit);
+impl Serialize for ConflictCopyLimit {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_i32(self.wire().map_err(serde::ser::Error::custom)?)
+    }
+}
+
+impl ConflictCopyLimit {
+    pub(crate) fn from_wire(value: i32) -> Result<Self> {
+        match value {
+            -1 => Ok(Self::Unlimited),
+            0 => Ok(Self::Disabled),
+            _ => u32::try_from(value)
+                .ok()
+                .and_then(std::num::NonZeroU32::new)
+                .map(Self::Copies)
+                .ok_or(crate::Error::InvalidInput {
+                    reason: "invalid negative native policy value",
+                    issue: crate::InputIssue::OutOfRange,
+                    context: crate::error::context!(
+                        "FolderAdvancedPatch::validate",
+                        Validate,
+                        Some("max_conflicts")
+                    ),
+                }),
+        }
+    }
+
+    pub(crate) fn wire(self) -> crate::Result<i32> {
+        match self {
+            Self::Unlimited => Ok(-1),
+            Self::Disabled => Ok(0),
+            Self::Copies(n) => i32::try_from(n.get()).map_err(|_| crate::Error::InvalidInput {
+                reason: "native selection exceeds signed 32-bit range",
+                issue: crate::InputIssue::OutOfRange,
+                context: crate::error::context!(
+                    "FolderAdvancedPatch::validate",
+                    Validate,
+                    Some("max_conflicts")
+                ),
+            }),
+        }
+    }
+}
+#[test]
+fn native_limit_rejects_unsigned_overflow() {
+    assert_eq!(ConflictCopyLimit::Disabled.wire().unwrap(), 0);
+    assert_eq!(
+        ConflictCopyLimit::Copies(std::num::NonZeroU32::MIN)
+            .wire()
+            .unwrap(),
+        1
+    );
+    assert!(ConflictCopyLimit::Copies(std::num::NonZeroU32::MAX)
+        .wire()
+        .is_err());
+}
+
+impl FolderAdvancedConfig {
+    pub(crate) fn validate_for_write(self) -> Result<()> {
+        let patch = FolderAdvancedPatch {
+            folder_type: self.folder_type,
+            block_pull_order: self.block_pull_order,
+            copy_range_method: self.copy_range_method,
+            extended_attribute_filter: self.extended_attribute_filter,
+            ignore_permissions: self.ignore_permissions,
+            auto_normalize: self.auto_normalize,
+            minimum_disk_free: self.minimum_disk_free,
+            copiers: self.copiers,
+            hashers: self.hashers,
+            ignore_delete: self.ignore_delete,
+            puller_pause_seconds: self.puller_pause_seconds,
+            puller_delay_seconds: self.puller_delay_seconds,
+            max_conflicts: self
+                .max_conflicts
+                .map(ConflictCopyLimit::from_wire)
+                .transpose()?,
+            disable_sparse_files: self.disable_sparse_files,
+            copy_ownership_from_parent: self.copy_ownership_from_parent,
+            modification_time_window_seconds: self.modification_time_window_seconds,
+            max_concurrent_writes: self.max_concurrent_writes,
+            disable_fsync: self.disable_fsync,
+            case_sensitive_filesystem: self.case_sensitive_filesystem,
+            junctions_as_directories: self.junctions_as_directories,
+            sync_ownership: self.sync_ownership,
+            send_ownership: self.send_ownership,
+            sync_extended_attributes: self.sync_extended_attributes,
+            send_extended_attributes: self.send_extended_attributes,
+            block_indexing: self.block_indexing,
+            backup_only: self.backup_only,
+            auto_repair_marker: self.auto_repair_marker,
+            puller_session_enabled: self.puller_session_enabled,
+            ants_puller_enabled: self.ants_puller_enabled,
+            ignore_live_photos: self.ignore_live_photos,
+            tags: self.tags,
+        };
+        if !patch.is_empty() {
+            patch.validate_for_write()?;
+        }
+        Ok(())
+    }
 }

@@ -6,6 +6,7 @@ import shlex
 import subprocess
 import stat
 import sys
+import tempfile
 
 # Check the import chain before loading any repository code. Keep parent links visible.
 ROOT = Path(__file__).absolute().parents[2]
@@ -15,7 +16,7 @@ for helper in (SCRIPTS.parent, SCRIPTS, SCRIPTS / "libtest_verify.py"):
     if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         sys.exit(f"{helper.relative_to(ROOT).as_posix()}:1 [link] linked guard input")
 
-from libtest_verify import require, verify_runs
+from libtest_verify import require, runs, verify_runs
 
 VERSIONS = ("1.99.1", "1.89.0")
 
@@ -50,10 +51,16 @@ def cargo(args):
     print(result.stdout, end="", flush=True)
     if result.returncode:
         return result.returncode
-    case = dict(doc=doc, allowed_ignored_helpers=args.allow_ignored, expect_tests=args.expect_test)
+    case = dict(doc=doc, allowed_ignored_helpers=args.allow_ignored)
     if args.expect_passed is not None:
         case["expected_passed"] = args.expect_passed
     verify_runs(result.stdout, case, count)
+    # A required test belongs to one binary in a multi-target Cargo invocation.
+    if args.expect_test:
+        missing = set(args.expect_test)
+        for run in runs(result.stdout):
+            missing.difference_update(run.successes)
+        require(not missing, f"expected tests did not pass: {sorted(missing)}")
     return 0
 
 
@@ -61,6 +68,13 @@ def guards():
     python = [sys.executable, "-B", "-S"]
     for script in ("check-test-hygiene.py", "check-test-inventory.py", "check-repo-hygiene.py"):
         subprocess.run([*python, SCRIPTS / script], cwd=ROOT, check=True)
+    (ROOT / "target").mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=ROOT / "target") as work:
+        index = Path(work) / "public-index.json"
+        subprocess.run([*python, SCRIPTS / "check-public-inputs.py", "--export-index", index],
+                       cwd=ROOT, check=True)
+        contracts = [*python, SCRIPTS / "check-error-contracts.py", "--index", index]
+        subprocess.run(contracts, cwd=ROOT, check=True)
     command = [*python, SCRIPTS / "run-python-tests.py", "--start-dir", ".github/scripts",
                "--pattern", "test_*.py", "-v"]
     if sys.platform == "win32":

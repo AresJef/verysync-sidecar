@@ -52,7 +52,7 @@ No method automatically follows another page or starts a scan/transfer.
 
 ```no_run
 # async fn example(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId, peer: &verysync_sidecar::DeviceId) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::sync::ListPage;
+use verysync_sidecar::ListPage;
 let first = ListPage::new(1, 100)?;
 let completion = client.sync().folder_completion(folder, peer).await?;
 let needed = client.sync().folder_need(folder, first).await?;
@@ -139,10 +139,9 @@ access, local existence, selection, peer connectivity or completed transfers.
 ```no_run
 # async fn indexed(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
 use verysync_sidecar::{sync::IndexBrowseOptions, TargetPath};
-let prefix = std::path::Path::new("reports").join("annual");
 let tree = client.sync().browse_index(folder,
     &IndexBrowseOptions::default()
-        .prefix(TargetPath::local(prefix))
+        .prefix(TargetPath::remote(verysync_sidecar::PathStyle::Unix, "reports/annual")?)
         .levels(Some(1))
         .directories_only(true),
 ).await?;
@@ -199,8 +198,7 @@ peer IDs and extension values. Explicitly redact those fields before logging.
 ```no_run
 # async fn indexed_file(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
 use verysync_sidecar::TargetPath;
-let path = std::path::Path::new("reports").join("annual.bin");
-let info = client.sync().index_file_info(folder, &TargetPath::local(path)).await?;
+let info = client.sync().index_file_info(folder, &TargetPath::remote(verysync_sidecar::PathStyle::Unix, "reports/annual.bin")?).await?;
 // Inspect actual global/local records; availability is not a download receipt.
 # let _ = info;
 # Ok(()) }

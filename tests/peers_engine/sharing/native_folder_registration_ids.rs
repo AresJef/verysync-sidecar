@@ -16,7 +16,7 @@ async fn existing_dot_registration_is_readable_and_ordinary_lifecycles_keep_owne
     let result = tokio::spawn(async move { verify_registrations(&client, &path).await }).await;
     let exit = core
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(15),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
@@ -40,11 +40,14 @@ async fn verify_registrations(client: &Client, root: &Path) -> TestResult {
         std::fs::write(path.join("sentinel.bin"), data)?;
     }
     for id in [".", ".."] {
-        let create =
-            CreateFolderOptions::new(FolderId::parse(id)?, TargetPath::local(&legacy)).paused(true);
+        let create = CreateFolderOptions::new(
+            FolderId::parse(id)?,
+            TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&legacy).unwrap()),
+        )
+        .paused(true);
         assert!(matches!(
             client.folders().create(&create).await,
-            Err(Error::InvalidConfiguration { .. })
+            Err(Error::InvalidInput { .. })
         ));
         assert!(client.folders().list().await?.is_empty());
     }
@@ -52,7 +55,7 @@ async fn verify_registrations(client: &Client, root: &Path) -> TestResult {
     // Seed an existing native registration through the explicit raw collection
     // route. The guard is for new typed registrations and leaves this readable.
     let defaults = client
-        .raw_request(&RawRequest::new(
+        .raw_request(RawRequest::new(
             RawMethod::Get,
             ["rest", "config", "defaults", "folder"],
             RequestEffect::ReadOnly,
@@ -66,7 +69,7 @@ async fn verify_registrations(client: &Client, root: &Path) -> TestResult {
     item["paused"] = json!(true);
     let seeded = client
         .raw_request(
-            &RawRequest::new(
+            RawRequest::new(
                 RawMethod::Post,
                 ["rest", "config", "folders"],
                 RequestEffect::MayModify,
@@ -90,16 +93,19 @@ async fn verify_registrations(client: &Client, root: &Path) -> TestResult {
     let patch = FolderPatch::default().label("updated");
     assert!(matches!(
         client.folders().update(&dot, &patch).await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert!(matches!(
         client.folders().remove_keep_files(&dot).await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
 
     let ordinary = FolderId::parse("ordinary-created")?;
-    let create =
-        CreateFolderOptions::new(ordinary.clone(), TargetPath::local(&created)).paused(true);
+    let create = CreateFolderOptions::new(
+        ordinary.clone(),
+        TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&created).unwrap()),
+    )
+    .paused(true);
     assert_eq!(client.folders().create(&create).await?.id, ordinary);
     let keys = client.folders().generate_share().await?;
     let share = client
@@ -108,7 +114,11 @@ async fn verify_registrations(client: &Client, root: &Path) -> TestResult {
         .await?;
     let share_id = share.registration_id().clone();
     assert_ne!(share_id, ordinary);
-    let join = JoinFolderOptions::new(share, TargetPath::local(&joined)).paused(true);
+    let join = JoinFolderOptions::new(
+        share,
+        TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&joined).unwrap()),
+    )
+    .paused(true);
     let actual = client.folders().join(&join).await?;
     assert_eq!(actual.configuration.id, share_id);
     assert!(

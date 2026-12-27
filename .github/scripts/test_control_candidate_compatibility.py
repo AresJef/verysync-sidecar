@@ -189,9 +189,31 @@ gate.main()
             self.freeze(version)
             self.reject_before_checker("--baseline", self.baseline, "--baseline-identity", "0.1.1")
 
+    def test_transition_requires_external_pin_and_guide(self):
+        self.freeze("0.3.0")
+        self.pin()
+        self.reject_before_checker("--self-check")
+        self.reject_before_checker("--baseline", self.baseline)
+        self.reject_before_checker("--baseline", self.baseline, "--baseline-identity", "0.1.1",
+                                   "--release-type", "major")
+        result = self.invoke("--baseline", self.baseline, "--release-type", "minor")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("migration-0.2-to-0.3.md", result.stderr)
+
+    def test_future_patch_requires_new_published_pin(self):
+        self.freeze("0.3.1")
+        self.pin()
+        self.reject_before_checker("--baseline", self.baseline)
+        digest = self.pin("0.3.0")
+        self.reject_before_checker("--self-check")
+        self.reject_before_checker("--baseline", self.baseline, "--baseline-identity", "0.3.0",
+                                   "--release-type", "minor")
+        self.verify(self.invoke("--baseline", self.baseline, "--baseline-identity", "0.3.0"),
+                    "baseline", "patch", digest, "c" * 40, [0, 0, 0], "0.3.0")
+
     def test_unsupported_versions(self):
         self.pin()
-        for version in ("0.2.1-rc.1", "0.2.1+meta", "0.2.01", "0.2", "0.3.0", "0.2.x"):
+        for version in ("0.2.1-rc.1", "0.2.1+meta", "0.2.01", "0.2", "0.4.0", "0.2.x"):
             with self.subTest(version=version):
                 self.freeze(version)
                 self.reject_before_checker("--baseline", self.baseline)

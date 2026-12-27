@@ -22,7 +22,7 @@ let update = client.admin().change_preferences(verysync_sidecar::admin::Preferen
         .local_discovery(false)
         .connection_limit_max(8)
         .connection_limit_enough(0)
-        .reconnection_interval_seconds(5)), verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))).await?;
+        .reconnection_interval_seconds(5)), verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(30)?)).await?;
 assert!(update.completion().eq(&verysync_sidecar::OperationCompletion::Completed));
 let listeners = client.network().listener_status().await?;
 let connections = client.network().connections().await?;

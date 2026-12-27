@@ -3,6 +3,25 @@
 pub(crate) mod upgrade_receipt;
 pub(crate) mod upgrades;
 
+// Task-local request attribution does not follow work onto blocking threads.
+// Install the public entry before constructing any errors, including secondary
+// failures. The scoped closure is synchronous and never needs an executor.
+pub(crate) fn blocking_work<T>(
+    entry: &'static crate::ErrorLocation,
+    work: impl FnOnce() -> crate::Result<T>,
+) -> impl FnOnce() -> crate::Result<T> {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+    let scoped = crate::error::request_scope(entry, async move { work() });
+    move || match std::pin::pin!(scoped).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(result) => result,
+        Poll::Pending => Err(crate::Error::TaskFailed {
+            source: None,
+            context: crate::ErrorContext::new(entry, crate::ErrorStage::Persist),
+        }),
+    }
+}
+
 mod appconf;
 #[cfg(feature = "download")]
 mod archive;
@@ -14,7 +33,9 @@ pub use control_generation::{ManagedControlGeneration, ManagedGenerationStatus};
 mod observation;
 pub use observation::{ManagedExitObservation, ManagedExitObservationOutcome};
 mod host;
-pub use host::{NativeWatchLimitExit, NativeWatchLimitObservation, NativeWatchLimitOutcome};
+pub use host::{
+    NativeWatchLimitExit, NativeWatchLimitObservation, NativeWatchLimitOutcome, WatchLimitMinimum,
+};
 mod completions;
 pub use completions::{NativeCompletionAction, NativeCompletionExit, NativeCompletionOutcome};
 mod database;
@@ -27,18 +48,22 @@ pub use backup::{
 pub use database::{
     DatabaseCommand, DatabaseCommandExit, DatabaseCommandOutcome, DatabaseCountRow,
 };
-pub use paths::{NativeStoragePaths, NativeStoragePathsExit, NativeStoragePathsOutcome};
+pub use paths::{
+    HttpLocalApiPolicy, LoopbackEndpoint, ManagedBindTarget, NativeStoragePaths,
+    NativeStoragePathsExit, NativeStoragePathsOutcome, UnixLocalApiPolicy,
+};
 #[cfg(feature = "download")]
 mod cache;
 #[cfg(feature = "download")]
 mod download;
 #[cfg(feature = "download")]
 pub use cache::{
-    CacheGeneration, CacheGenerationRole, CacheInventory, CachePolicy, CacheProgramReference,
-    CacheStatus, CachedProgram, ProgramCache,
+    CacheAutoCleanup, CacheGeneration, CacheGenerationRole, CacheInventory, CachePolicy,
+    CacheProgramReference, CachePruneOptions, CachePruneReport, CacheQuota, CacheStatus,
+    CachedProgram, ProgramCache,
 };
 #[cfg(feature = "download")]
-pub use download::{DownloadOptions, PreparedProgram};
+pub use download::{DownloadOptions, LocalArchiveOptions, PreparedProgram};
 mod instance;
 pub use instance::{ManagedExit, ManagedInstance, ManagedStartError};
 mod log_health;
@@ -56,12 +81,12 @@ pub use shutdown::ManagedShutdownReport;
 pub(crate) use shutdown::{ShutdownAdmission, ShutdownRequestTracking};
 mod state;
 pub(crate) mod transfer_staging;
-pub use transfer_staging::checkpoint::{
-    discard_download_checkpoint, DownloadCheckpoint, DownloadCheckpointRejection,
-};
+pub use transfer_staging::checkpoint::{CheckpointIssue, DownloadCheckpoint};
 pub use transfer_staging::{
-    inspect_download_staging, reclaim_download_staging, DownloadStagingEntry, DownloadStagingId,
-    DownloadStagingReclaim, DownloadStagingState,
+    discard_download_checkpoint, inspect_download_staging, reclaim_abandoned_download_staging,
+    reclaim_download_staging, DownloadStagingCleanupOptions, DownloadStagingEntry,
+    DownloadStagingId, DownloadStagingInspectOptions, DownloadStagingReclaim, DownloadStagingState,
+    InventoryLimit, StagingInventory,
 };
 pub(crate) use transfer_staging::{DownloadStaging, StagingSetupFailure};
 mod upgrade;
@@ -80,7 +105,7 @@ pub use upgrade_observation::{
 
 const PROGRAM_CACHE_MARKER: &str = ".verysync-sidecar-cache-v1";
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::{Error, LocalProgram, ManagementEndpoint, Result, VersionPolicy};
@@ -115,7 +140,7 @@ pub enum ManagedLifetime {
 /// lease is separate from any engine lock. Addresses are explicit: a socket must
 /// be `gui.sock` directly inside the state, or HTTP(S) must use a literal loopback
 /// IP, a fixed port and no proxy prefix. No address discovery occurs.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ManagedOptions {
     pub(crate) program: LocalProgram,
     pub(crate) state: PathBuf,
@@ -129,66 +154,73 @@ pub struct ManagedOptions {
     pub(crate) transport: crate::ManagementTransport,
     pub(crate) local_api_enabled: Option<bool>,
 }
+crate::internal::redact::private_debug!(ManagedOptions);
 
 impl ManagedOptions {
     /// Choose the local program, dedicated persistent state and management address.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the state path or bind target is invalid. Returns
+    /// `LimitExceeded` when input exceeds its size budget.
     pub fn new(
         program: LocalProgram,
-        state: impl Into<PathBuf>,
-        endpoint: ManagementEndpoint,
+        state: crate::LocalAbsolutePath,
+        target: ManagedBindTarget,
     ) -> Result<Self> {
-        let state = state.into();
-        if !state.is_absolute()
-            || state.as_os_str().as_encoded_bytes().contains(&0)
-            || state
-                .components()
-                .any(|c| matches!(c, Component::ParentDir))
-        {
-            return Err(Error::InvalidConfiguration {
-                reason: "managed state must be an absolute path without NUL or parent components",
-            });
-        }
-        if let Some(socket) = endpoint.socket_path() {
-            if socket != state.join("gui.sock") {
-                return Err(Error::InvalidConfiguration {
-                    reason: "managed socket must be gui.sock directly inside its dedicated state",
-                });
+        let state = state.into_path_buf();
+        let local_api_enabled = target.local_api_enabled();
+        let endpoint = match target {
+            ManagedBindTarget::UnixSocket { .. } => {
+                crate::LocalAbsolutePath::new(state.join("gui.sock"))
+                    .and_then(ManagementEndpoint::unix_socket)
+                    .map_err(|error| {
+                        crate::core::validation_at(
+                            error,
+                            crate::error::context!("ManagedOptions::new", Validate, Some("state")),
+                        )
+                    })?
             }
+            ManagedBindTarget::LoopbackHttp { endpoint, .. } => endpoint.endpoint().clone(),
+        };
+        if let Some(_socket) = endpoint.socket_path() {
             #[cfg(unix)]
-            if socket.as_os_str().as_encoded_bytes().len() >= 104 {
-                return Err(Error::InvalidConfiguration {
-                    reason: "managed socket path exceeds the portable Unix limit",
+            if _socket.as_os_str().as_encoded_bytes().len() >= 104 {
+                return Err(Error::LimitExceeded {
+                    resource: crate::LimitResource::PathBytes,
+                    limit: 103,
+                    context: crate::error::context!("ManagedOptions::new", Validate, Some("state")),
                 });
             }
             #[cfg(not(unix))]
             return Err(Error::UnsupportedTransport {
-                transport: "managed Unix socket",
+                kind: crate::UnsupportedTransportKind::UnixSocketOnPlatform,
+                context: crate::error::context!("ManagedOptions::new", Validate),
             });
-        } else if let Some(url) = endpoint.http_url() {
-            let literal_loopback = match url.host() {
-                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-                _ => false,
-            };
-            #[cfg(not(feature = "tls"))]
-            if url.scheme() == "https" {
-                return Err(Error::UnsupportedTransport {
-                    transport: "managed HTTPS requires the tls feature",
-                });
-            }
-            if !matches!(url.scheme(), "http" | "https")
-                || !literal_loopback
-                || url.path() != "/"
-                || url.port().is_none()
-            {
-                return Err(Error::InvalidConfiguration { reason: "managed HTTP(S) requires a literal loopback IP, explicit nondefault port and no prefix" });
-            }
+        }
+        #[cfg(not(feature = "tls"))]
+        if endpoint
+            .http_url()
+            .is_some_and(|url| url.scheme() == "https")
+        {
+            return Err(Error::UnsupportedTransport {
+                kind: crate::UnsupportedTransportKind::TlsFeatureDisabled,
+                context: crate::error::context!("ManagedOptions::new", Validate),
+            });
         }
         // The fixed program's configuration protocol uses UTF-8 strings. Native
         // operations keep PathBuf; conversion fails rather than replacing bytes.
-        state.to_str().ok_or(Error::PathEncoding)?;
+        state.to_str().ok_or(Error::InvalidInput {
+            reason: "path encoding is not representable",
+            issue: crate::InputIssue::Encoding,
+            context: crate::error::context!("ManagedOptions::new", Validate, Some("state")),
+        })?;
         if let Some(path) = endpoint.socket_path() {
-            path.to_str().ok_or(Error::PathEncoding)?;
+            path.to_str().ok_or(Error::InvalidInput {
+                reason: "path encoding is not representable",
+                issue: crate::InputIssue::Encoding,
+                context: crate::error::context!("ManagedOptions::new", Validate, Some("state")),
+            })?;
         }
         Ok(Self {
             program,
@@ -201,19 +233,14 @@ impl ManagedOptions {
             upgrade_checks: ManagedUpgradeChecks::Disabled,
             transient_read_retries: false,
             transport: crate::ManagementTransport::default(),
-            local_api_enabled: None,
+            local_api_enabled,
         })
     }
 
     /// Set the total managed startup deadline, including preparation and readiness.
-    pub fn startup_timeout(mut self, timeout: Duration) -> Result<Self> {
-        if timeout.is_zero() {
-            return Err(Error::InvalidConfiguration {
-                reason: "managed startup deadline must be nonzero",
-            });
-        }
-        self.timeout = timeout;
-        Ok(self)
+    pub fn startup_timeout(mut self, timeout: crate::NonZeroTimeout) -> Self {
+        self.timeout = timeout.as_duration();
+        self
     }
 
     /// Explicitly permit an unverified version, for example a selected older
@@ -241,32 +268,11 @@ impl ManagedOptions {
         self
     }
 
-    /// Explicitly set native Local-API availability before owned startup.
-    ///
-    /// This grants no commercial entitlement. The default preserves existing
-    /// Local-API settings. Only known library-generated app settings may be
-    /// replaced; arbitrary caller settings are rejected without modification.
-    /// Local-API requires an HTTP(S) management endpoint in the fixed core.
-    pub fn local_api_enabled(mut self, enabled: bool) -> Result<Self> {
-        if enabled && self.endpoint.http_url().is_none() {
-            return Err(Error::InvalidConfiguration {
-                reason: "enabled native Local-API requires an HTTP(S) endpoint",
-            });
-        }
-        self.local_api_enabled = Some(enabled);
-        Ok(self)
-    }
-
     /// Set the retained management Client's per-request deadline (default 10s).
     /// The total startup deadline remains independently enforced.
-    pub fn management_request_timeout(mut self, timeout: Duration) -> Result<Self> {
-        if timeout.is_zero() {
-            return Err(Error::InvalidConfiguration {
-                reason: "management request deadline must be nonzero",
-            });
-        }
-        self.request_timeout = timeout;
-        Ok(self)
+    pub fn management_request_timeout(mut self, timeout: crate::NonZeroTimeout) -> Self {
+        self.request_timeout = timeout.as_duration();
+        self
     }
 
     /// Select per-connection management trust and an explicit proxy. This does
@@ -296,24 +302,39 @@ impl ManagedOptions {
     /// Reads protected persisted identity/credentials, then authenticates that
     /// identity. Does not acquire process ownership, run/check the selected
     /// executable, create state, change configuration, or stop an existing core.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Authentication` for rejected credentials, `IdentityMismatch` for a different
+    /// device or a transport error if the handshake fails.
     pub async fn connect_existing(&self) -> Result<crate::Client> {
-        tokio::runtime::Handle::try_current().map_err(|_| Error::InvalidConfiguration {
-            reason: "private-state connections require a Tokio runtime with I/O and timers",
-        })?;
-        let options = self.clone();
-        let (key, identity) =
-            tokio::task::spawn_blocking(move || bootstrap::existing_connection(&options))
-                .await
-                .map_err(|_| Error::ManagedFailure {
-                    reason: "private state read task failed",
-                })??;
-        crate::Client::connect(
-            crate::ConnectOptions::new(self.endpoint.clone(), key)
-                .transport(self.transport.clone())
-                .expected_device_id(identity)
-                .version_policy(self.version_policy)
-                .request_timeout(self.request_timeout)?,
-        )
+        crate::error::at_entry!("ManagedOptions::connect_existing", async move {
+            crate::error::require_runtime(crate::error::context!(
+                "ManagedOptions::connect_existing",
+                Preflight
+            ))?;
+            let options = self.clone();
+            let (key, identity) = tokio::task::spawn_blocking(blocking_work(
+                &const { crate::ErrorLocation::new("ManagedOptions::connect_existing", None) },
+                move || bootstrap::existing_connection(&options),
+            ))
+            .await
+            .map_err(|source| Error::TaskFailed {
+                source: Some(crate::OpaqueError::new(
+                    source,
+                    crate::ErrorCategory::LocalSystem,
+                )),
+                context: crate::error::context!("ManagedOptions::connect_existing", Dispatch),
+            })??;
+            crate::Client::connect(
+                crate::ConnectOptions::new(self.endpoint.clone(), key)
+                    .transport(self.transport.clone())
+                    .expected_device_id(identity)
+                    .version_policy(self.version_policy)
+                    .request_timeout(crate::NonZeroTimeout::new(self.request_timeout)?),
+            )
+            .await
+        })
         .await
     }
 
@@ -334,7 +355,11 @@ impl ManagedOptions {
 }
 
 fn io_error(operation: &'static str, source: std::io::Error) -> Error {
-    Error::LocalIo { operation, source }
+    Error::local_io(
+        operation,
+        source,
+        crate::error::context!("ManagedInstance::start", Persist),
+    )
 }
 
 pub use crate::engine_source::EngineSource;
@@ -353,6 +378,16 @@ pub use crate::upgrades::FailedUpgradeRead;
 pub use crate::upgrades::KernelUpgradeCheck;
 pub use crate::upgrades::UpgradeQueryReport;
 
+crate::internal::redact::private_debug!(UpgradesClient<'_>);
+
 /// Borrowed upgrades operations sharing the connection and mutation lock.
 #[derive(Clone, Copy)]
 pub struct UpgradesClient<'a>(pub(crate) &'a crate::Client);
+
+#[cfg(test)]
+pub(crate) fn assert_digest_redacted(value: &impl std::fmt::Debug) {
+    for text in [format!("{value:?}"), format!("{value:#?}")] {
+        assert!(!text.contains("171"));
+        assert!(!text.to_ascii_lowercase().contains(&"ab".repeat(32)));
+    }
+}

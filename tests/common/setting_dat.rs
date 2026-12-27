@@ -6,6 +6,10 @@ use std::{
 };
 
 /// Keep raw bytes for before/after comparisons.
+///
+/// # Errors
+///
+/// Returns an error if the settings file cannot be read or exceeds one MiB.
 pub fn bytes(state: &Path) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     const LIMIT: u64 = 1024 * 1024;
@@ -22,12 +26,20 @@ pub fn bytes(state: &Path) -> io::Result<Vec<u8>> {
 }
 
 /// Leave version-specific schema checks to each caller.
+///
+/// # Errors
+///
+/// Returns an error if the bounded settings read or MessagePack decoding fails.
 pub fn read(state: &Path) -> io::Result<rmpv::Value> {
     rmpv::decode::read_value(&mut io::Cursor::new(bytes(state)?))
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 /// Read the private GUI credential from the fixture's numeric fields.
+///
+/// # Errors
+///
+/// Returns an error if the GUI credential is absent or is not a string.
 pub fn credential(config: &rmpv::Value) -> io::Result<&str> {
     config["4"]["6"]
         .as_str()

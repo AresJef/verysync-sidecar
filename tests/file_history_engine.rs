@@ -55,7 +55,10 @@ impl HistoryOwner {
 
     async fn cleanup(&mut self, errors: &mut Vec<String>) {
         if let Some(instance) = self.instance.as_mut() {
-            match instance.force_stop(Duration::from_secs(20)).await {
+            match instance
+                .force_stop(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(20)).unwrap())
+                .await
+            {
                 Ok(exit) if exit.tree_stopped && exit.state_released => {}
                 Ok(_) => errors.push("owned tree or state release unconfirmed".into()),
                 Err(error) => errors.push(format!("owned termination failed: {error}")),
@@ -232,6 +235,7 @@ fn ftp_peer_events(peer: &archive_storage_service::Service) -> TestResult<(bool,
     for field in ["user", "password"] {
         let credential = peer
             .endpoint
+            .endpoint()
             .extra()
             .get(field)
             .and_then(|value| value.as_str())
@@ -256,7 +260,7 @@ fn sftp_peer_auth(
     }
     let text = std::str::from_utf8(&bytes)?;
     for field in ["user", "password"] {
-        let credential = peer.endpoint.extra()[field]
+        let credential = peer.endpoint.endpoint().extra()[field]
             .as_str()
             .ok_or("synthetic SFTP credential")?;
         assert!(
@@ -340,13 +344,17 @@ async fn remote_versions(
     }
     std::fs::create_dir(&archive)?;
     assert_eq!(std::fs::read_dir(&archive)?.count(), 0);
-    let mut uri = url::Url::parse(peer.endpoint.uri())?;
-    uri.set_username(peer.endpoint.extra()["user"].as_str().ok_or("peer user")?)
-        .map_err(|_| "synthetic URI user")?;
+    let mut uri = url::Url::parse(peer.endpoint.endpoint().uri())?;
+    uri.set_username(
+        peer.endpoint.endpoint().extra()["user"]
+            .as_str()
+            .ok_or("peer user")?,
+    )
+    .map_err(|_| "synthetic URI user")?;
     uri.set_password(if key_auth {
         None
     } else {
-        peer.endpoint.extra()["password"].as_str()
+        peer.endpoint.endpoint().extra()["password"].as_str()
     })
     .map_err(|_| "synthetic URI password")?;
     uri.set_path("/archive");
@@ -445,13 +453,18 @@ async fn remote_versions(
     if key_auth {
         let debug = format!("{location:?} {observed:?}");
         for secret in [
-            peer.endpoint.extra()["user"].as_str().ok_or("peer user")?,
+            peer.endpoint.endpoint().extra()["user"]
+                .as_str()
+                .ok_or("peer user")?,
             key_file.to_str().ok_or("synthetic UTF-8 key path")?,
         ] {
             assert!(!debug.contains(secret));
         }
     }
-    assert_eq!(observed.filesystem_type, peer.endpoint.filesystem_type());
+    assert_eq!(
+        observed.filesystem_type,
+        peer.endpoint.endpoint().filesystem_type()
+    );
     private_match::require(
         observed.filesystem_path == uri.as_str(),
         "archive URI mismatch",
@@ -652,7 +665,7 @@ async fn remote_versions(
         eprintln!(
             "private remote archive failure snapshot: {}",
             serde_json::json!({
-            "protocol":peer.endpoint.filesystem_type(),
+            "protocol":peer.endpoint.endpoint().filesystem_type(),
             "actual_receiver_old":std::fs::read(receive.join(name)).is_ok_and(|v|v==old),
             "actual_source_new":std::fs::read(source.join(name)).is_ok_and(|v|v==new),
             "native_archive_not_found":errors.ok().and_then(|p|p.errors).is_some_and(|rows|
@@ -690,7 +703,7 @@ async fn remote_versions(
         .restore_file_versions(
             &bf.id,
             &[FileVersionRestore::new(
-                TargetPath::local(Path::new(name)),
+                verysync_sidecar::RelativeSubpath::parse(name).unwrap(),
                 stamp,
             )?],
         )
@@ -744,7 +757,7 @@ async fn remote_versions(
         private_match::require(std::fs::read(&key_file)? == bytes, "SFTP key mismatch")?;
     }
     peer.stop()?;
-    let filesystem_type = peer.endpoint.filesystem_type();
+    let filesystem_type = peer.endpoint.endpoint().filesystem_type();
     println!(
         "public remote version archive evidence: {}",
         serde_json::json!({
@@ -780,10 +793,13 @@ fn history_result<T>(
             );
             match cause {
                 verysync_sidecar::Error::MutationOutcomeUnknown { source, .. } => cause = source,
-                verysync_sidecar::Error::Http { response }
+                verysync_sidecar::Error::Http { response, .. }
                 | verysync_sidecar::Error::Api { response, .. }
-                | verysync_sidecar::Error::AccessDenied { response }
-                | verysync_sidecar::Error::InvalidResponse { response, .. } => {
+                | verysync_sidecar::Error::AccessDenied { response, .. }
+                | verysync_sidecar::Error::InvalidResponse {
+                    response: Some(response),
+                    ..
+                } => {
                     eprintln!(
                         "private history response: status={} bytes={} body_omitted=true",
                         response.status(),
@@ -842,7 +858,7 @@ async fn public_same_second_restore_refusal_preserves_selected_old_archive_and_c
 
 async fn same_second_restore(root: &Path, core: &mut ManagedInstance) -> TestResult {
     use sha2::{Digest, Sha256};
-    use verysync_sidecar::{files::DirectoryVersionOrder, files::VersionedDirectory, Error};
+    use verysync_sidecar::{files::DirectoryVersionOrder, folders::FolderScope, Error};
 
     let data_dir = root.join("data");
     std::fs::create_dir(&data_dir)?;
@@ -862,7 +878,10 @@ async fn same_second_restore(root: &Path, core: &mut ManagedInstance) -> TestRes
     let folder = core
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(key, TargetPath::local(&data_dir)))
+        .join(&JoinFolderOptions::new(
+            key,
+            TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&data_dir).unwrap()),
+        ))
         .await?
         .configuration;
     core.client()
@@ -938,13 +957,16 @@ async fn same_second_restore(root: &Path, core: &mut ManagedInstance) -> TestRes
         .folder_versions(&folder.id, None)
         .await?;
     let same_stamp = listed.0["same.txt"][0].version_time.clone();
-    let same = FileVersionRestore::new(TargetPath::local(Path::new("same.txt")), same_stamp)?;
+    let same = FileVersionRestore::new(
+        verysync_sidecar::RelativeSubpath::parse("same.txt").unwrap(),
+        same_stamp,
+    )?;
     assert!(matches!(
         core.client()
             .files()
             .restore_file_versions(&folder.id, &[same])
             .await,
-        Err(Error::ArchiveRestorePrecondition { .. })
+        Err(Error::PreconditionFailed { .. })
     ));
     let now = core
         .client()
@@ -968,11 +990,11 @@ async fn same_second_restore(root: &Path, core: &mut ManagedInstance) -> TestRes
             .files()
             .restore_directory_versions(
                 &folder.id,
-                &VersionedDirectory::FolderRoot,
+                &FolderScope::Root,
                 DirectoryVersionOrder::Oldest
             )
             .await,
-        Err(Error::ArchiveRestorePrecondition { .. })
+        Err(Error::PreconditionFailed { .. })
     ));
     let now = core
         .client()
@@ -1016,7 +1038,7 @@ async fn same_second_restore(root: &Path, core: &mut ManagedInstance) -> TestRes
         );
     }
     let older = FileVersionRestore::new(
-        TargetPath::local(Path::new("older.txt")),
+        verysync_sidecar::RelativeSubpath::parse("older.txt").unwrap(),
         listed.0["older.txt"][0].version_time.clone(),
     )?;
     assert_eq!(
@@ -1099,7 +1121,10 @@ async fn with_peers<T>(
         let generation = core.control_generation();
         loop {
             let observed = core
-                .observe_control_exit(&generation, Duration::from_secs(30))
+                .observe_control_exit(
+                    &generation,
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30))?,
+                )
                 .await?;
             if matches!(
                 observed.outcome,
@@ -1151,13 +1176,25 @@ async fn register(
     let af = a
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(rw, TargetPath::local(source)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                rw,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(source).unwrap()),
+            )
+            .paused(true),
+        )
         .await?
         .configuration;
     let bf = b
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(ro, TargetPath::local(receive)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                ro,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(receive).unwrap()),
+            )
+            .paused(true),
+        )
         .await?
         .configuration;
     let aid = a.client().instance().device_id.clone();
@@ -1218,7 +1255,7 @@ async fn version_policy(
     let (af, bf) = register(a, b, &source, &receive).await?;
     assert!(matches!(
         b.client().files().folder_version_inventory(&bf.id).await,
-        Err(verysync_sidecar::Error::Http { response }) if response.status()==500
+        Err(verysync_sidecar::Error::Http { response, .. }) if response.status()==500
     ));
     let initial = b.client().files().folder_versioning(&bf.id).await?;
     assert_eq!(initial.kind, "");
@@ -1234,7 +1271,9 @@ async fn version_policy(
             verysync_sidecar::files::VersioningTarget::Folder(&bf.id),
             Some(&policy),
             None,
-            OperationOptions::new(Duration::from_secs(15)),
+            OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
+            ),
         )
         .await?;
     assert_eq!(
@@ -1254,9 +1293,13 @@ async fn version_policy(
     // Establish the separate lazy native disk buffer before real peer changes.
     match b
         .client()
+        .sync()
         .subscribe_events(
-            verysync_sidecar::sync::EventOptions::default()
-                .source(verysync_sidecar::sync::EventSource::Disk)?,
+            verysync_sidecar::sync::ManagementEventSource::new(
+                verysync_sidecar::sync::EventSource::Disk,
+                None,
+            )?,
+            verysync_sidecar::sync::EventStreamPolicy::default(),
         )
         .await
     {
@@ -1303,18 +1346,22 @@ async fn version_policy(
         eprintln!("private version stage: remote-update");
         data(&receive.join("version-sample.bin"), bytes).await?;
     }
-    let remote_cursor = verysync_sidecar::sync::EventCursor {
-        source: verysync_sidecar::sync::EventSource::Disk,
-        device_id: b.client().instance().device_id.clone(),
-        engine_started_at: b.client().system_status().await?.start_time,
-        last_id: 0,
-    };
+    let remote_cursor = verysync_sidecar::sync::EventCursor::new(
+        verysync_sidecar::sync::EventSource::Disk,
+        b.client().instance().device_id.clone(),
+        b.client().system_status().await?.start_time,
+        0,
+    )
+    .unwrap();
     let mut disk = b
         .client()
+        .sync()
         .subscribe_events(
-            verysync_sidecar::sync::EventOptions::default()
-                .resume_from(remote_cursor)?
-                .source(verysync_sidecar::sync::EventSource::Disk)?,
+            verysync_sidecar::sync::ManagementEventSource::new(
+                verysync_sidecar::sync::EventSource::Disk,
+                Some(remote_cursor),
+            )?,
+            verysync_sidecar::sync::EventStreamPolicy::default(),
         )
         .await?;
     let remote_changes = tokio::time::timeout(Duration::from_secs(15), async {
@@ -1323,8 +1370,8 @@ async fn version_policy(
             let item = disk.next().await.ok_or("remote disk stream ended")??;
             if let verysync_sidecar::sync::EventStreamItem::Event(event) = item {
                 assert_eq!(
-                    event.cursor.source,
-                    verysync_sidecar::sync::EventSource::Disk
+                    event.cursor.source(),
+                    &verysync_sidecar::sync::EventSource::Disk
                 );
                 assert!(!format!("{event:?}").contains("version-sample.bin"));
                 if event.kind == verysync_sidecar::sync::EventKind::RemoteChangeDetected
@@ -1350,7 +1397,9 @@ async fn version_policy(
             verysync_sidecar::files::VersioningTarget::Folder(&bf.id),
             Some(&policy),
             None,
-            OperationOptions::new(Duration::from_secs(15)),
+            OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
+            ),
         )
         .await?;
     assert!(!observed.write.dispatched && observed.original?.is_none());
@@ -1399,7 +1448,7 @@ async fn version_policy(
         .files()
         .folder_versions(
             &bf.id,
-            Some(&TargetPath::local(Path::new("version-sample.bin"))),
+            Some(&verysync_sidecar::RelativeSubpath::parse("version-sample.bin").unwrap()),
         )
         .await?;
     assert!(prefixed.0.is_empty());
@@ -1410,14 +1459,14 @@ async fn version_policy(
     let exit = crate::lifecycle::shutdown(a).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     let restore = [FileVersionRestore::new(
-        TargetPath::local("version-sample.bin"),
+        verysync_sidecar::RelativeSubpath::parse("version-sample.bin").unwrap(),
         stamp,
     )?];
-    let expected = [RestoreFileExpectation {
-        path: TargetPath::local("version-sample.bin"),
-        bytes: old.len() as u64,
-        sha256: Sha256::digest(old).into(),
-    }];
+    let expected = [RestoreFileExpectation::new(
+        verysync_sidecar::RelativeSubpath::parse("version-sample.bin").unwrap(),
+        old.len() as u64,
+        Sha256::digest(old).into(),
+    )];
     let request = || VerifiedRestoreSelection::Files {
         versions: &restore,
         expected: &expected,
@@ -1428,7 +1477,9 @@ async fn version_policy(
         .restore_versions_and_verify(
             &bf.id,
             request(),
-            OperationOptions::new(Duration::from_secs(15)),
+            OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
+            ),
         )
         .await?;
     assert!(
@@ -1464,7 +1515,9 @@ async fn version_policy(
         .restore_versions_and_verify(
             &bf.id,
             request(),
-            OperationOptions::new(Duration::from_secs(15)),
+            OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
+            ),
         )
         .await?;
     assert_eq!(
@@ -1610,7 +1663,13 @@ async fn trashcan_restore(
         .restore_file_versions(
             &bf.id,
             &[FileVersionRestore::new(
-                TargetPath::local(relative),
+                verysync_sidecar::RelativeSubpath::parse(
+                    &relative
+                        .to_str()
+                        .unwrap()
+                        .replace(std::path::MAIN_SEPARATOR, "/"),
+                )
+                .unwrap(),
                 history.0[key][0].version_time.clone(),
             )?],
         )
@@ -1649,21 +1708,23 @@ async fn public_free_audit_settings_report_unretained_enable_and_empty_pages() -
 }
 
 async fn free_audit(core: &mut ManagedInstance) -> TestResult {
-    use verysync_sidecar::files::AuditHistorySettings;
-
     let initial = core.client().files().audit_history_settings().await?;
     assert!(!initial.enabled);
     let update = core
         .client()
         .files()
-        .set_audit_history_settings(AuditHistorySettings {
-            enabled: true,
-            maximum_records: initial.maximum_records,
-        })
+        .set_audit_history_settings(verysync_sidecar::files::AuditHistoryPolicy::new(
+            true,
+            initial.maximum_records,
+        )?)
         .await?;
     assert!(!update.requested_fields_match && !update.configuration.enabled);
     for page in [1, 2] {
-        let result = core.client().files().audit_history(page, 10).await?;
+        let result = core
+            .client()
+            .files()
+            .audit_history(verysync_sidecar::ListPage::new(page, 10)?)
+            .await?;
         assert_eq!(result.total, 0);
         assert!(result.records.is_none() && result.error.is_none());
     }
@@ -1673,7 +1734,14 @@ async fn free_audit(core: &mut ManagedInstance) -> TestResult {
         started,
         core.client().files().reset_audit_history().await,
     )?;
-    assert_eq!(core.client().files().audit_history(1, 10).await?.total, 0);
+    assert_eq!(
+        core.client()
+            .files()
+            .audit_history(verysync_sidecar::ListPage::new(1, 10)?)
+            .await?
+            .total,
+        0
+    );
     let exit = crate::lifecycle::shutdown(core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     Ok(())
@@ -1705,7 +1773,7 @@ async fn directory_restore(
     a: &mut ManagedInstance,
     b: &mut ManagedInstance,
 ) -> TestResult {
-    use verysync_sidecar::{files::DirectoryVersionOrder, files::VersionedDirectory};
+    use verysync_sidecar::{files::DirectoryVersionOrder, folders::FolderScope};
 
     let source = root.join("source");
     let receive = root.join("receive");
@@ -1765,7 +1833,10 @@ async fn directory_restore(
     let nested_catalog = b
         .client()
         .files()
-        .folder_versions(&bf.id, Some(&TargetPath::local(Path::new("nested"))))
+        .folder_versions(
+            &bf.id,
+            Some(&verysync_sidecar::RelativeSubpath::parse("nested").unwrap()),
+        )
         .await?;
     assert!(root_catalog.0.values().any(|versions| !versions.is_empty()));
     assert!(nested_catalog
@@ -1779,13 +1850,21 @@ async fn directory_restore(
     // the selected archive before it is restored. Establish distinct archive
     // generations explicitly; keep every 30-second content deadline unchanged.
     tokio::time::sleep(Duration::from_millis(1100)).await;
-    let scope = VersionedDirectory::Path(TargetPath::local(Path::new("nested")));
+    let scope = FolderScope::Subpath(verysync_sidecar::RelativeSubpath::parse("nested").unwrap());
     let expected: Vec<_> = relative[1..]
         .iter()
-        .map(|path| RestoreFileExpectation {
-            path: TargetPath::local(path),
-            bytes: old.len() as u64,
-            sha256: Sha256::digest(old).into(),
+        .map(|path| {
+            RestoreFileExpectation::new(
+                verysync_sidecar::RelativeSubpath::parse(
+                    &path
+                        .to_str()
+                        .unwrap()
+                        .replace(std::path::MAIN_SEPARATOR, "/"),
+                )
+                .unwrap(),
+                old.len() as u64,
+                Sha256::digest(old).into(),
+            )
         })
         .collect();
     let restore = |expected| VerifiedRestoreSelection::Directory {
@@ -1799,12 +1878,14 @@ async fn directory_restore(
         .restore_versions_and_verify(
             &bf.id,
             restore(&expected[..1]),
-            OperationOptions::new(Duration::from_secs(15)),
+            OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
+            ),
         )
         .await?;
     assert!(matches!(
         incomplete.original,
-        Err(verysync_sidecar::Error::ArchiveRestorePrecondition { .. })
+        Err(verysync_sidecar::Error::PreconditionFailed { .. })
     ));
     assert!(!incomplete.write.dispatched);
     for path in &relative {
@@ -1819,7 +1900,9 @@ async fn directory_restore(
         .restore_versions_and_verify(
             &bf.id,
             restore(&expected),
-            OperationOptions::new(Duration::from_secs(15)),
+            OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
+            ),
         )
         .await?;
     assert_eq!(result.files.len(), expected.len());
@@ -1867,11 +1950,7 @@ async fn directory_restore(
     let result = b
         .client()
         .files()
-        .restore_directory_versions(
-            &bf.id,
-            &VersionedDirectory::FolderRoot,
-            DirectoryVersionOrder::Oldest,
-        )
+        .restore_directory_versions(&bf.id, &FolderScope::Root, DirectoryVersionOrder::Oldest)
         .await?;
     assert_eq!(result.error_count(), 0);
     use sha2::{Digest, Sha256};
@@ -1925,7 +2004,9 @@ async fn staggered_external(
     let last = b"final external version data";
     std::fs::write(source.join(name), old)?;
     let (af, bf) = register(a, b, &source, &receive).await?;
-    let location = VersionArchiveLocation::BasicDirectory(TargetPath::local(&archive));
+    let location = VersionArchiveLocation::BasicDirectory(TargetPath::local(
+        verysync_sidecar::LocalAbsolutePath::parse(&archive).unwrap(),
+    ));
     let changed = b
         .client()
         .files()

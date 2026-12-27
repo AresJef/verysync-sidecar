@@ -12,7 +12,7 @@ feature. A positive licensed native gateway session remains pending acceptance.
 
 `DeviceConfig` and `DeviceDefaults` preserve the optional native `allowTunnel`
 and `remoteGUIPort` fields. Missing fields stay missing. Explicit
-`DevicePatch::allow_tunnel()` and `remote_gui_port()` update only the selected
+`DevicePatch::allow_tunnel` and `remote_gui_port()` update only the selected
 fields. A port must be nonzero. Grant permission on the instance that is to
 accept remote management, for the appropriate peer identity; coordinate the
 native remote GUI port selection with the actual target listener. The library
@@ -47,12 +47,12 @@ if probe.tunnel_available() {
 ```
 
 For a connection, supply the gateway's explicit HTTP(S) base URL and the target
-instance's API key. `ConnectOptions::remote_tunnel()` appends the target device
+instance's API key. `ConnectOptions::remote_tunnel` appends the target device
 ID beneath that base path and sets the expected handshake identity to that
 target. Existing prefix paths are retained. Use the same request deadlines,
 response bounds and version policy options as an ordinary connection. The
 constructor rejects a Unix-socket gateway and performs no network request.
-`Client::connect()` then performs the normal read-only authenticated handshake;
+`Client::connect` then performs the normal read-only authenticated handshake;
 a different identity is an error. Losing this management connection does not
 imply the remote process stopped.
 

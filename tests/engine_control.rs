@@ -69,9 +69,9 @@ async fn folder_registration_workflow_verifies_created_and_joined_items_on_nativ
             ConnectOptions::new(endpoint(&fixture)?, ApiKey::new(fixture.api_key())?)
                 .expected_device_id(DeviceId::parse(fixture.device_id())?),
         ).await?;
-        let limit = || OperationOptions::new(Duration::from_secs(12));
+        let limit = || OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(12)).unwrap());
         let create = CreateFolderOptions::new(
-            FolderId::parse("new-synthetic-id")?, TargetPath::local(fixture.state_dir().join("new-data")),
+            FolderId::parse("new-synthetic-id")?, TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(fixture.state_dir().join("new-data")).unwrap()),
         ).label("new configured folder").paused(true);
         let registered = client.folders().create_and_verify(&create, limit()).await?;
         assert_eq!(registered.outcome, FolderConfigurationOutcome::CurrentMatches, "{registered:?}");
@@ -83,7 +83,7 @@ async fn folder_registration_workflow_verifies_created_and_joined_items_on_nativ
         let validated = client.folders().validate_share_key(&share.read_only_key).await?;
         let joined_id = validated.registration_id().clone();
         let joined = client.folders().join_and_verify(
-            &JoinFolderOptions::new(validated, TargetPath::local(fixture.state_dir().join("shared-data")))
+            &JoinFolderOptions::new(validated, TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(fixture.state_dir().join("shared-data")).unwrap()))
                 .paused(true),
             limit(),
         ).await?;
@@ -101,7 +101,10 @@ async fn folder_registration_workflow_verifies_created_and_joined_items_on_nativ
 fn endpoint(instance: &EngineFixture) -> verysync_sidecar::Result<ManagementEndpoint> {
     #[cfg(unix)]
     {
-        ManagementEndpoint::unix_socket(instance.state_dir().join("gui.sock"))
+        ManagementEndpoint::unix_socket(
+            verysync_sidecar::LocalAbsolutePath::parse(instance.state_dir().join("gui.sock"))
+                .unwrap(),
+        )
     }
     #[cfg(windows)]
     {
@@ -147,7 +150,7 @@ async fn connect_auth_version_and_identity_through_the_public_api() -> TestResul
         ConnectOptions::new(endpoint(&instance)?, ApiKey::new("synthetic-invalid-key")?);
     assert!(matches!(
         Client::connect(wrong_key).await,
-        Err(Error::AccessDenied { response }) if response.status() == 403
+        Err(Error::AccessDenied { response, .. }) if response.status() == 403
     ));
 
     let wrong_id =
@@ -314,8 +317,10 @@ async fn status_queries_report_real_synthetic_folder_counts_through_public_api()
     fs::create_dir(folder_path.join(marker))?;
     configuration["id"] = serde_json::json!(id.as_str());
     configuration["label"] = serde_json::json!("Synthetic status fixture");
-    configuration["path"] =
-        serde_json::json!(TargetPath::local(folder_path.clone()).to_protocol()?);
+    configuration["path"] = serde_json::json!(TargetPath::local(
+        verysync_sidecar::LocalAbsolutePath::parse(folder_path.clone()).unwrap()
+    )
+    .to_protocol()?);
     configuration["paused"] = serde_json::json!(false);
     let created = instance
         .request(Method::POST, "/rest/config/folders")?
@@ -382,16 +387,16 @@ async fn fixture_research_folder_post_conflicts_and_conditions() -> TestResult {
         let mut defaults=instance.read_json("/rest/config/defaults/folder").await?;
         defaults["id"]=serde_json::json!("sidecar-contract-research");
         defaults["label"]=serde_json::json!("original");
-        defaults["path"]=serde_json::json!(TargetPath::local(first.clone()).to_protocol()?);
+        defaults["path"]=serde_json::json!(TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(first.clone()).unwrap()).to_protocol()?);
         defaults["paused"]=serde_json::json!(true);
         let first_http=instance.request(Method::POST,"/rest/config/folders")?.json(&defaults).send().await?.status().as_u16();
         let original=instance.read_json("/rest/config/folders/sidecar-contract-research").await?;
         defaults["label"]=serde_json::json!("replacement");
-        defaults["path"]=serde_json::json!(TargetPath::local(second.clone()).to_protocol()?);
+        defaults["path"]=serde_json::json!(TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(second.clone()).unwrap()).to_protocol()?);
         let duplicate_http=instance.request(Method::POST,"/rest/config/folders")?.json(&defaults).send().await?.status().as_u16();
         let replacement=instance.read_json("/rest/config/folders/sidecar-contract-research").await?;
         defaults["id"]=serde_json::json!("sidecar-contract-condition");
-        defaults["path"]=serde_json::json!(TargetPath::local(conditional).to_protocol()?);
+        defaults["path"]=serde_json::json!(TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(conditional).unwrap()).to_protocol()?);
         let conditional_http=instance.request(Method::POST,"/rest/config/folders")?.header("If-Match","\"synthetic-stale-etag\"").json(&defaults).send().await?.status().as_u16();
         let conditional_lookup=instance.request(Method::GET,"/rest/config/folders/sidecar-contract-condition")?.send().await?.status().as_u16();
         defaults["id"] = serde_json::json!("sidecar-contract-research");
@@ -399,7 +404,7 @@ async fn fixture_research_folder_post_conflicts_and_conditions() -> TestResult {
         let if_none_http = instance.request(Method::POST,"/rest/config/folders")?
             .header("If-None-Match","*").json(&defaults).send().await?.status().as_u16();
         let after_if_none = instance.read_json("/rest/config/folders/sidecar-contract-research").await?;
-        Ok(serde_json::json!({"scope":"raw fixture contract research, not public create-folder acceptance","first_http":first_http,"duplicate_http":duplicate_http,"original_label_correct":original["label"]=="original","duplicate_replaced_label":replacement["label"]=="replacement","duplicate_replaced_path":replacement["path"]==TargetPath::local(second).to_protocol()?,"config_etag_present":etag_present,"stale_if_match_http":conditional_http,"conditional_resource_lookup_http":conditional_lookup,"if_none_match_star_http":if_none_http,"if_none_match_replaced_label":after_if_none["label"]=="if-none-match-replacement","original_file_sha_unchanged":Sha256::digest(fs::read(file)?)==before}))
+        Ok(serde_json::json!({"scope":"raw fixture contract research, not public create-folder acceptance","first_http":first_http,"duplicate_http":duplicate_http,"original_label_correct":original["label"]=="original","duplicate_replaced_label":replacement["label"]=="replacement","duplicate_replaced_path":replacement["path"]==TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(second).unwrap()).to_protocol()?,"config_etag_present":etag_present,"stale_if_match_http":conditional_http,"conditional_resource_lookup_http":conditional_lookup,"if_none_match_star_http":if_none_http,"if_none_match_replaced_label":after_if_none["label"]=="if-none-match-replacement","original_file_sha_unchanged":Sha256::digest(fs::read(file)?)==before}))
     }.await;
     let stopped = instance.shutdown().await;
     let observation = observation?;
@@ -460,7 +465,7 @@ async fn folder_create_read_conflicts_and_existing_data_through_public_api() -> 
         let fresh=instance.state_dir().join("created by API 中文");
         let absent_before=!fresh.exists();
         let id=FolderId::parse("sidecar-created-folder")?;
-        let options=CreateFolderOptions::new(id.clone(),TargetPath::local(fresh.clone())).label("Created folder 中文").paused(false);
+        let options=CreateFolderOptions::new(id.clone(),TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(fresh.clone()).unwrap())).label("Created folder 中文").paused(false);
         let created=client.folders().create(&options).await?;
         let deadline=Instant::now()+Duration::from_secs(15);
         while !fresh.is_dir() {
@@ -468,24 +473,24 @@ async fn folder_create_read_conflicts_and_existing_data_through_public_api() -> 
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
         let configured=client.folders().get(&id).await?;
-        let duplicate=client.folders().create(&CreateFolderOptions::new(id.clone(),TargetPath::local(fresh.clone())).label("must not overwrite")).await;
-        let path_conflict=client.folders().create(&CreateFolderOptions::new(FolderId::parse("sidecar-other-id")?,TargetPath::local(fresh.clone()))).await;
+        let duplicate=client.folders().create(&CreateFolderOptions::new(id.clone(),TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(fresh.clone()).unwrap())).label("must not overwrite")).await;
+        let path_conflict=client.folders().create(&CreateFolderOptions::new(FolderId::parse("sidecar-other-id")?,TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(fresh.clone()).unwrap()))).await;
         let after=client.folders().get(&id).await?;
         let existing=instance.state_dir().join("existing synthetic directory");fs::create_dir(&existing)?;
         let file=existing.join("retained.txt");fs::write(&file,b"retain pre-existing synthetic bytes")?;
         let hash=Sha256::digest(fs::read(&file)?);
         let existing_id=FolderId::parse("sidecar-existing-directory")?;
-        let added=client.folders().create(&CreateFolderOptions::new(existing_id.clone(),TargetPath::local(existing.clone())).paused(true)).await?;
+        let added=client.folders().create(&CreateFolderOptions::new(existing_id.clone(),TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(existing.clone()).unwrap())).paused(true)).await?;
         let alias_id = FolderId::parse("sidecar-explicit-shared-path")?;
-        let alias = client.folders().create(&CreateFolderOptions::new(alias_id.clone(),TargetPath::local(existing.clone())).paused(true).allow_shared_path(true)).await?;
+        let alias = client.folders().create(&CreateFolderOptions::new(alias_id.clone(),TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(existing.clone()).unwrap())).paused(true).allow_shared_path(true)).await?;
         let race_id=FolderId::parse("sidecar-concurrent-create")?;
-        let first=CreateFolderOptions::new(race_id.clone(),TargetPath::local(instance.state_dir().join("race-first"))).paused(true);
-        let second=CreateFolderOptions::new(race_id.clone(),TargetPath::local(instance.state_dir().join("race-second"))).paused(true);
+        let first=CreateFolderOptions::new(race_id.clone(),TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(instance.state_dir().join("race-first")).unwrap())).paused(true);
+        let second=CreateFolderOptions::new(race_id.clone(),TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(instance.state_dir().join("race-second")).unwrap())).paused(true);
         let cloned=client.clone();let (one,two)=tokio::join!(client.folders().create(&first),cloned.folders().create(&second));
         let successes=usize::from(one.is_ok())+usize::from(two.is_ok());
-        let conflicts=usize::from(matches!(one,Err(Error::FolderAlreadyExists{..})))+usize::from(matches!(two,Err(Error::FolderAlreadyExists{..})));
+        let conflicts=usize::from(matches!(one,Err(Error::FolderAlreadyExists { .. })))+usize::from(matches!(two,Err(Error::FolderAlreadyExists { .. })));
         let list=client.folders().list().await?;
-        Ok(serde_json::json!({"new_directory_absent_before":absent_before,"official_engine_created_directory":fresh.is_dir(),"id_correct":created.id==id,"path_correct":configured.path.to_protocol()?==TargetPath::local(fresh).to_protocol()?,"label_correct":after.label=="Created folder 中文","duplicate_rejected":matches!(duplicate,Err(Error::FolderAlreadyExists{..})),"identical_path_rejected":matches!(path_conflict,Err(Error::FolderPathAlreadyConfigured{..})),"existing_directory_registered":added.id==existing_id && added.paused,"explicit_shared_path_registered":alias.id==alias_id && alias.paused,"original_file_sha_unchanged":Sha256::digest(fs::read(file)?)==hash,"concurrent_successes":successes,"concurrent_conflicts":conflicts,"single_concurrent_id":list.iter().filter(|folder|folder.id==race_id).count()==1,"upstream_defaults_retained":created.extra.contains_key("markerName") && created.extra.contains_key("devices")}))
+        Ok(serde_json::json!({"new_directory_absent_before":absent_before,"official_engine_created_directory":fresh.is_dir(),"id_correct":created.id==id,"path_correct":configured.path.to_protocol()?==TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(fresh).unwrap()).to_protocol()?,"label_correct":after.label=="Created folder 中文","duplicate_rejected":matches!(duplicate,Err(Error::FolderAlreadyExists { .. })),"identical_path_rejected":matches!(path_conflict,Err(Error::FolderPathAlreadyConfigured { .. })),"existing_directory_registered":added.id==existing_id && added.paused,"explicit_shared_path_registered":alias.id==alias_id && alias.paused,"original_file_sha_unchanged":Sha256::digest(fs::read(file)?)==hash,"concurrent_successes":successes,"concurrent_conflicts":conflicts,"single_concurrent_id":list.iter().filter(|folder|folder.id==race_id).count()==1,"upstream_defaults_retained":created.extra.contains_key("markerName") && created.extra.contains_key("devices")}))
     }.await;
     let stopped = instance.shutdown().await;
     let report = verified?;
@@ -536,10 +541,10 @@ async fn folder_update_pause_preserves_fields_and_resumes_actual_indexing() -> T
         fs::write(&file, b"synthetic before pause\n")?;
         let before_hash = Sha256::digest(fs::read(&file)?);
         let id = FolderId::parse("sidecar-update 中文?#%")?;
-        let original = client.folders().create(&CreateFolderOptions::new(id.clone(),TargetPath::local(path.clone()))
+        let original = client.folders().create(&CreateFolderOptions::new(id.clone(),TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(path.clone()).unwrap()))
             .label("Before").paused(false)).await?;
         let other_id = FolderId::parse("sidecar-unaffected-folder")?;
-        let other = client.folders().create(&CreateFolderOptions::new(other_id.clone(),TargetPath::local(instance.state_dir().join("other folder")))
+        let other = client.folders().create(&CreateFolderOptions::new(other_id.clone(),TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(instance.state_dir().join("other folder")).unwrap()))
             .label("Untouched").paused(true)).await?;
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -596,7 +601,7 @@ async fn folder_update_pause_preserves_fields_and_resumes_actual_indexing() -> T
             "unknown_fields_preserved":final_folder.extra==original.extra,
             "unrelated_folder_preserved":other_after.id==other.id && other_after.label==other.label && other_after.paused==other.paused && other_after.extra==other.extra,
             "device_pause_and_options_unchanged":config_before["devices"]==config_after["devices"] && config_before["options"]==config_after["options"],
-            "missing_target_rejected":matches!(missing,Err(Error::FolderNotFound{..}))
+            "missing_target_rejected":matches!(missing,Err(Error::FolderNotFound { .. }))
         }))
     }.await;
     let stopped = instance.shutdown().await;
@@ -645,9 +650,14 @@ async fn folder_workflow_separates_paused_configuration_from_live_state() -> Tes
         let created = client
             .folders()
             .create(
-                &CreateFolderOptions::new(folder.clone(), TargetPath::local(&sample_root))
-                    .label("Original folder")
-                    .paused(false),
+                &CreateFolderOptions::new(
+                    folder.clone(),
+                    TargetPath::local(
+                        verysync_sidecar::LocalAbsolutePath::parse(&sample_root).unwrap(),
+                    ),
+                )
+                .label("Original folder")
+                .paused(false),
             )
             .await?;
         let changed = client
@@ -655,7 +665,9 @@ async fn folder_workflow_separates_paused_configuration_from_live_state() -> Tes
             .update_and_verify(
                 &folder,
                 &FolderPatch::default().label("Verified folder"),
-                OperationOptions::new(Duration::from_secs(15)),
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
+                ),
             )
             .await?;
         assert_eq!(changed.completion(), OperationCompletion::Completed);
@@ -669,7 +681,9 @@ async fn folder_workflow_separates_paused_configuration_from_live_state() -> Tes
                 &folder,
                 true,
                 Some(FolderState::Paused),
-                OperationOptions::new(Duration::from_secs(3)),
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap(),
+                ),
             )
             .await?;
         assert_eq!(pause.outcome, FolderConfigurationOutcome::CurrentMatches);
@@ -690,7 +704,9 @@ async fn folder_workflow_separates_paused_configuration_from_live_state() -> Tes
                 &folder,
                 true,
                 None,
-                OperationOptions::new(Duration::from_secs(15)),
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
+                ),
             )
             .await?;
         assert_eq!(same.outcome, FolderConfigurationOutcome::AlreadyMatched);
@@ -703,7 +719,9 @@ async fn folder_workflow_separates_paused_configuration_from_live_state() -> Tes
                 &folder,
                 false,
                 Some(FolderState::Idle),
-                OperationOptions::new(Duration::from_secs(25)),
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(25)).unwrap(),
+                ),
             )
             .await?;
         assert_eq!(resume.completion(), OperationCompletion::Completed);
@@ -763,10 +781,10 @@ async fn folder_unregistration_workflow_preserves_native_files_and_unrelated_reg
             fs::write(&sample, format!("Synthetic content for {label}"))?;
             let original_hash = Sha256::digest(fs::read(&sample)?);
             let id = FolderId::parse(label)?;
-            client.folders().create(&CreateFolderOptions::new(id.clone(), TargetPath::local(path)).paused(true)).await?;
+            client.folders().create(&CreateFolderOptions::new(id.clone(), TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(path).unwrap())).paused(true)).await?;
             samples.push((id, sample, original_hash));
         }
-        let opts = || OperationOptions::new(Duration::from_secs(12));
+        let opts = || OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(12)).unwrap());
         let result = client.folders().unregister_and_verify(&samples[0].0, opts()).await?;
         assert_eq!(result.outcome, FolderUnregistrationOutcome::Absent);
         assert!(result.write.dispatched && result.write.response_complete);
@@ -813,9 +831,9 @@ async fn folder_remove_keep_files_preserves_samples_and_unrelated_configuration(
         let other_file=other_path.join("untouched.txt");fs::write(&other_file,b"unrelated synthetic file\n")?;
         let other_hash=Sha256::digest(fs::read(&other_file)?);
         let id=FolderId::parse("sidecar-remove 中文?#%")?;
-        client.folders().create(&CreateFolderOptions::new(id.clone(),TargetPath::local(path.clone())).label("Unregister target").paused(false)).await?;
+        client.folders().create(&CreateFolderOptions::new(id.clone(),TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(path.clone()).unwrap())).label("Unregister target").paused(false)).await?;
         let other_id=FolderId::parse("sidecar-keep-configured")?;
-        let other=client.folders().create(&CreateFolderOptions::new(other_id.clone(),TargetPath::local(other_path.clone())).label("Keep configured").paused(true)).await?;
+        let other=client.folders().create(&CreateFolderOptions::new(other_id.clone(),TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(other_path.clone()).unwrap())).label("Keep configured").paused(true)).await?;
         let deadline=Instant::now()+Duration::from_secs(30);
         loop {
             if client.folders().status(&id).await.is_ok_and(|s|s.local_files==Some(1) && s.state==Some(FolderState::Idle)){break;}
@@ -826,19 +844,19 @@ async fn folder_remove_keep_files_preserves_samples_and_unrelated_configuration(
         let missing_before=client.folders().remove_keep_files(&FolderId::parse("sidecar-no-such-removal")?).await;
         let target_survived_wrong_id=client.folders().get(&id).await?.id==id;
         let removed=client.folders().remove_keep_files(&id).await?;
-        let absent=matches!(client.folders().get(&id).await,Err(Error::FolderNotFound{..}));
+        let absent=matches!(client.folders().get(&id).await,Err(Error::FolderNotFound { .. }));
         let missing_after=client.folders().remove_keep_files(&id).await;
         let other_after=client.folders().get(&other_id).await?;
         let after=instance.read_json("/rest/config").await?;
         Ok(serde_json::json!({
             "absence_readback":removed.configuration_absent && absent,
-            "previous_target_correct":removed.previous_configuration.id==id && removed.previous_configuration.path.to_protocol()?==TargetPath::local(path.clone()).to_protocol()?,
+            "previous_target_correct":removed.previous_configuration.id==id && removed.previous_configuration.path.to_protocol()?==TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(path.clone()).unwrap()).to_protocol()?,
             "target_directory_retained":path.is_dir() && nested.is_dir(),
             "sample_sha_unchanged":Sha256::digest(fs::read(file)?)==hash,
             "unrelated_sample_sha_unchanged":Sha256::digest(fs::read(other_file)?)==other_hash,
             "unrelated_configuration_retained":other_after.id==other.id && other_after.label==other.label && other_after.path.to_protocol()?==other.path.to_protocol()? && other_after.paused==other.paused && other_after.extra==other.extra,
-            "wrong_id_rejected_before_mutation":matches!(missing_before,Err(Error::FolderNotFound{..})) && target_survived_wrong_id,
-            "already_removed_rejected":matches!(missing_after,Err(Error::FolderNotFound{..})),
+            "wrong_id_rejected_before_mutation":matches!(missing_before,Err(Error::FolderNotFound { .. })) && target_survived_wrong_id,
+            "already_removed_rejected":matches!(missing_after,Err(Error::FolderNotFound { .. })),
             "devices_and_options_unchanged":before["devices"]==after["devices"] && before["options"]==after["options"]
         }))
     }.await;
@@ -862,12 +880,12 @@ async fn error_timeout_native_denial_http_diagnostics_and_connection_reuse() -> 
     let verified: TestResult<serde_json::Value> = async {
         let denied = Client::connect(ConnectOptions::new(endpoint(&instance)?,ApiKey::new("dedicated-incorrect-test-key")?)).await;
         let denial_safe = denied.as_ref().is_err_and(|error|!format!("{error:?} {error}").contains(instance.api_key()));
-        let access_denied = matches!(denied,Err(Error::AccessDenied { response }) if response.status()==403);
+        let access_denied = matches!(denied,Err(Error::AccessDenied { response, .. }) if response.status()==403);
         let client = Client::connect(ConnectOptions::new(endpoint(&instance)?,ApiKey::new(instance.api_key())?)
             .expected_device_id(DeviceId::parse(instance.device_id())?)).await?;
         let missing = client.folders().status(&FolderId::parse("sidecar-error-missing-folder")?).await;
         let (http_error, bounded_diagnostic) = match missing {
-            Err(Error::Http { response }) => (response.status()>=400,!response.body_bytes().is_empty() && response.body_bytes().len()<=1024*1024),
+            Err(Error::Http { response, .. }) => (response.status()>=400,!response.body_bytes().is_empty() && response.body_bytes().len()<=1024*1024),
             _ => (false,false),
         };
         let after = client.system_status().await?;
@@ -895,9 +913,9 @@ async fn error_timeout_and_cancellation_preserve_actual_applied_mutation() -> Te
             let proxy=ResponseProxy::start(&instance,fault).await?;
             let timeout=if name=="deadline" {Duration::from_secs(1)} else {Duration::from_secs(10)};
             let client=Client::connect(ConnectOptions::new(proxy.endpoint(),ApiKey::new(instance.api_key())?)
-                .expected_device_id(DeviceId::parse(instance.device_id())?).request_timeout(timeout)?).await?;
+                .expected_device_id(DeviceId::parse(instance.device_id())?).request_timeout(verysync_sidecar::NonZeroTimeout::new(timeout).unwrap())).await?;
             let id=FolderId::parse(&format!("sidecar-error-{name}"))?;
-            let options=CreateFolderOptions::new(id.clone(),TargetPath::local(instance.state_dir().join(name))).paused(true);
+            let options=CreateFolderOptions::new(id.clone(),TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(instance.state_dir().join(name)).unwrap())).paused(true);
             let mut pending=Box::pin(client.folders().create(&options));
             let failure_correct=if name=="cancelled" {
                 tokio::select! {
@@ -911,8 +929,8 @@ async fn error_timeout_and_cancellation_preserve_actual_applied_mutation() -> Te
                 tokio::time::timeout(Duration::from_secs(5),proxy.mutation_applied()).await?;
                 let safe=!format!("{error:?} {error}").contains(instance.api_key());
                 safe && if name=="deadline" {
-                    matches!(error,Error::MutationOutcomeUnknown { source,.. } if matches!(*source,Error::Timeout {..}))
-                } else {matches!(error,Error::MutationOutcomeUnknown {..})}
+                    matches!(error,Error::MutationOutcomeUnknown { source,.. } if matches!(*source,Error::Timeout { .. }))
+                } else {matches!(error,Error::MutationOutcomeUnknown { .. })}
             };
             proxy.release_response();
             let observed=client.folders().get(&id).await?;
@@ -920,7 +938,7 @@ async fn error_timeout_and_cancellation_preserve_actual_applied_mutation() -> Te
             let identity=client.system_status().await?.device_id.as_str()==instance.device_id();
             let posts=proxy.post_count();
             proxy.finish().await?;
-            reports.push(serde_json::json!({"case":name,"failure_or_cancellation_correct":failure_correct,"actual_mutation_read_back":observed.id==id && observed.paused,"no_automatic_write_retry":posts==1,"repeated_create_rejected_without_write":matches!(repeated,Err(Error::FolderAlreadyExists {..})) && posts==1,"same_client_remains_usable":identity,"proxy_joined":true}));
+            reports.push(serde_json::json!({"case":name,"failure_or_cancellation_correct":failure_correct,"actual_mutation_read_back":observed.id==id && observed.paused,"no_automatic_write_retry":posts==1,"repeated_create_rejected_without_write":matches!(repeated,Err(Error::FolderAlreadyExists { .. })) && posts==1,"same_client_remains_usable":identity,"proxy_joined":true}));
         }
         Ok(serde_json::Value::Array(reports))
     }.await;
@@ -951,14 +969,14 @@ async fn raw_request_uses_owned_management_connection_and_preserves_actual_resul
     )
     .await?;
     let verified:TestResult<serde_json::Value>=async {
-        let version=client.raw_request(&RawRequest::new(RawMethod::Get,["rest","system","version"],RequestEffect::ReadOnly)?).await?;
+        let version=client.raw_request(RawRequest::new(RawMethod::Get,["rest","system","version"],RequestEffect::ReadOnly)?).await?;
         let decoded:serde_json::Value=serde_json::from_slice(version.body_bytes())?;
         let id=FolderId::parse("sidecar-raw 中文?#%")?;
-        client.folders().create(&CreateFolderOptions::new(id.clone(),TargetPath::local(instance.state_dir().join("raw request synthetic folder"))).label("Before raw").paused(true)).await?;
-        let updated=client.raw_request(&RawRequest::new(RawMethod::Patch,["rest","config","folders",id.as_str()],RequestEffect::MayModify)?
+        client.folders().create(&CreateFolderOptions::new(id.clone(),TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(instance.state_dir().join("raw request synthetic folder")).unwrap())).label("Before raw").paused(true)).await?;
+        let updated=client.raw_request(RawRequest::new(RawMethod::Patch,["rest","config","folders",id.as_str()],RequestEffect::MayModify)?
             .json_body(&serde_json::json!({"label":"Updated through raw"}))?).await?;
         let after=client.folders().get(&id).await?;
-        let missing=client.raw_request(&RawRequest::new(RawMethod::Get,["rest","sidecar-no-such-route"],RequestEffect::ReadOnly)?).await?;
+        let missing=client.raw_request(RawRequest::new(RawMethod::Get,["rest","sidecar-no-such-route"],RequestEffect::ReadOnly)?).await?;
         let status=client.system_status().await?;
         Ok(serde_json::json!({"raw_version_status":version.status()==200,"raw_version_body":decoded["version"]==verysync_sidecar::BASELINE_ENGINE_VERSION,"raw_headers_retained":version.headers().any(|(name,_)|name=="content-type"),"explicit_raw_mutation_ack":(200..300).contains(&updated.status()),"actual_label_read_back":after.label=="Updated through raw" && after.paused,"unknown_route_status_retained":missing.status()==404,"unknown_route_body_retained":!missing.body_bytes().is_empty(),"same_selected_identity":status.device_id.as_str()==instance.device_id(),"debug_omits_key":!format!("{version:?} {updated:?} {missing:?}").contains(instance.api_key())}))
     }.await;

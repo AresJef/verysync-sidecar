@@ -6,13 +6,26 @@ use verysync_sidecar::{
 };
 
 /// Require authenticated readiness after restarting the same program.
+///
+/// # Errors
+///
+/// Returns an error if the managed restart request fails.
 pub async fn restart(core: &mut ManagedInstance) -> Result<()> {
     restart_within(core, Duration::from_secs(30)).await
 }
 
 /// Require authenticated readiness within the caller's total restart budget.
+///
+/// # Errors
+///
+/// Returns an error if the managed restart request fails.
 pub async fn restart_within(core: &mut ManagedInstance, timeout: Duration) -> Result<()> {
-    let report = core.restart(None, OperationOptions::new(timeout)).await?;
+    let report = core
+        .restart(
+            None,
+            OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(timeout).unwrap()),
+        )
+        .await?;
     assert!(
         report.transition.is_some(),
         "restart must reach authenticated readiness: timeout={timeout:?}, completion={:?}, shutdown.original={:?}, startup_error={:?}",
@@ -24,6 +37,10 @@ pub async fn restart_within(core: &mut ManagedInstance, timeout: Duration) -> Re
 }
 
 /// Accept a later exit of the same generation, retaining the first error otherwise.
+///
+/// # Errors
+///
+/// Returns an error if shutdown fails and no later observation confirms exit.
 pub fn confirmed_exit(
     report: verysync_sidecar::managed::ManagedShutdownReport,
 ) -> Result<ManagedExit> {
@@ -31,6 +48,10 @@ pub fn confirmed_exit(
 }
 
 /// Identify pre-dispatch failures without inferring the route from the SDK error.
+///
+/// # Errors
+///
+/// Returns an error if shutdown fails and no later observation confirms exit.
 pub fn confirmed_exit_stage(
     stage: &'static str,
     report: verysync_sidecar::managed::ManagedShutdownReport,
@@ -63,13 +84,23 @@ pub fn confirmed_exit_stage(
 }
 
 /// Use the full shutdown budget without sending another request.
+///
+/// # Errors
+///
+/// Returns an error if the shutdown request fails or exit remains unconfirmed.
 pub async fn shutdown(core: &mut ManagedInstance) -> Result<ManagedExit> {
     shutdown_within(core, Duration::from_secs(20)).await
 }
 
 /// Reserve time for passive exit confirmation after the initial graceful wait.
+///
+/// # Errors
+///
+/// Returns an error if the shutdown request fails or exit remains unconfirmed.
 pub async fn shutdown_within(core: &mut ManagedInstance, timeout: Duration) -> Result<ManagedExit> {
-    core.shutdown(OperationOptions::new(timeout))
-        .await
-        .and_then(confirmed_exit)
+    core.shutdown(OperationOptions::new(
+        verysync_sidecar::NonZeroTimeout::new(timeout).unwrap(),
+    ))
+    .await
+    .and_then(confirmed_exit)
 }

@@ -1,7 +1,11 @@
 //! Hold the exact synthetic engine while a separate application borrows it.
 
-use std::{fs, path::PathBuf, time::Duration};
-use verysync_sidecar::{LocalProgram, ManagedInstance, ManagedOptions, ManagementEndpoint};
+use std::{fs, path::PathBuf};
+use verysync_sidecar::{
+    managed::{HttpLocalApiPolicy, LoopbackEndpoint, ManagedBindTarget},
+    LocalAbsolutePath, LocalProgram, ManagedInstance, ManagedOptions, ManagementEndpoint,
+    NonZeroTimeout,
+};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -11,15 +15,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let url = args.next().ok_or("missing private listener")?;
     let ready = PathBuf::from(args.next().ok_or("missing private rendezvous file")?);
     let options = ManagedOptions::new(
-        LocalProgram::new(program)?,
-        &state,
-        ManagementEndpoint::http(url.to_str().ok_or("invalid loopback URL")?)?,
+        LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(program)?),
+        LocalAbsolutePath::parse(&state)?,
+        ManagedBindTarget::LoopbackHttp {
+            endpoint: LoopbackEndpoint::new(ManagementEndpoint::http(
+                url.to_str().ok_or("invalid loopback URL")?,
+            )?)?,
+            local_api: HttpLocalApiPolicy::Preserve,
+        },
     )?;
     let mut core = ManagedInstance::start(options).await?;
     let owned: Result<(), Box<dyn std::error::Error>> = async {
         use std::io::Read;
         let mut bytes = Vec::new();
-        fs::File::open(state.join("setting.dat"))?.take(1_048_577).read_to_end(&mut bytes)?;
+        fs::File::open(state.join("setting.dat"))?
+            .take(1_048_577)
+            .read_to_end(&mut bytes)?;
         if bytes.len() > 1_048_576 {
             return Err("fixture configuration exceeds observation bound".into());
         }
@@ -48,7 +59,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     .await;
     let report = core
-        .shutdown(verysync_sidecar::OperationOptions::new(Duration::from_secs(20)))
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            NonZeroTimeout::from_secs(20)?,
+        ))
         .await?;
     let exit = match report.confirmed_exit() {
         Some(exit) => exit.clone(),

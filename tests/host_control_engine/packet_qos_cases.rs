@@ -153,7 +153,12 @@ async fn packet_class(ip_version: u8) -> TestResult {
                     .admin()
                     .change_preferences(
                         verysync_sidecar::admin::PreferenceChange::Network(&network),
-                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                        verysync_sidecar::OperationOptions::new(
+                            verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(
+                                30,
+                            ))
+                            .unwrap(),
+                        ),
                     )
                     .await?,
             );
@@ -164,7 +169,12 @@ async fn packet_class(ip_version: u8) -> TestResult {
                         verysync_sidecar::admin::PreferenceChange::General(
                             &GeneralOptionsPatch::default().disable_system_sleep_on_sync(false),
                         ),
-                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                        verysync_sidecar::OperationOptions::new(
+                            verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(
+                                30,
+                            ))
+                            .unwrap(),
+                        ),
                     )
                     .await?,
             );
@@ -190,7 +200,10 @@ async fn packet_class(ip_version: u8) -> TestResult {
                     verysync_sidecar::admin::PreferenceChange::General(
                         &GeneralOptionsPatch::default().traffic_class(selected),
                     ),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap(),
+                    ),
                 )
                 .await?,
         );
@@ -217,7 +230,7 @@ async fn packet_class(ip_version: u8) -> TestResult {
                             .allowed_transports(vec![DeviceTransport::Tcp])
                             .advanced_configuration(
                                 DeviceAdvancedPatch::default().num_connections(1),
-                            )?,
+                            ),
                     ),
                 )
                 .await?;
@@ -236,12 +249,26 @@ async fn packet_class(ip_version: u8) -> TestResult {
         let af = a
             .client()
             .folders()
-            .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
+            .join(
+                &JoinFolderOptions::new(
+                    rw,
+                    TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap()),
+                )
+                .paused(true),
+            )
             .await?;
         let bf = b
             .client()
             .folders()
-            .join(&JoinFolderOptions::new(ro, TargetPath::local(&received)).paused(true))
+            .join(
+                &JoinFolderOptions::new(
+                    ro,
+                    TargetPath::local(
+                        verysync_sidecar::LocalAbsolutePath::parse(&received).unwrap(),
+                    ),
+                )
+                .paused(true),
+            )
             .await?;
         a.client()
             .folders()

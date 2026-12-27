@@ -115,18 +115,18 @@ fn io_cause(error: &io::Error) -> Value {
 fn safe_error(error: &Error) -> Value {
     let (variant, stage_or_reason) = match error {
         Error::LocalIo { operation, .. } => ("LocalIo", Some(*operation)),
-        Error::Timeout { operation } => ("Timeout", Some(*operation)),
+        Error::Timeout { operation, .. } => ("Timeout", Some(*operation)),
         Error::Transport { operation, .. } => ("Transport", Some(*operation)),
-        Error::OperationWaitCancelled { operation } => ("OperationWaitCancelled", Some(*operation)),
-        Error::ResourceTransferRejected { reason } => ("ResourceTransferRejected", Some(*reason)),
-        Error::InvalidConfiguration { reason } => ("InvalidConfiguration", Some(*reason)),
+        Error::Cancelled { operation, .. } => ("OperationWaitCancelled", Some(*operation)),
+        Error::PreconditionFailed { reason, .. } => ("ResourceTransferRejected", Some(*reason)),
+        Error::InvalidInput { reason, .. } => ("InvalidInput", Some(*reason)),
         Error::InvalidResponse { operation, .. } => ("InvalidResponse", Some(*operation)),
         Error::IdentityMismatch { .. } => ("IdentityMismatch", None),
         Error::Authentication { .. } => ("Authentication", None),
         Error::AccessDenied { .. } => ("AccessDenied", None),
         Error::Http { .. } => ("Http", None),
         Error::Api { operation, .. } => ("Api", Some(*operation)),
-        Error::ResponseTooLarge { .. } => ("ResponseTooLarge", None),
+        Error::LimitExceeded { .. } => ("ResponseTooLarge", None),
         _ => ("other_sdk_error", None),
     };
     let mut source = error.source();

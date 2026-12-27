@@ -16,20 +16,52 @@ pub struct GuiCredentials {
 }
 impl GuiCredentials {
     /// Select explicit nonempty username/password values, at most 4096 bytes each.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the username or password fails the GUI credential checks.
+    /// Returns `LimitExceeded` when input exceeds its size budget.
     pub fn new(username: impl Into<String>, password: impl Into<String>) -> Result<Self> {
         let (username, password) = (username.into(), password.into());
-        if username.is_empty()
-            || password.is_empty()
-            || username.len() > 4096
-            || password.len() > 4096
-            || username.chars().any(char::is_control)
-            || password.contains('\0')
-        {
-            return Err(Error::InvalidCredential {
+        for (value, context, invalid) in [
+            (
+                &username,
+                crate::error::context!("GuiCredentials::new", Validate, Some("username")),
+                username.chars().any(char::is_control),
+            ),
+            (
+                &password,
+                crate::error::context!("GuiCredentials::new", Validate, Some("password")),
+                password.contains('\0'),
+            ),
+        ] {
+            let issue = if invalid {
+                crate::InputIssue::Forbidden
+            } else if value.is_empty() {
+                crate::InputIssue::Missing
+            } else if value.len() > 4096 {
+                return Err(Error::LimitExceeded {
+                    resource: crate::LimitResource::CredentialBytes,
+                    limit: 4096,
+                    context,
+                });
+            } else {
+                continue;
+            };
+            return Err(Error::InvalidInput {
                 reason: "GUI credentials are empty, oversized or contain invalid controls",
+                issue,
+                context,
             });
         }
         Ok(Self { username, password })
+    }
+    pub(crate) fn patch_body(&self, context: crate::ErrorContext) -> Result<serde_json::Value> {
+        let body =
+            serde_json::json!({"user":self.username,"password":self.password,"authMode":"static"});
+        crate::admin::preferences::validate_patch_budget(&body)
+            .map_err(|error| crate::core::validation_at(error, context))?;
+        Ok(body)
     }
 }
 impl fmt::Debug for GuiCredentials {
@@ -90,24 +122,14 @@ impl GuiLoginOptions {
         self
     }
     /// Set a nonzero deadline for each complete response.
-    pub fn request_timeout(mut self, value: Duration) -> Result<Self> {
-        if value.is_zero() {
-            return Err(Error::InvalidConfiguration {
-                reason: "GUI response deadline must be nonzero",
-            });
-        }
-        self.timeout = value;
-        Ok(self)
+    pub fn request_timeout(mut self, timeout: crate::NonZeroTimeout) -> Self {
+        self.timeout = timeout.as_duration();
+        self
     }
     /// Set a nonzero maximum response body size.
-    pub fn response_limit(mut self, value: usize) -> Result<Self> {
-        if value == 0 {
-            return Err(Error::InvalidConfiguration {
-                reason: "GUI response limit must be nonzero",
-            });
-        }
-        self.limit = value;
-        Ok(self)
+    pub fn response_limit(mut self, limit: crate::ResponseLimit) -> Self {
+        self.limit = limit.get();
+        self
     }
 }
 
@@ -130,65 +152,82 @@ pub enum GuiLoginPhase {
 }
 
 impl GuiLoginPhase {
-    fn error(self, legacy: Error) -> GuiLoginError {
-        GuiLoginError {
-            phase: self,
-            legacy,
-            confirmed_refusal: None,
-        }
+    pub(crate) fn error(self, cause: Error) -> GuiLoginError {
+        let cause = if matches!(
+            self,
+            Self::LoginOutcomeUnknown | Self::SessionCookieUnavailable
+        ) && !cause.is_outcome_unknown()
+        {
+            gui_unknown(cause)
+        } else {
+            cause
+        };
+        GuiLoginError { phase: self, cause }
     }
 }
 
-/// A GUI login failure with its phase and inspectable underlying error.
+/// One sign-in failure with its original cause.
 pub struct GuiLoginError {
     phase: GuiLoginPhase,
-    legacy: Error,
-    confirmed_refusal: Option<Box<Error>>,
+    cause: Error,
 }
 
 impl GuiLoginError {
-    /// The phase in which the attempt failed.
+    /// Stage reached during sign-in.
     pub fn phase(&self) -> GuiLoginPhase {
         self.phase
     }
-
-    /// The underlying SDK error, with any legacy uncertainty wrapper removed.
-    ///
-    /// This can distinguish an HTTP refusal from a transport, decoding,
-    /// version-policy or identity failure. Treat private response diagnostics
-    /// available by explicit inspection like other management diagnostics.
+    /// The exact error returned by conversion into the main error type.
     pub fn cause(&self) -> &Error {
-        self.confirmed_refusal
-            .as_deref()
-            .unwrap_or_else(|| self.legacy_cause())
+        &self.cause
     }
-
-    /// Why the diagnostic body could not be read after a confirmed refusal.
-    ///
-    /// When this is present, the refusal status is available through
-    /// [Self::cause]. Incomplete diagnostic bytes are discarded.
+    /// Secondary failure reading a confirmed refusal.
     pub fn rejection_body_error(&self) -> Option<&Error> {
-        self.confirmed_refusal.as_ref().map(|_| self.legacy_cause())
+        self.cause.secondary_error()
     }
 
-    fn legacy_cause(&self) -> &Error {
-        match &self.legacy {
-            Error::MutationOutcomeUnknown { source, .. } => source.as_ref(),
-            cause => cause,
+    pub(crate) fn interrupted(
+        phase: GuiLoginPhase,
+        headers: &crate::internal::http::ObservedHeaders,
+        error: Error,
+    ) -> Self {
+        if phase != GuiLoginPhase::LoginOutcomeUnknown {
+            return phase.error(error);
         }
-    }
-
-    fn login_request_error(legacy: Error) -> Self {
-        let phase = match &legacy {
-            Error::Authentication { .. }
-            | Error::AccessDenied { .. }
-            | Error::LicenseRequired { .. } => GuiLoginPhase::LoginRejected,
-            Error::InvalidEndpoint { .. } => GuiLoginPhase::BeforeLoginRequest,
-            _ => GuiLoginPhase::LoginOutcomeUnknown,
+        let (status, complete) = headers.snapshot();
+        if error.is_access_refused() {
+            return GuiLoginPhase::LoginRejected.error(error);
+        }
+        let context = || crate::error::context!("GuiSession::login", Receive);
+        let refusal = match (status, complete) {
+            (Some(401), false) => Error::Authentication {
+                status: 401,
+                context: context(),
+            },
+            (Some(403), false) => Error::AccessDenied {
+                response: crate::ResponseDiagnostic::incomplete(403),
+                context: context(),
+            },
+            _ => return phase.error(error.observed(status, complete)),
         };
-        phase.error(legacy)
-    }
+        let cause = match error {
+            Error::MutationOutcomeUnknown { source, .. } => *source,
+            other => other,
+        }
+        .observed(status, complete);
 
+        GuiLoginPhase::LoginRejected.error(refusal.observed(status, false).secondary(Some(cause)))
+    }
+    fn login_request_error(error: Error) -> Self {
+        let phase = if error.is_access_refused() {
+            GuiLoginPhase::LoginRejected
+        } else if matches!(error, Error::InvalidInput { .. }) {
+            GuiLoginPhase::BeforeLoginRequest
+        } else {
+            GuiLoginPhase::LoginOutcomeUnknown
+        };
+        phase.error(error)
+    }
     /// Whether the engine may have issued a session during this attempt.
     ///
     /// This is not evidence of persistence or a usable authenticated session.
@@ -228,7 +267,7 @@ impl fmt::Debug for GuiLoginError {
 
 impl From<GuiLoginError> for Error {
     fn from(error: GuiLoginError) -> Self {
-        error.legacy
+        error.cause
     }
 }
 impl std::error::Error for GuiLoginError {
@@ -259,7 +298,7 @@ pub struct GuiCredentialWorkflowReport {
     /// Dispatch and response evidence for the original credential PATCH.
     pub write: ManagementWriteEvidence,
     /// Original result of the credential PATCH.
-    pub original: Result<crate::ResponseDiagnostic>,
+    pub original: Result<crate::ResponseReceipt>,
     /// Current authentication configuration on the original engine generation.
     pub configuration: Option<GuiAuthenticationConfig>,
     /// Whether static mode, the username and password presence were observed.
@@ -344,19 +383,18 @@ struct GuiWire {
     cookie: HeaderValue,
     csrf_name: HeaderName,
     csrf: HeaderValue,
+    private_proxy: bool,
     limit: usize,
 }
 impl GuiWire {
-    fn redact(&self, text: &str) -> String {
-        let mut text = text.to_owned();
-        for part in self.cookie.to_str().unwrap_or_default().split(';') {
-            if let Some((_, value)) = part.trim().split_once('=') {
-                if !value.is_empty() {
-                    text = text.replace(value, "[REDACTED]");
-                }
-            }
-        }
-        text
+    fn cookie_values(&self) -> Vec<&str> {
+        self.cookie
+            .to_str()
+            .unwrap_or_default()
+            .split(';')
+            .filter_map(|part| part.trim().split_once('=').map(|(_, value)| value))
+            .chain(self.csrf.to_str())
+            .collect()
     }
     fn request_builder(
         &self,
@@ -364,8 +402,10 @@ impl GuiWire {
         route: &str,
         body: Option<&serde_json::Value>,
     ) -> Result<reqwest::RequestBuilder> {
-        let url = self.base.join(route).map_err(|_| Error::InvalidEndpoint {
+        let url = gui_route(&self.base, route).map_err(|_| Error::InvalidInput {
             reason: "GUI route cannot be joined to its selected endpoint",
+            issue: crate::InputIssue::Format,
+            context: crate::error::context!("GuiSession::login", Validate),
         })?;
         let mut request = self
             .http
@@ -387,13 +427,28 @@ impl GuiWire {
         mutation: bool,
     ) -> Result<crate::RawResponse> {
         let request = self.request_builder(method, route, body)?;
-        crate::client::send_checked(operation, request, mutation, self.limit).await
+        let response =
+            crate::client::send_bounded(operation, request, mutation, self.limit).await?;
+        crate::client::checked_with_secrets(
+            operation,
+            response,
+            mutation,
+            (!self.private_proxy
+                && body.is_none()
+                && !matches!(
+                    operation,
+                    "read GUI-authenticated version" | "read GUI-authenticated identity"
+                ))
+            .then_some(&self.cookie_values()),
+        )
     }
 
     async fn post_login(
         &self,
         body: &serde_json::Value,
         context: Option<&crate::operation_options::OperationContext>,
+        phase: &mut GuiLoginPhase,
+        headers: &crate::internal::http::ObservedHeaders,
     ) -> std::result::Result<crate::RawResponse, GuiLoginError> {
         const OPERATION: &str = "log in to native GUI";
         let request = self
@@ -406,32 +461,33 @@ impl GuiWire {
         if let Some(context) = context {
             context.note_diagnostic_write(crate::OperationDiagnosticWrite::GuiLogin);
         }
-        let response =
-            crate::client::send_bounded_with_status(OPERATION, request, true, self.limit)
-                .await
-                .map_err(|failure| {
-                    if let Some(context) = context {
-                        if let Some(status) = failure.status {
-                            context.note_diagnostic_response(status, false);
-                        }
-                    }
-                    let refusal = match failure.status {
-                        Some(401) => Error::Authentication { status: 401 },
-                        Some(403) => Error::AccessDenied {
-                            response: crate::ResponseDiagnostic::new(403, Vec::new()),
-                        },
-                        _ => return GuiLoginError::login_request_error(failure.error),
-                    };
-                    GuiLoginError {
-                        phase: GuiLoginPhase::LoginRejected,
-                        legacy: failure.error,
-                        confirmed_refusal: Some(Box::new(refusal)),
-                    }
-                })?;
+        *phase = GuiLoginPhase::LoginOutcomeUnknown;
+        let response = crate::internal::http::send_with_headers(
+            OPERATION,
+            request,
+            true,
+            self.limit,
+            crate::internal::http::ResponseMode::Checked(
+                crate::internal::http::HeaderSelection::SetCookie,
+            ),
+            |status| headers.observe_headers(status),
+        )
+        .await
+        .map_err(|error| {
+            if let (Some(context), Some(status)) = (context, headers.snapshot().0) {
+                context.note_diagnostic_response(status, false);
+            }
+            GuiLoginError::interrupted(*phase, headers, error)
+        })?;
+        headers.complete();
         if let Some(context) = context {
             context.note_diagnostic_response(response.status, true);
         }
-        crate::client::checked_response(OPERATION, response, true)
+        let mut keys = self.cookie_values();
+        let secrets = crate::internal::redact::json_secrets(body, &mut keys)
+            .filter(|_| !self.private_proxy && context.is_none())
+            .map(|_| keys.as_slice());
+        crate::client::checked_with_secrets(OPERATION, response, true, secrets)
             .map_err(GuiLoginError::login_request_error)
     }
 }
@@ -443,22 +499,36 @@ impl GuiSession {
     /// failure, inspect [GuiLoginError::session_may_have_been_issued] before
     /// any explicit retry. This method never automatically logs in again or
     /// logs out an unverified session.
+    ///
+    /// # Errors
+    ///
+    /// Returns `GuiLoginError` if authentication or subsequent version or identity verification
+    /// fails. Check whether a session may already have been issued.
     pub async fn login(options: GuiLoginOptions) -> std::result::Result<Self, GuiLoginError> {
-        Self::login_recording(options, None).await
+        crate::error::at_entry!("GuiSession::login", async move {
+            let mut phase = GuiLoginPhase::BeforeLoginRequest;
+            Self::login_recording(
+                options,
+                None,
+                &mut phase,
+                &crate::internal::http::ObservedHeaders::default(),
+            )
+            .await
+        })
+        .await
     }
 
     pub(crate) async fn login_recording(
         options: GuiLoginOptions,
         context: Option<&crate::operation_options::OperationContext>,
+        phase: &mut GuiLoginPhase,
+        headers: &crate::internal::http::ObservedHeaders,
     ) -> std::result::Result<Self, GuiLoginError> {
         use GuiLoginPhase::{
             BeforeLoginRequest, SessionCookieUnavailable, VerifyIdentity, VerifyVersion,
         };
         let before_login = |error| BeforeLoginRequest.error(error);
-        tokio::runtime::Handle::try_current()
-            .map_err(|_| Error::InvalidConfiguration {
-                reason: "GUI login requires a Tokio runtime with I/O and timers",
-            })
+        crate::error::require_runtime(crate::error::context!("GuiSession::login", Preflight))
             .map_err(before_login)?;
         let (http, base) = crate::internal::http::EndpointClientConfig {
             endpoint: &options.endpoint,
@@ -467,7 +537,7 @@ impl GuiSession {
         }
         .build()
         .map_err(before_login)?;
-        let root = crate::client::send_checked(
+        let root = crate::client::send_checked_cookie(
             "read GUI CSRF cookie",
             http.get(base.clone()),
             false,
@@ -491,17 +561,20 @@ impl GuiSession {
             cookie: sensitive(&format!("{csrf_cookie}={csrf_value}")).map_err(before_login)?,
             csrf_name,
             csrf: sensitive(&csrf_value).map_err(before_login)?,
+            private_proxy: options.transport.private_proxy(),
             limit: options.limit,
         };
         let body = serde_json::json!({"username":options.credentials.username,"password":options.credentials.password,"stayLoggedIn":options.stay_logged_in,"forumUser":false});
-        let logged_in = wire.post_login(&body, context).await?;
+        let logged_in = wire.post_login(&body, context, phase, headers).await?;
+        *phase = SessionCookieUnavailable;
         let (session_cookie, session_value) =
             native_cookie(&logged_in, "sessionid-", Some(&suffix), &wire.base)
-                .map_err(|error| SessionCookieUnavailable.error(gui_unknown(error)))?;
+                .map_err(|error| SessionCookieUnavailable.error(error))?;
         wire.cookie = sensitive(&format!(
             "{csrf_cookie}={csrf_value}; {session_cookie}={session_value}"
         ))
         .map_err(|error| SessionCookieUnavailable.error(error))?;
+        *phase = VerifyVersion;
         let version: crate::EngineVersion = parse(
             wire.request(
                 "read GUI-authenticated version",
@@ -520,15 +593,19 @@ impl GuiSession {
         } else if options.policy == VersionPolicy::AllowUnverified {
             crate::VersionCompatibility::Unverified
         } else {
+            let mut keys = wire.cookie_values();
+            keys.extend([
+                options.credentials.username.as_str(),
+                options.credentials.password.as_str(),
+            ]);
             return Err(VerifyVersion.error(Error::IncompatibleVersion {
                 actual: options.transport.version_diagnostic(
-                    &wire
-                        .redact(&version.version)
-                        .replace(&options.credentials.password, "[REDACTED]")
-                        .replace(&options.credentials.username, "[REDACTED]"),
+                    &crate::internal::redact::redact_secrets(&version.version, &keys),
                 ),
+                context: crate::error::context!("GuiSession::login", Verify),
             }));
         };
+        *phase = VerifyIdentity;
         let status: crate::SystemStatus = parse(
             wire.request(
                 "read GUI-authenticated identity",
@@ -547,6 +624,7 @@ impl GuiSession {
                 return Err(VerifyIdentity.error(Error::IdentityMismatch {
                     expected,
                     actual: status.device_id,
+                    context: crate::error::context!("GuiSession::login", Verify),
                 }));
             }
         }
@@ -569,192 +647,245 @@ impl GuiSession {
         &self.wire.endpoint
     }
     /// Read native status and recheck this session's full device identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns `IdentityMismatch` if the responding device differs from the connected device.
+    /// Transport and response decoding errors also propagate.
     pub async fn system_status(&self) -> Result<crate::SystemStatus> {
-        let status: crate::SystemStatus = parse(
-            self.wire
-                .request(
-                    "read GUI session status",
-                    reqwest::Method::GET,
-                    "rest/system/status",
-                    None,
-                    false,
-                )
-                .await?,
-            "read GUI session status",
-        )?;
-        if status.device_id != self.instance.device_id {
-            return Err(Error::IdentityMismatch {
-                expected: self.instance.device_id.clone(),
-                actual: status.device_id,
-            });
-        }
-        Ok(status)
+        crate::error::at_entry!("GuiSession::system_status", async move {
+            let status: crate::SystemStatus = parse(
+                self.wire
+                    .request(
+                        "read GUI session status",
+                        reqwest::Method::GET,
+                        "rest/system/status",
+                        None,
+                        false,
+                    )
+                    .await?,
+                "read GUI session status",
+            )?;
+            if status.device_id != self.instance.device_id {
+                return Err(Error::IdentityMismatch {
+                    expected: self.instance.device_id.clone(),
+                    actual: status.device_id,
+                    context: crate::error::context!("GuiSession::system_status", Verify),
+                });
+            }
+            Ok(status)
+        })
+        .await
     }
     /// Read fresh version metadata using this GUI session, without an API key.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Transport` or `Timeout` if the request fails, `Http` for an unsuccessful HTTP
+    /// response or `InvalidResponse` if the reply cannot be decoded.
     pub async fn version(&self) -> Result<crate::EngineVersion> {
-        parse(
-            self.wire
-                .request(
-                    "read GUI session version",
-                    reqwest::Method::GET,
-                    "rest/system/version",
-                    None,
-                    false,
-                )
-                .await?,
-            "read GUI session version",
-        )
+        crate::error::at_entry!("GuiSession::version", async move {
+            parse(
+                self.wire
+                    .request(
+                        "read GUI session version",
+                        reqwest::Method::GET,
+                        "rest/system/version",
+                        None,
+                        false,
+                    )
+                    .await?,
+                "read GUI session version",
+            )
+        })
+        .await
     }
     /// Explicitly read GUI settings, including a separately inspectable API key.
     /// This neither changes the authentication mode nor converts this session
     /// into an API-key connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Transport` or `Timeout` if the request fails, `Http` for an unsuccessful HTTP
+    /// response or `InvalidResponse` if the reply cannot be decoded.
     pub async fn gui_authentication(&self) -> Result<GuiAuthenticationConfig> {
-        self.system_status().await?;
-        parse(
-            self.wire
-                .request(
-                    "read GUI session authentication settings",
-                    reqwest::Method::GET,
-                    "rest/config/gui",
-                    None,
-                    false,
-                )
-                .await?,
-            "read GUI session authentication settings",
-        )
+        crate::error::at_entry!("GuiSession::gui_authentication", async move {
+            self.system_status().await?;
+            parse(
+                self.wire
+                    .request(
+                        "read GUI session authentication settings",
+                        reqwest::Method::GET,
+                        "rest/config/gui",
+                        None,
+                        false,
+                    )
+                    .await?,
+                "read GUI session authentication settings",
+            )
+        })
+        .await
     }
     /// POST logout once, then test the same previous cookie. No API-key client
     /// is logged out or changed. Clones retain their now potentially revoked
     /// cookie and observe the native refusal on subsequent requests.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Transport` or `Timeout` if communication fails. If dispatch leaves the effect
+    /// uncertain, inspect `MutationOutcomeUnknown` and read back the affected state before
+    /// another write.
     pub async fn logout(&self) -> Result<GuiLogoutReceipt> {
-        let _guard = self.logout_lock.lock().await;
-        self.system_status().await?;
-        let write_acknowledged = match self
-            .wire
-            .request(
-                "log out native GUI session",
-                reqwest::Method::POST,
-                "rest/noauth/auth/logout",
-                Some(&serde_json::json!({})),
-                true,
-            )
-            .await
-        {
-            Ok(_) => true,
-            Err(Error::MutationOutcomeUnknown { .. }) => false,
-            Err(error) => return Err(error),
-        };
-        let session_rejected = match self.system_status().await {
-            Ok(_) => false,
-            Err(Error::Authentication { status: 401 }) => true,
-            Err(Error::AccessDenied { response }) if response.status() == 403 => true,
-            Err(error) => return Err(gui_unknown(error)),
-        };
-        Ok(GuiLogoutReceipt {
-            write_acknowledged,
-            session_rejected,
+        crate::error::at_entry!("GuiSession::logout", async move {
+            let _guard = self.logout_lock.lock().await;
+            self.system_status().await?;
+            let write_acknowledged = match self
+                .wire
+                .request(
+                    "log out native GUI session",
+                    reqwest::Method::POST,
+                    "rest/noauth/auth/logout",
+                    Some(&serde_json::json!({})),
+                    true,
+                )
+                .await
+            {
+                Ok(_) => true,
+                Err(Error::MutationOutcomeUnknown { .. }) => false,
+                Err(error) => return Err(error),
+            };
+            let session_rejected = match self.system_status().await {
+                Ok(_) => false,
+                Err(Error::Authentication { status: 401, .. }) => true,
+                Err(Error::AccessDenied { response, .. }) if response.status() == 403 => true,
+                Err(error) => return Err(gui_unknown(error)),
+            };
+            Ok(GuiLogoutReceipt {
+                write_acknowledged,
+                session_rejected,
+            })
         })
+        .await
     }
 
     /// Submit one logout for this cookie and check the same cookie within one
     /// deadline. A cookie already refused by the selected endpoint needs no
     /// new request. The original reply and later access are separate facts.
     /// This verifies endpoint access for this session only.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
+    /// original result and subsequent evidence. An unconfirmed outcome does not establish
+    /// success.
     pub async fn logout_and_verify(&self, options: OperationOptions) -> Result<GuiLogoutReport> {
-        const LOGOUT: &str = "log out the selected GUI session";
-        const VERIFY: &str = "check the original GUI session";
-        let context = options.start()?;
-        let dispatch = context.dispatch_deadline();
-        let mut report = GuiLogoutReport {
-            outcome: GuiLogoutOutcome::NotSubmitted,
-            write: Default::default(),
-            original: None,
-            observation_error: None,
-        };
-        let mut guard = None;
-        let started = context
-            .wait(dispatch, LOGOUT, async {
-                context.phase(OperationPhase::Checking);
-                guard = Some(self.logout_lock.lock().await);
-                match self.system_status().await {
-                    Ok(_) => {}
-                    Err(source) if gui_cookie_refused(&source) => return Ok(false),
-                    Err(source) => return Err(source),
-                }
-                let request = self.wire.request_builder(
-                    reqwest::Method::POST,
-                    "rest/noauth/auth/logout",
-                    Some(&serde_json::json!({})),
-                )?;
-                if tokio::time::Instant::now() >= dispatch {
-                    return Err(Error::Timeout { operation: LOGOUT });
-                }
-                report.write.dispatched = true;
-                context.phase(OperationPhase::Submitting);
-                let response = crate::client::send_bounded_reporting_headers(
+        crate::error::at_entry!("GuiSession::logout_and_verify", async move {
+            const LOGOUT: &str = "log out the selected GUI session";
+            const VERIFY: &str = "check the original GUI session";
+            let context = options.start()?;
+            let dispatch = context.dispatch_deadline();
+            let mut report = GuiLogoutReport {
+                outcome: GuiLogoutOutcome::NotSubmitted,
+                write: Default::default(),
+                original: None,
+                observation_error: None,
+            };
+            let mut guard = None;
+            let started = context
+                .wait(dispatch, LOGOUT, async {
+                    context.phase(OperationPhase::Checking);
+                    guard = Some(self.logout_lock.lock().await);
+                    match self.system_status().await {
+                        Ok(_) => {}
+                        Err(source) if gui_cookie_refused(&source) => return Ok(false),
+                        Err(source) => return Err(source),
+                    }
+                    let request = self.wire.request_builder(
+                        reqwest::Method::POST,
+                        "rest/noauth/auth/logout",
+                        Some(&serde_json::json!({})),
+                    )?;
+                    if tokio::time::Instant::now() >= dispatch {
+                        return Err(Error::Timeout {
+                            operation: LOGOUT,
+                            source: None,
+                            context: crate::error::context!("GuiSession::logout_and_verify", Receive),
+                        });
+                    }
+                    report.write.dispatched = true;
+                    context.phase(OperationPhase::Submitting);
+                    let response = crate::client::send_bounded_reporting_headers(
+                        LOGOUT,
+                        request,
+                        true,
+                        self.wire.limit,
+                        &mut report.write.status,
+                    )
+                    .await?;
+                    report.write.response_complete = true;
+                    crate::client::checked_with_secrets(
+                        LOGOUT,
+                        response,
+                        true,
+                        (!self.wire.private_proxy).then_some(&self.wire.cookie_values()),
+                    )?;
+                    Ok(true)
+                })
+                .await;
+            if matches!(started, Ok(false)) {
+                report.outcome = GuiLogoutOutcome::AlreadyRejected;
+            } else {
+                report.original = Some(crate::client::workflow_write_result(
                     LOGOUT,
-                    request,
-                    true,
-                    self.wire.limit,
-                    &mut report.write.status,
-                )
-                .await?;
-                report.write.response_complete = true;
-                crate::client::checked_response(LOGOUT, response, true)?;
-                Ok(true)
-            })
-            .await;
-        if matches!(started, Ok(false)) {
-            report.outcome = GuiLogoutOutcome::AlreadyRejected;
-        } else {
-            report.original = Some(crate::client::workflow_write_result(
-                LOGOUT,
-                report.write,
-                started.map(|_| ()),
-            ));
-            if report.write.dispatched {
-                let refused = report.write.response_complete
-                    && matches!(report.original, Some(Err(ref source)) if gui_cookie_refused(source));
-                context.phase(OperationPhase::Verifying);
-                match context
-                    .wait(context.deadline, VERIFY, self.system_status())
-                    .await
-                {
-                    Err(source) if gui_cookie_refused(&source) => {
-                        report.outcome = GuiLogoutOutcome::CookieRejected
-                    }
-                    Ok(_) => {
-                        report.outcome = if refused {
-                            GuiLogoutOutcome::RequestRejected
-                        } else {
-                            GuiLogoutOutcome::CookieStillAccepted
+                    report.write,
+                    started.map(|_| ()),
+                ));
+                if report.write.dispatched {
+                    let refused = report.write.response_complete
+                        && matches!(report.original, Some(Err(ref source)) if gui_cookie_refused(source));
+                    context.phase(OperationPhase::Verifying);
+                    match context
+                        .wait(context.deadline, VERIFY, self.system_status())
+                        .await
+                    {
+                        Err(source) if gui_cookie_refused(&source) => {
+                            report.outcome = GuiLogoutOutcome::CookieRejected
                         }
-                    }
-                    Err(source) => {
-                        report.outcome = if refused {
-                            GuiLogoutOutcome::RequestRejected
-                        } else {
-                            GuiLogoutOutcome::Unconfirmed
-                        };
-                        report.observation_error = Some(source);
+                        Ok(_) => {
+                            report.outcome = if refused {
+                                GuiLogoutOutcome::RequestRejected
+                            } else {
+                                GuiLogoutOutcome::CookieStillAccepted
+                            }
+                        }
+                        Err(source) => {
+                            report.outcome = if refused {
+                                GuiLogoutOutcome::RequestRejected
+                            } else {
+                                GuiLogoutOutcome::Unconfirmed
+                            };
+                            report.observation_error = Some(source);
+                        }
                     }
                 }
             }
-        }
-        drop(guard);
-        context.phase(OperationPhase::Finished);
-        Ok(report)
+            drop(guard);
+            context.phase(OperationPhase::Finished);
+            Ok(report)
+        }).await
     }
 }
 
 fn gui_cookie_refused(source: &Error) -> bool {
-    matches!(source, Error::Authentication { status: 401 })
-        || matches!(source, Error::AccessDenied { response } if response.status() == 403)
+    matches!(source, Error::Authentication { status: 401, .. })
+        || matches!(source, Error::AccessDenied { response, .. } if response.status() == 403)
 }
 
 fn sensitive(value: &str) -> Result<HeaderValue> {
-    let mut value = HeaderValue::from_str(value).map_err(|_| Error::InvalidCredential {
+    let mut value = HeaderValue::from_str(value).map_err(|_| Error::InvalidInput {
         reason: "native GUI cookie is not a valid header value",
+        issue: crate::InputIssue::Format,
+        context: crate::error::context!("GuiSession::login", Validate),
     })?;
     value.set_sensitive(true);
     Ok(value)
@@ -763,21 +894,37 @@ fn parse<T: serde::de::DeserializeOwned>(
     response: crate::RawResponse,
     operation: &'static str,
 ) -> Result<T> {
-    serde_json::from_slice(&response.body).map_err(|_| Error::InvalidResponse {
+    serde_json::from_slice(&response.body).map_err(|source| Error::InvalidResponse {
         operation,
-        response: crate::ResponseDiagnostic::new(response.status, response.body),
+        response: Some(crate::ResponseDiagnostic::new(
+            response.status,
+            response.body,
+        )),
+        issue: crate::ResponseIssue::Decode,
+        source: Some(crate::OpaqueError::new(
+            source,
+            crate::ErrorCategory::Transport,
+        )),
+        context: crate::error::context!("GuiSession::logout_and_verify", Receive),
     })
 }
 fn cookie_error(response: &crate::RawResponse) -> Error {
     Error::InvalidResponse {
         operation: "read native GUI authentication cookie",
-        response: crate::ResponseDiagnostic::new(response.status, response.body.clone()),
+        response: Some(crate::ResponseDiagnostic::new(
+            response.status,
+            &response.body,
+        )),
+        issue: crate::ResponseIssue::Decode,
+        source: None,
+        context: crate::error::context!("GuiSession::logout_and_verify", Receive),
     }
 }
 fn gui_unknown(source: Error) -> Error {
     Error::MutationOutcomeUnknown {
         operation: "reconcile native GUI authentication",
         source: Box::new(source),
+        context: crate::error::context!("GuiSession::login", Dispatch),
     }
 }
 fn native_cookie(
@@ -831,7 +978,7 @@ fn native_cookie(
                         return Err(cookie_error(response));
                     }
                 } else if key.eq_ignore_ascii_case("path") {
-                    let target = base.join("rest/").map_err(|_| cookie_error(response))?;
+                    let target = gui_route(base, "rest/").map_err(|_| cookie_error(response))?;
                     if !attr.starts_with('/')
                         || !target.path().starts_with(attr)
                         || (!attr.ends_with('/')
@@ -950,4 +1097,64 @@ impl fmt::Display for GuiLogoutReport {
         }
         Ok(())
     }
+}
+
+fn gui_route(base: &url::Url, route: &str) -> std::result::Result<url::Url, ()> {
+    let mut target = base.clone();
+    target
+        .path_segments_mut()
+        .map_err(|_| ())?
+        .pop_if_empty()
+        .extend(route.split('/'));
+    Ok(target)
+}
+
+#[test]
+fn gui_cookie_path_preserves_the_complete_prefix() {
+    for (suffix, expected) in [
+        ("", "/rest/"),
+        ("/api", "/api/rest/"),
+        ("/api/", "/api/rest/"),
+    ] {
+        let base = url::Url::parse(&format!("http://127.0.0.1:8384{suffix}")).unwrap();
+        assert_eq!(gui_route(&base, "rest/").unwrap().path(), expected);
+    }
+}
+
+#[test]
+fn gui_credential_patches_use_the_credential_limit() -> Result<()> {
+    for size in [1025, 4096] {
+        let value = "x".repeat(size);
+        let credentials = GuiCredentials::new(&value, &value)?;
+        let body = credentials.patch_body(crate::error::context!(
+            "AdminClient::set_local_gui_credentials",
+            Validate,
+            Some("credentials")
+        ))?;
+        assert_eq!(body["user"], value);
+        assert_eq!(body["password"], value);
+        assert_eq!(body["authMode"], "static");
+    }
+    assert!(matches!(
+        crate::admin::preferences::validate_patch_budget(&serde_json::json!({})),
+        Err(Error::InvalidInput { .. })
+    ));
+    let long = "x".repeat(4097);
+    for (username, password, parameter) in [
+        (long.as_str(), "password", "username"),
+        ("user", long.as_str(), "password"),
+    ] {
+        let error = GuiCredentials::new(username, password).unwrap_err();
+        assert!(matches!(
+            error,
+            Error::LimitExceeded {
+                resource: crate::LimitResource::CredentialBytes,
+                limit: 4096,
+                ..
+            }
+        ));
+        assert_eq!(error.location().entry(), "GuiCredentials::new");
+        assert_eq!(error.location().parameter(), Some(parameter));
+    }
+    Ok(())
 }

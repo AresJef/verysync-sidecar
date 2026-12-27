@@ -3,10 +3,18 @@ use crate::{LdapConfiguration, Result};
 
 impl crate::admin::AdminClient<'_> {
     /// Read actual native directory settings. This does not connect to LDAP.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Transport` or `Timeout` if the request fails, `Http` for an unsuccessful HTTP
+    /// response or `InvalidResponse` if the reply cannot be decoded.
     pub async fn ldap_configuration(self) -> Result<LdapConfiguration> {
-        self.0
-            .connection
-            .get_json("read native LDAP configuration", "rest/config/ldap")
-            .await
+        crate::error::at_entry!("AdminClient::ldap_configuration", async move {
+            self.0
+                .connection
+                .get_json("read native LDAP configuration", "rest/config/ldap")
+                .await
+        })
+        .await
     }
 }

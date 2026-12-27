@@ -46,7 +46,9 @@ async fn audit_workflow_reports_empty_snapshot_only_after_complete_verified_read
         let client = Client::connect(server.options()?).await?;
         let report = client
             .files()
-            .reset_audit_history_and_verify(OperationOptions::new(Duration::from_secs(3)))
+            .reset_audit_history_and_verify(OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap(),
+            ))
             .await?;
         assert_eq!(report.outcome, want, "{report:?}");
         assert_eq!(report.write.dispatched, before != 0);
@@ -257,7 +259,7 @@ async fn profiles_validate_duration_preserve_native_bytes_and_metrics_base_path(
                 .admin()
                 .collect_core_profile(CoreProfileRequest::Cpu { duration_seconds })
                 .await,
-            Err(Error::InvalidConfiguration { .. })
+            Err(Error::InvalidInput { .. })
         ));
     }
     let profile = client
@@ -386,15 +388,17 @@ async fn maintenance_invalid_inputs_issue_no_requests() -> TestResult {
     let server = ScriptedServer::start(vec![linux_version(), identity()]).await?;
     let client = Client::connect(server.options()?).await?;
     for message in ["".to_owned(), "bad\0message".to_owned(), "x".repeat(8193)] {
-        assert!(matches!(
-            client.admin().record_core_error(&message).await,
-            Err(Error::InvalidConfiguration { .. })
-        ));
+        let oversized = message.len() > 8192;
+        assert!(match client.admin().record_core_error(&message).await {
+            Err(Error::InvalidInput { .. }) => !oversized,
+            Err(Error::LimitExceeded { limit: 8192, .. }) => oversized,
+            _ => false,
+        });
     }
     for stamp in ["", "bad\nvalue"] {
         assert!(matches!(
             client.admin().core_log(Some(stamp)).await,
-            Err(Error::InvalidConfiguration { .. })
+            Err(Error::InvalidInput { .. })
         ));
     }
     for levels in [
@@ -406,7 +410,7 @@ async fn maintenance_invalid_inputs_issue_no_requests() -> TestResult {
     ] {
         assert!(matches!(
             client.admin().set_core_log_levels(&levels).await,
-            Err(Error::InvalidConfiguration { .. })
+            Err(Error::InvalidInput { .. })
         ));
     }
     assert_eq!(server.finish().await?.len(), 2);
@@ -587,7 +591,7 @@ async fn audit_retention_reads_config_and_leaves_native_history_untouched() -> T
                 assert_eq!(settings.retention(), expected);
                 println!("configured retention: {}", settings.retention());
             }
-            (Err(Error::AccessDenied { response }), Err(status)) => {
+            (Err(Error::AccessDenied { response, .. }), Err(status)) => {
                 assert_eq!(response.status(), status);
                 println!("retention unknown: read refused by HTTP {status}");
             }
@@ -607,24 +611,25 @@ async fn audit_retention_reads_config_and_leaves_native_history_untouched() -> T
 
 #[tokio::test]
 async fn audit_settings_report_ignored_enable_and_preserve_null_pages() -> TestResult {
-    use verysync_sidecar::files::AuditHistorySettings;
     let server=ScriptedServer::start(vec![linux_version(),identity(),identity(),Reply::json(serde_json::json!({})),Reply::json(serde_json::json!({"folderHistoryEnabled":false,"folderHistoryMaxRecords":100000,"private":KEY})),identity(),Reply::json(serde_json::json!({"data":null,"error":null,"total":0}))]).await?;
     let client = Client::connect(server.options()?).await?;
     let update = client
         .files()
-        .set_audit_history_settings(AuditHistorySettings {
-            enabled: true,
-            maximum_records: 100000,
-        })
+        .set_audit_history_settings(verysync_sidecar::files::AuditHistoryPolicy::new(
+            true, 100000,
+        )?)
         .await?;
     assert!(!update.requested_fields_match && !update.configuration.enabled);
     for (page, size) in [(0, 10), (1, 0), (1, 1001)] {
         assert!(matches!(
-            client.files().audit_history(page, size).await,
-            Err(Error::InvalidConfiguration { .. })
+            verysync_sidecar::ListPage::new(page, size),
+            Err(Error::InvalidInput { .. })
         ));
     }
-    let page = client.files().audit_history(2, 10).await?;
+    let page = client
+        .files()
+        .audit_history(verysync_sidecar::ListPage::new(2, 10)?)
+        .await?;
     assert!(page.records.is_none() && page.error.is_none() && page.total == 0);
     assert!(!format!("{page:?} {update:?}").contains(KEY));
     let requests = server.finish().await?;

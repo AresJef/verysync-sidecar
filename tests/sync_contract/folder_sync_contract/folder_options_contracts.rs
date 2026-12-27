@@ -46,19 +46,21 @@ async fn folder_template_settings_share_scan_validation_and_keep_absence_and_pri
     assert_eq!(before.advanced_configuration()?.copiers, None);
     assert!(!format!("{:?}", before.advanced_configuration()?).contains(KEY));
     let patch = FolderDefaultsPatch::default()
-        .scan_configuration(FolderScanPatch::default().watcher_delay_seconds(0.5))?
-        .pull_order(FolderPullOrder::Alphabetic)?
+        .scan_configuration(FolderScanPatch::default().watcher_delay_seconds(0.5))
+        .pull_order(FolderPullOrder::Alphabetic)
         .advanced_configuration(
             FolderAdvancedPatch::default()
                 .copiers(3)
                 .ignore_delete(true)
                 .minimum_disk_free(DiskFreeRequirement::new(1.0, DiskSpaceUnit::Megabytes)?),
-        )?;
+        );
     let update = client
         .admin()
         .change_preferences(
             verysync_sidecar::admin::PreferenceChange::FolderDefaults(&patch),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?;
     assert!(matches!(update.original, Ok(Some(_))));
@@ -149,7 +151,9 @@ async fn invalid_advanced_or_template_selection_is_rejected_without_requests() -
     for patch in [
         FolderAdvancedPatch::default(),
         FolderAdvancedPatch::default().copiers(u32::MAX),
-        FolderAdvancedPatch::default().max_conflicts(-2),
+        FolderAdvancedPatch::default().max_conflicts(
+            verysync_sidecar::folders::ConflictCopyLimit::Copies(std::num::NonZeroU32::MAX),
+        ),
         FolderAdvancedPatch::default().tags(vec!["invalid\nprivate".into()]),
     ] {
         assert!(matches!(
@@ -157,17 +161,20 @@ async fn invalid_advanced_or_template_selection_is_rejected_without_requests() -
                 .folders()
                 .update_advanced_configuration(&FolderId::parse("synthetic")?, &patch)
                 .await,
-            Err(Error::InvalidConfiguration { .. })
+            Err(Error::InvalidInput { .. })
         ));
         assert!(FolderDefaultsPatch::default()
             .advanced_configuration(patch)
+            .validate()
             .is_err());
     }
     assert!(FolderDefaultsPatch::default()
         .scan_configuration(FolderScanPatch::default().watcher_delay_seconds(f64::NAN))
+        .validate()
         .is_err());
     assert!(FolderDefaultsPatch::default()
         .pull_order(FolderPullOrder::Unknown(KEY.into()))
+        .validate()
         .is_err());
     assert!(matches!(
         client
@@ -176,10 +183,13 @@ async fn invalid_advanced_or_template_selection_is_rejected_without_requests() -
                 verysync_sidecar::admin::PreferenceChange::FolderDefaults(
                     &FolderDefaultsPatch::default().rescan_interval_seconds(u32::MAX)
                 ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap()
+                )
             )
             .await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert_eq!(server.finish().await?.len(), 2);
     Ok(())
@@ -262,7 +272,7 @@ async fn invalid_template_snapshot_edit_preserves_the_original_document() -> Tes
     assert_eq!(snapshot.native_document(), &before);
     snapshot.set_folder_defaults(
         &FolderDefaultsPatch::default()
-            .advanced_configuration(FolderAdvancedPatch::default().hashers(2))?,
+            .advanced_configuration(FolderAdvancedPatch::default().hashers(2)),
     )?;
     assert_eq!(
         snapshot

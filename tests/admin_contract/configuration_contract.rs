@@ -78,7 +78,9 @@ async fn verified_configuration_keeps_the_original_write_separate_from_the_curre
             .save_configuration_and_verify(
                 &snapshot,
                 ConfigurationScope::Options,
-                OperationOptions::new(Duration::from_secs(5)),
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(5)).unwrap(),
+                ),
             )
             .await?;
         let summary = report.operation_summary();
@@ -108,7 +110,10 @@ async fn verified_configuration_keeps_the_original_write_separate_from_the_curre
                 assert!(matches!(&report.original, Ok(Some(_))));
                 assert!(matches!(
                     &report.observation_error,
-                    Some(Error::ConfigurationChanged)
+                    Some(Error::StateChanged {
+                        kind: verysync_sidecar::operation::ChangeKind::Configuration,
+                        ..
+                    })
                 ));
                 assert_eq!(report.completion(), OperationCompletion::Unconfirmed);
             }
@@ -192,7 +197,13 @@ async fn full_save_preserves_native_values_and_rejects_stale_or_unknown_outcomes
                 assert_eq!(update.configuration.native_document(), &observed);
                 assert!(!format!("{update:?}").contains(KEY));
             }
-            "stale" => assert!(matches!(result, Err(Error::ConfigurationChanged))),
+            "stale" => assert!(matches!(
+                result,
+                Err(Error::StateChanged {
+                    kind: verysync_sidecar::operation::ChangeKind::Configuration,
+                    ..
+                })
+            )),
             _ => assert!(matches!(result, Err(Error::MutationOutcomeUnknown { .. }))),
         }
         let requests = server.finish().await?;
@@ -262,7 +273,9 @@ Reply::json(serde_json::json!({}))]; replies.extend(preference_observation(Reply
             verysync_sidecar::admin::PreferenceChange::FolderDefaults(
                 &FolderDefaultsPatch::default().label("requested"),
             ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?;
     assert!(matches!(update.original, Ok(Some(_))));
@@ -329,7 +342,9 @@ async fn accepted_default_patch_with_invalid_readback_is_unknown_without_retry()
             verysync_sidecar::admin::PreferenceChange::FolderDefaults(
                 &FolderDefaultsPatch::default().paused(true),
             ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?;
     assert!(matches!(report.original, Ok(Some(_))));
@@ -341,7 +356,7 @@ async fn accepted_default_patch_with_invalid_readback_is_unknown_without_retry()
     let error = report
         .observation_error
         .expect("invalid readback must retain the cause");
-    assert!(matches!(error, Error::InvalidConfiguration { .. }));
+    assert!(matches!(error, Error::InvalidInput { .. }));
     assert!(!format!("{error:?} {error}").contains(KEY));
     done.send(()).unwrap();
     let requests = server.finish().await?;

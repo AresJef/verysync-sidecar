@@ -1,4 +1,5 @@
-use std::{fmt, future::Future, io, pin::Pin, sync::Arc, time::Duration};
+use crate::internal::callback::GuardedDrop;
+use std::{fmt, future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use tokio::{
     sync::{mpsc, watch},
@@ -17,14 +18,78 @@ pub(crate) fn remaining_until(deadline: Instant, operation: &'static str) -> Res
     deadline
         .checked_duration_since(Instant::now())
         .filter(|remaining| !remaining.is_zero())
-        .ok_or(Error::Timeout { operation })
+        .ok_or(Error::Timeout {
+            operation,
+            source: None,
+            context: crate::error::context!("OperationOptions::new", Receive),
+        })
 }
 
-type SaveUpgrade =
-    dyn Fn(UpgradeCheckpoint) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send>> + Send + Sync;
-type SaveLocalSync = dyn Fn(LocalSyncRunReceipt) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send>>
-    + Send
-    + Sync;
+use crate::{CallbackError, CallbackKind, ControlOperationReceipt};
+
+type Saved<'a> = Pin<Box<dyn Future<Output = std::result::Result<(), CallbackError>> + Send + 'a>>;
+type SaveUpgrade = dyn Fn(UpgradeCheckpoint) -> Saved<'static> + Send + Sync;
+type SaveLocalSync = dyn Fn(LocalSyncRunReceipt) -> Saved<'static> + Send + Sync;
+
+/// Borrowed persistence callback for control operation evidence.
+pub struct CheckpointSink<'a>(Box<dyn FnMut(ControlOperationReceipt) -> Saved<'a> + Send + 'a>);
+impl fmt::Debug for CheckpointSink<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CheckpointSink([REDACTED])")
+    }
+}
+
+impl<'a> CheckpointSink<'a> {
+    /// Wrap a caller-owned asynchronous checkpoint writer.
+    pub fn new<F, Fut, E>(save: F) -> Self
+    where
+        F: FnMut(ControlOperationReceipt) -> Fut + Send + 'a,
+        Fut: Future<Output = std::result::Result<(), E>> + Send + 'a,
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        let mut save = GuardedDrop::new(save);
+        Self(Box::new(move |receipt| erase(save.get_mut()(receipt))))
+    }
+    pub(crate) async fn persist(&mut self, receipt: ControlOperationReceipt) -> Result<()> {
+        persist(CallbackKind::ControlCheckpoint, || (self.0)(receipt)).await
+    }
+}
+
+fn erase<'a, E: std::error::Error + Send + Sync + 'static>(
+    future: impl Future<Output = std::result::Result<(), E>> + Send + 'a,
+) -> Saved<'a> {
+    Box::pin(async move { future.await.map_err(CallbackError::new) })
+}
+
+async fn persist<'a>(kind: CallbackKind, make: impl FnOnce() -> Saved<'a> + Send) -> Result<()> {
+    let context = || match kind {
+        CallbackKind::ControlCheckpoint => {
+            crate::error::context!("CheckpointSink::new", Persist, Some("save"))
+        }
+        CallbackKind::UpgradeCheckpoint(_) => crate::error::context!(
+            "OperationOptions::save_upgrade_checkpoints",
+            Persist,
+            Some("save")
+        ),
+        CallbackKind::LocalSyncReceipt => crate::error::context!(
+            "OperationOptions::save_local_sync_receipt",
+            Persist,
+            Some("save")
+        ),
+    };
+    match crate::internal::callback::invoke(make).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(source)) => Err(Error::CallbackFailed {
+            kind,
+            source,
+            context: context(),
+        }),
+        Err(_) => Err(Error::CallbackPanicked {
+            kind,
+            context: context(),
+        }),
+    }
+}
 
 /// A reported phase of a high-level operation. A full progress queue may miss
 /// updates. Inspect the returned report for final evidence.
@@ -104,9 +169,9 @@ pub struct OperationOptions {
 
 impl OperationOptions {
     /// Set one total timeout for queues, reads, writes and verification.
-    pub fn new(timeout: Duration) -> Self {
+    pub fn new(timeout: NonZeroTimeout) -> Self {
         Self {
-            timeout,
+            timeout: timeout.as_duration(),
             allow_read_retry: true,
             cancel: None,
             progress: None,
@@ -150,12 +215,14 @@ impl OperationOptions {
     /// request state. Keep the callback asynchronous and independent of the
     /// instance's mutation lock. Storage receives evidence, not ownership or
     /// credentials.
-    pub fn save_upgrade_checkpoints<Save, Saved>(mut self, save: Save) -> Self
+    pub fn save_upgrade_checkpoints<Save, Saved, E>(mut self, save: Save) -> Self
     where
         Save: Fn(UpgradeCheckpoint) -> Saved + Send + Sync + 'static,
-        Saved: Future<Output = io::Result<()>> + Send + 'static,
+        Saved: Future<Output = std::result::Result<(), E>> + Send + 'static,
+        E: std::error::Error + Send + Sync + 'static,
     {
-        self.save_upgrade = Some(Arc::new(move |checkpoint| Box::pin(save(checkpoint))));
+        let save = GuardedDrop::new(save);
+        self.save_upgrade = Some(Arc::new(move |checkpoint| erase(save.get()(checkpoint))));
         self
     }
 
@@ -166,12 +233,14 @@ impl OperationOptions {
     /// the original deadline and can proceed together. If saving fails, the
     /// report still contains the original receipt and any verified results.
     /// Reopening this receipt provides evidence for read-only observation.
-    pub fn save_local_sync_receipt<Save, Saved>(mut self, save: Save) -> Self
+    pub fn save_local_sync_receipt<Save, Saved, E>(mut self, save: Save) -> Self
     where
         Save: Fn(LocalSyncRunReceipt) -> Saved + Send + Sync + 'static,
-        Saved: Future<Output = io::Result<()>> + Send + 'static,
+        Saved: Future<Output = std::result::Result<(), E>> + Send + 'static,
+        E: std::error::Error + Send + Sync + 'static,
     {
-        self.save_local_sync = Some(Arc::new(move |receipt| Box::pin(save(receipt))));
+        let save = GuardedDrop::new(save);
+        self.save_local_sync = Some(Arc::new(move |receipt| erase(save.get()(receipt))));
         self
     }
 
@@ -183,15 +252,14 @@ impl OperationOptions {
     }
 
     pub(crate) fn start(self) -> Result<OperationContext> {
-        tokio::runtime::Handle::try_current().map_err(|_| Error::InvalidConfiguration {
-            reason: "business operations require a Tokio runtime with I/O and timers",
-        })?;
+        crate::error::require_runtime(crate::error::context!("OperationOptions::new", Preflight))?;
         let started = Instant::now();
         let deadline = started
             .checked_add(self.timeout)
-            .filter(|_| !self.timeout.is_zero())
-            .ok_or(Error::InvalidConfiguration {
+            .ok_or(Error::InvalidInput {
                 reason: "the operation deadline must be positive and representable",
+                issue: crate::InputIssue::OutOfRange,
+                context: crate::error::context!("OperationOptions::new", Validate, Some("timeout")),
             })?;
         let diagnostics = self
             .diagnostics
@@ -335,12 +403,11 @@ impl OperationContext {
         const SAVE: &str = "save the private upgrade checkpoint";
         if let Some(save) = &self.options.save_upgrade {
             self.wait(deadline, SAVE, async {
-                save(make_checkpoint())
-                    .await
-                    .map_err(|source| Error::LocalIo {
-                        operation: SAVE,
-                        source,
-                    })
+                let checkpoint = make_checkpoint();
+                persist(CallbackKind::UpgradeCheckpoint(checkpoint.stage), || {
+                    save(checkpoint)
+                })
+                .await
             })
             .await?;
         }
@@ -351,12 +418,7 @@ impl OperationContext {
         const SAVE: &str = "save the private Local Sync run receipt";
         if let Some(save) = &self.options.save_local_sync {
             self.wait(self.deadline, SAVE, async {
-                save(receipt.clone())
-                    .await
-                    .map_err(|source| Error::LocalIo {
-                        operation: SAVE,
-                        source,
-                    })
+                persist(CallbackKind::LocalSyncReceipt, || save(receipt.clone())).await
             })
             .await?;
         }
@@ -379,22 +441,156 @@ impl OperationContext {
             }
             std::future::pending::<()>().await;
         };
-        let result = tokio::select! {
-            biased;
-            _ = cancelled => Err(Error::OperationWaitCancelled { operation }),
-            _ = tokio::time::sleep_until(deadline) => Err(Error::Timeout { operation }),
-            result = async {
-                if Instant::now() >= deadline {
-                    return Err(Error::Timeout { operation });
-                }
-                work.await
-            } => result,
+        let timeout = || Error::Timeout {
+            operation,
+            source: None,
+            context: crate::ErrorContext::request(operation, crate::ErrorStage::Receive),
         };
+        let result = crate::internal::http::observed_wait(async {
+            tokio::select! {
+                biased;
+                _ = cancelled => Err(Error::Cancelled {
+                    operation,
+                    context: crate::ErrorContext::request(operation, crate::ErrorStage::Dispatch),
+                }),
+                _ = tokio::time::sleep_until(deadline) => Err(timeout()),
+                result = async {
+                    if Instant::now() >= deadline {
+                        return Err(timeout());
+                    }
+                    work.await
+                } => result,
+            }
+        })
+        .await;
         if let Err(error) = &result {
             self.note_diagnostic_failure(error);
         }
         result
     }
+}
+
+use crate::internal::{limits, validate};
+
+/// A positive duration within the supported operation deadline.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NonZeroTimeout(Duration);
+
+impl NonZeroTimeout {
+    /// Accept a positive duration of at most one day.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the duration is zero or exceeds one day.
+    pub fn new(duration: Duration) -> Result<Self> {
+        validate::timeout(duration).map_err(|failure| {
+            super::out_of_range(
+                failure,
+                crate::error::context!("NonZeroTimeout::new", Validate, Some("duration")),
+            )
+        })?;
+        Ok(Self(duration))
+    }
+    /// Validate a timeout in whole seconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the duration is zero or exceeds one day.
+    pub fn from_secs(seconds: u64) -> Result<Self> {
+        let duration = Duration::from_secs(seconds);
+        validate::timeout(duration).map_err(|failure| {
+            super::out_of_range(
+                failure,
+                crate::error::context!("NonZeroTimeout::from_secs", Validate, Some("seconds")),
+            )
+        })?;
+        Ok(Self(duration))
+    }
+    /// Return the validated duration.
+    pub fn as_duration(self) -> Duration {
+        self.0
+    }
+}
+
+/// A positive byte quota.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ByteLimit(u64);
+
+impl ByteLimit {
+    /// Require a positive byte count.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the byte count is zero.
+    pub fn new(bytes: u64) -> Result<Self> {
+        validate::byte_limit(bytes).map_err(|failure| {
+            super::out_of_range(
+                failure,
+                crate::error::context!("ByteLimit::new", Validate, Some("bytes")),
+            )
+        })?;
+        Ok(Self(bytes))
+    }
+    /// Return the validated value.
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// A bounded buffered response size.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResponseLimit(usize);
+
+impl ResponseLimit {
+    /// The default one MiB response ceiling.
+    pub const DEFAULT: Self = Self(limits::DEFAULT_RESPONSE_LIMIT_BYTES);
+    /// Validate the buffered response byte ceiling.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for zero or `LimitExceeded` above 32 MiB.
+    pub fn new(bytes: usize) -> Result<Self> {
+        validate::response_limit(bytes).map_err(|failure| {
+            super::bounded_input(
+                failure,
+                crate::LimitResource::ResponseBodyBytes,
+                crate::InputIssue::OutOfRange,
+                crate::error::context!("ResponseLimit::new", Validate, Some("bytes")),
+            )
+        })?;
+        Ok(Self(bytes))
+    }
+    /// Return the validated value.
+    pub fn get(self) -> usize {
+        self.0
+    }
+}
+
+impl Default for ResponseLimit {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+#[test]
+fn time_and_byte_limits_enforce_inclusive_boundaries() {
+    let max = Duration::from_secs(limits::MAX_TIMEOUT_SECS);
+    assert_eq!(
+        NonZeroTimeout::from_secs(max.as_secs())
+            .unwrap()
+            .as_duration(),
+        max
+    );
+    assert!(NonZeroTimeout::new(Duration::from_nanos(1)).is_ok());
+    assert!(NonZeroTimeout::from_secs(0).is_err());
+    assert!(NonZeroTimeout::new(max + Duration::from_nanos(1)).is_err());
+    assert_eq!(ByteLimit::new(u64::MAX).unwrap().get(), u64::MAX);
+    assert!(ByteLimit::new(0).is_err());
+    assert_eq!(ResponseLimit::default().get(), 1024 * 1024);
+    assert!(ResponseLimit::new(0).is_err());
+    assert!(ResponseLimit::new(1).is_ok());
+    assert!(ResponseLimit::new(limits::MAX_RESPONSE_LIMIT_BYTES).is_ok());
+    assert!(ResponseLimit::new(limits::MAX_RESPONSE_LIMIT_BYTES + 1).is_err());
 }
 
 #[cfg(test)]
@@ -416,15 +612,17 @@ mod diagnostics_tests {
             "/private/synthetic-absolute-path",
             "synthetic-file-contents",
         ];
-        let context = OperationOptions::new(Duration::from_secs(5))
-            .with_diagnostics(trace.clone())
-            .start()?;
+        let context =
+            OperationOptions::new(crate::NonZeroTimeout::new(Duration::from_secs(5)).unwrap())
+                .with_diagnostics(trace.clone())
+                .start()?;
         context.phase(OperationPhase::Checking);
         let failure: Result<()> = context
             .wait(context.deadline, "diagnostic unit", async {
                 Err(Error::LicenseRequired {
                     code: 3000,
                     response: ResponseDiagnostic::new(200, secrets.join(" ").into_bytes()),
+                    context: crate::error::context!("ResponseLimit::get", Receive),
                 })
             })
             .await;

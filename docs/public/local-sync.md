@@ -52,16 +52,14 @@ volumes. Every method uses the selected authenticated connection. The SDK does
 not implement a copy engine, open target files on the controller or install a
 background helper. Dependency resolution and compilation run no storage job.
 
-`StorageEndpoint::local(TargetPath)` selects a basic filesystem path on the
-target. Use native `Path`/`PathBuf` operations before `TargetPath::local()` for a
-locally described path, or `TargetPath::remote(style, value)` for an explicitly
-specified target system. The client checks the supplied syntax against the
-connected core. It does not infer that the controller and target share files,
-expand home directories or reinterpret a remote path with host filesystem APIs.
-Endpoint URIs and native extra settings can contain private credentials; default
-`Debug` omits them. Explicit getters and serialization expose private values.
+Use `StorageTarget::new(backend, transfers, timeout)` for writes. A
+`StorageEndpoint` is a readback. Revalidate it with
+`StorageTarget::from_snapshot(snapshot, style)` before reuse.
+`StorageBackend::Basic(target_path)` selects a filesystem on the target.
+Choose `TargetPath::local(LocalAbsolutePath)` for a native path or
+`TargetPath::remote(style, value)` for a remote system.
 
-`StorageEndpoint::remote(protocol, uri)` explicitly selects FTP, SFTP, SMB or
+Use `StorageRemoteUri::parse(protocol, uri)` for FTP, SFTP, SMB or
 HTTP(S) WebDAV. The URI must match the selected protocol, identify a host and
 contain no userinfo, query or fragment. Supply credentials with
 `.credentials(user, password)`; they remain private native fields and are never
@@ -69,7 +67,7 @@ added to the URI. The SDK connects only to the management target: the official
 core establishes the storage connection. Explicitly serializing an endpoint can
 expose its secrets.
 
-`connection_timeout_seconds()` configures the target's native connection limit;
+`NativeTimeoutOverride` configures the target's native connection limit;
 it does not extend the management request deadline. The fixed core's SFTP
 backend can retry failed SSH authentication internally through its native pacer.
 A management timeout does not prove a completed credential refusal; choose an
@@ -77,10 +75,10 @@ explicit bounded management deadline when that final native result is required.
 The protocol fixture uses thirty seconds for this SFTP observation and ten for
 the other peers, recording the selected limit separately from actual duration.
 The SDK adds no retry. SFTP private-key paths use
-`private_key_file(TargetPath)` and the target's path syntax; the controller opens
-no key file. `insecure_tls(true)` explicitly disables native peer verification
+`SftpPrivateKey::File(target_path)` and the target's path syntax; the controller opens
+no key file. `insecure_tls: Some(true)` explicitly disables native peer verification
 for SFTP/WebDAV and should be limited to deliberately trusted test endpoints.
-`smb_domain()` and `smb_guest()` select the native SMB authentication settings;
+`domain` and `guest` select the native SMB authentication settings;
 positive domain/guest effects retain separate acceptance requirements.
 
 `local_sync().health()` returns actual target-reported availability. That flag is
@@ -90,15 +88,18 @@ native fields and unknown settings. `CreateLocalSyncJob::new(label, side_a, side
 name before a request can be sent. `local_sync().create_job()` selects both endpoints
 and a direction, then reads back the actual registration. An ungrouped job
 retains `group: None`; native omission is preserved by scoped full-object
-updates. An explicitly empty patch group clears it. Defaults
+updates. Use `clear_group()` to clear it. Defaults
 enable neither startup execution, watch, schedules nor mirror removal of
-destination-only data. `delete_extraneous(true)` is a separately explicit
+destination-only data. `delete_extraneous: true` is a separately explicit
 destructive mirror choice, with no SDK backup or rollback. Bidirectional mode
 refuses that mirror-only flag.
 
 `local_sync().update_job()` freshly reads a full native object, changes only the
-selected label/group/enabled fields and preserves unselected credentials and
-unknown settings. Readback reports whether those fields match. Client clones
+selected fields and preserves unselected credentials and unknown settings.
+You can change the label, group, enabled flag, either storage target, sync mode,
+startup and watch policies, schedule and timezone, parallel file operations,
+ignore lines and permission handling. Readback reports whether the selected
+fields match. Client clones
 serialize changes; other management writers must be coordinated separately.
 `local_sync().delete_job()` verifies the registration is absent after its known
 acknowledgement. It does not mean target data were removed, an active run rolled
@@ -107,10 +108,13 @@ back or all native work stopped.
 `local_sync().probe_storage_endpoint()` exposes the core's actual permission/time/move/replace
 capability flags. A probe can create and remove a temporary target object, so it
 is treated as a mutation. Those flags alone do not verify every data operation.
-`local_sync().browse_storage_endpoint()` and `local_sync().create_storage_directory()` use logical,
-slash-separated relative components. Empty browse/parent paths select the
-endpoint root. Dot/parent, absolute, empty intermediate and backslash components
-are refused; directory names must be one nonempty component. Creating a directory
+Pass a writable target to `LocalSyncClient::browse_storage_endpoint(&StorageTarget, &FolderScope)`
+or `LocalSyncClient::create_storage_directory(&StorageTarget, &FolderScope, &PathSegment)`.
+Use `FolderScope::Root` for the endpoint root or wrap a slash-separated
+`RelativeSubpath` in `FolderScope::Subpath` for a nested directory. Absolute paths,
+dot and parent components, and empty intermediate components are refused.
+Directory names must be one nonempty component. Only Windows `basic` storage endpoints
+reject backslashes. Unix targets preserve them literally. Creating a directory
 requires independent native listing readback. None of these operations provide a
 controller filesystem fallback. `StorageEntry::size` is signed: FTP directories
 can report `-1` for unknown size. This value is preserved, separate from actual
@@ -265,7 +269,8 @@ preview without copying, separate execution and sixteen exact completed payloads
 An interrupted old run is never relabelled successful. Local effects and the
 complete final-source platform gate remain separate.
 
-`local_sync().events(after, wait_seconds)` returns the native Local Sync event log,
+Choose `LocalSyncEventWait::ImmediateZero` or `LocalSyncEventWait::Seconds(1)` through 55 seconds.
+`local_sync().events(after, wait)` returns the native Local Sync event log,
 which uses `sequence`, `cursor`, `reset` and `missed`. These positions are distinct
 from P2P event IDs. Events identify a job and sequence, not an exact run or
 operation; correlate a run-finished event with fresh status and the reviewed
@@ -345,7 +350,7 @@ can cause unattended file changes, including immediately when a job is enabled.
 an enabled job starts or resumes at core startup. The SDK installs no timer,
 watcher, service, or background executor.
 
-`watch_changes(true, check_minutes)` selects native local change watching and
+`LocalSyncWatchPolicy::Enabled { check_interval_minutes }` selects native local change watching and
 periodic full checks. The bounded minute interval is 0 through 525600; zero
 disables only periodic checks. `LocalSyncSchedule::interval(seconds)` requires a
 positive interval. `LocalSyncSchedule::calendar(rules, timezone)` takes 1 through
@@ -428,7 +433,7 @@ it does not establish FTPS or a verified server identity.
 
 ## SFTP key validation boundary
 
-`private_key_pem(pem)` explicitly supplies private-key text for the fixed native
+`SftpPrivateKey::InlinePem(pem)` explicitly supplies private-key text for the fixed native
 Local Sync backend. The SDK encodes it for that consumer and opens no key file on
 the controller. Explicit serialization exposes this credential; ordinary Debug
 omits it. Supply a username and an empty password to select key authentication
@@ -437,11 +442,16 @@ only for an SFTP endpoint with an explicitly supplied nonempty private key;
 changed keys, nonempty passwords and explicit nulls remain mismatches.
 
 ```rust,no_run
-use verysync_sidecar::{sync::StorageEndpoint, sync::StorageProtocol};
+use verysync_sidecar::sync::{NativeTimeoutOverride, SftpPrivateKey, StorageBackend,
+    StorageProtocol, StorageRemoteUri, StorageTarget};
 # fn example(pem: String) -> verysync_sidecar::Result<()> {
-let endpoint = StorageEndpoint::remote(StorageProtocol::Sftp, "sftp://127.0.0.1:12345/")?
-    .credentials("explicit-user", "")?
-    .private_key_pem(pem)?;
+let uri = StorageRemoteUri::parse(StorageProtocol::Sftp, "sftp://127.0.0.1:12345/")?;
+let backend = StorageBackend::Sftp {
+    uri, key: Some(SftpPrivateKey::InlinePem(pem)), channels: None,
+    compression: None, insecure_tls: None,
+};
+let endpoint = StorageTarget::new(backend, 1, NativeTimeoutOverride::NativeDefault)?
+    .credentials("explicit-user", "")?;
 # let _ = endpoint;
 # Ok(())
 # }
@@ -468,7 +478,7 @@ the limits probe parses the same field directly. No encoding accepted by both
 consumers has been verified. This limitation is separate from actual key-based
 backend operations and verified host identity.
 
-`private_key_file(TargetPath)` retains the bundled GUI's native path-field
+`SftpPrivateKey::File(target_path)` retains the bundled GUI's native path-field
 selection. It opens no controller key file. The fixed macOS ARM64 Local Sync
 backend rejected a valid synthetic RSA key-file path before authentication; this
 path selection has no positive key-file acceptance. Inline private-key support
@@ -510,8 +520,8 @@ empty read or retry policy.
 
 ## Complete scoped configuration
 
-Endpoint `parallel_transfers` accepts 1 through 32. SFTP `sftp_channels` accepts
-1 through 256; `sftp_compression` requests the native compression preference.
+Endpoint `transfers` accepts 1 through 32. SFTP `channels` accepts
+1 through 256; `compression` requests the native compression preference.
 These settings are distinct from observed concurrency or negotiated wire
 compression. On the fixed macOS ARM baseline, enabling compression was saved but
 native analysis returned an unsupported-operation error before file effects.
@@ -527,14 +537,14 @@ that known empty list as JSON null, which is preserved in the returned job;
 `requested_fields_match` recognizes this verified clear operation. It does not
 treat an unknown missing list as empty.
 
-`side_a` and `side_b` replace only the selected endpoint. Their path syntax is
+`target_a` and `target_b` replace only the selected endpoint. Their path syntax is
 checked against the core before a modifying request; credentials/options of an
 unselected endpoint remain intact. Native extra defaults do not make an otherwise
 matching selected endpoint fail readback. Disabled SFTP compression is natively
 omitted; only that verified false default is treated as equivalent, without
 normalizing unknown missing credentials or other response fields.
 
-A patch can select `mode`, `delete_extraneous` and `conflict_policy`. The client
+Select `LocalSyncMode` with `delete_extraneous` for either mirror direction or `conflict_policy` for bidirectional sync. The client
 checks the combined fresh configuration before PUT: mirror deletion is refused
 for two-way/unknown modes, and selected conflict preferences require two-way mode.
 Changing endpoints or comparison rules can require separately explicit marker or
@@ -547,7 +557,7 @@ ignore and clear behavior, explicit deletion, old endpoint and source retention,
 and a subsequent reverse copy into a new endpoint. Full source/platform acceptance
 and protocol-specific remaining conditions are independent of this local case.
 
-SFTP `insecure_tls(false)` preserves the native option; it is not evidence that
+SFTP `insecure_tls: Some(false)` preserves the native option; it is not evidence that
 the target consults a particular trust store. An isolated v2.33.2 macOS ARM core
 accepted a probe despite a conflicting synthetic host key in its private-profile
 `known_hosts`. That attempted profile trust mechanism is unverified. The test
@@ -600,7 +610,7 @@ six standard macOS, Windows and Linux AMD64/ARM64 native profiles described belo
 
 A separate private HTTPS case has observed the fixed core reject an untrusted
 self-signed server certificate with verification selected. Explicitly selecting
-`insecure_tls(true)` then allowed the probe and exact file copy; wrong credentials
+`insecure_tls: Some(true)` then allowed the probe and exact file copy; wrong credentials
 still produced an actual native refusal. Source data, target-only data and copied
 bytes remained intact, and owned teardown completed normally.
 

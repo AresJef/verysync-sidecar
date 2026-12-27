@@ -115,12 +115,20 @@ async fn actual_scan_scopes_schedule_and_watcher_preserve_files() -> TestResult 
         .watcher(false)
         .watcher_delay_seconds(1.5)
         .watcher_timeout_seconds(2)
-        .progress_interval_seconds(1)
+        .progress_interval_seconds(verysync_sidecar::folders::ScanProgressInterval::Seconds(
+            std::num::NonZeroU32::new(1).unwrap(),
+        ))
         .disable_initial_scan(false);
     for (id, path) in [(&a, &a_path), (&b, &b_path)] {
         core.client()
             .folders()
-            .create(&CreateFolderOptions::new(id.clone(), TargetPath::local(path)).paused(true))
+            .create(
+                &CreateFolderOptions::new(
+                    id.clone(),
+                    TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(path).unwrap()),
+                )
+                .paused(true),
+            )
             .await?;
         let changed = core
             .client()
@@ -138,14 +146,21 @@ async fn actual_scan_scopes_schedule_and_watcher_preserve_files() -> TestResult 
         std::fs::write(a_path.join(path), b"scope bytes")?;
     }
     std::fs::write(b_path.join("other.bin"), b"other folder bytes")?;
-    let scan_options = || OperationOptions::new(Duration::from_secs(25));
+    let scan_options = || {
+        OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(25)).unwrap(),
+        )
+    };
     let scan = core
         .client()
         .sync()
         .scan_and_observe(
             ScanScope::Subpaths {
                 folder: a.clone(),
-                paths: vec![TargetPath::local(&first), TargetPath::local(second)],
+                paths: vec![
+                    TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&first).unwrap()),
+                    TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(second).unwrap()),
+                ],
             },
             scan_options(),
         )
@@ -203,23 +218,32 @@ async fn actual_scan_scopes_schedule_and_watcher_preserve_files() -> TestResult 
     assert!(matches!(
         core.client()
             .sync()
-            .request_scan_subpaths(&a, &[TargetPath::local("paused.bin")])
+            .request_scan_subpaths(
+                &a,
+                &[TargetPath::remote(verysync_sidecar::PathStyle::Unix, "paused.bin").unwrap()]
+            )
             .await,
-        Err(Error::ScanNotIdle)
+        Err(Error::ScanNotIdle { .. })
     ));
-    for invalid in [TargetPath::local("../escape"), TargetPath::local(&a_path)] {
+    for invalid in [
+        TargetPath::remote(verysync_sidecar::PathStyle::Unix, "../escape").unwrap(),
+        TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&a_path).unwrap()),
+    ] {
         assert!(matches!(
             core.client()
                 .sync()
                 .request_scan_subpaths(&b, &[invalid])
                 .await,
-            Err(Error::InvalidPath { .. })
+            Err(Error::InvalidInput { .. })
         ));
     }
     assert!(matches!(
         core.client()
             .sync()
-            .request_scan_subpaths(&FolderId::parse("missing")?, &[TargetPath::local("file")])
+            .request_scan_subpaths(
+                &FolderId::parse("missing")?,
+                &[TargetPath::remote(verysync_sidecar::PathStyle::Unix, "file").unwrap()]
+            )
             .await,
         Err(Error::FolderNotFound { .. })
     ));
@@ -261,7 +285,7 @@ async fn actual_scan_scopes_schedule_and_watcher_preserve_files() -> TestResult 
     let mut settle = core.client().sync().observe_next_scan(&b).await?;
     let (requested, completed) = tokio::join!(
         core.client().folders().request_scan(&b),
-        settle.wait(Duration::from_secs(15)),
+        settle.wait(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap()),
     );
     settle.close().await?;
     requested?;
@@ -343,7 +367,7 @@ async fn actual_ignore_replace_parse_rejection_reset_and_restart_preserve_files(
             .folders()
             .create(&CreateFolderOptions::new(
                 folder.clone(),
-                TargetPath::local(path),
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(path).unwrap()),
             ))
             .await?;
         core.client().folders().request_scan(folder).await?;
@@ -377,7 +401,11 @@ async fn actual_ignore_replace_parse_rejection_reset_and_restart_preserve_files(
         "*.tmp".into(),
         "sub/*.dat".into(),
     ])?;
-    let operation = || OperationOptions::new(Duration::from_secs(12));
+    let operation = || {
+        OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(12)).unwrap(),
+        )
+    };
     let change = IgnoreChange::Folder {
         folder: &id,
         patterns: &rules,
@@ -433,7 +461,7 @@ async fn actual_ignore_replace_parse_rejection_reset_and_restart_preserve_files(
     assert_eq!(bad_change.completion(), OperationCompletion::GoalNotMet);
     let rejection = bad_change.original.unwrap_err();
     assert!(!format!("{rejection:?} {rejection}").contains("synthetic-private"));
-    let Error::IgnorePatternsRejected { snapshot } = rejection else {
+    let Error::IgnorePatternsRejected { snapshot, .. } = rejection else {
         return Err("expected actual ignore parser rejection".into());
     };
     assert_eq!(snapshot.patterns.as_deref(), Some(bad.patterns()));
@@ -563,7 +591,7 @@ async fn actual_snapshots_pages_unknown_remote_and_file_errors_preserve_data() -
         .folders()
         .create(&CreateFolderOptions::new(
             id.clone(),
-            TargetPath::local(data.clone()),
+            TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(data.clone()).unwrap()),
         ))
         .await?;
     a.client().folders().request_scan(&id).await?;
@@ -720,7 +748,7 @@ async fn fixture_options(
     use verysync_sidecar::{raw::RawMethod, raw::RawRequest, raw::RequestEffect};
     let response = client
         .raw_request(
-            &RawRequest::new(
+            RawRequest::new(
                 RawMethod::Patch,
                 ["rest", "config", "options"],
                 RequestEffect::MayModify,
@@ -777,18 +805,34 @@ async fn actual_active_need_and_receive_only_local_changes_then_restore() -> Tes
     let af = a
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(rw, TargetPath::local(a_path.clone())).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                rw,
+                TargetPath::local(
+                    verysync_sidecar::LocalAbsolutePath::parse(a_path.clone()).unwrap(),
+                ),
+            )
+            .paused(true),
+        )
         .await?;
     let bf = b
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(ro, TargetPath::local(b_path.clone())).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                ro,
+                TargetPath::local(
+                    verysync_sidecar::LocalAbsolutePath::parse(b_path.clone()).unwrap(),
+                ),
+            )
+            .paused(true),
+        )
         .await?;
     // A fixture window for observation, not typed mode/rate-limit acceptance.
     let configured = b
         .client()
         .raw_request(
-            &RawRequest::new(
+            RawRequest::new(
                 RawMethod::Patch,
                 ["rest", "config", "folders", bf.configuration.id.as_str()],
                 RequestEffect::MayModify,
@@ -1107,12 +1151,26 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
     let af = a
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                rw,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     let bf = b
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(ro, TargetPath::local(root.join("receiver"))).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                ro,
+                TargetPath::local(
+                    verysync_sidecar::LocalAbsolutePath::parse(root.join("receiver")).unwrap(),
+                ),
+            )
+            .paused(true),
+        )
         .await?;
     let folder = &bf.configuration.id;
     assert!(matches!(
@@ -1120,7 +1178,7 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
             .folders()
             .prioritize_file(
                 folder,
-                &TargetPath::local("zz priority %.bin"),
+                &verysync_sidecar::RelativeSubpath::parse("zz priority %.bin").unwrap(),
                 ListPage::new(1, 1000)?
             )
             .await,
@@ -1132,7 +1190,7 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
     let configured = b
         .client()
         .raw_request(
-            &RawRequest::new(
+            RawRequest::new(
                 RawMethod::Patch,
                 ["rest", "config", "folders", folder.as_str()],
                 RequestEffect::MayModify,
@@ -1170,10 +1228,15 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
             .change_preferences(
                 verysync_sidecar::admin::PreferenceChange::Bandwidth(
                     &BandwidthPatch::default()
-                        .max_receive_kib_per_second(0)
+                        .max_receive_kib_per_second(
+                            verysync_sidecar::RateLimitKibPerSecond::Unlimited,
+                        )
                         .limit_in_lan(false),
                 ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                ),
             )
             .await?,
     );
@@ -1241,10 +1304,19 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
                     .change_preferences(
                         verysync_sidecar::admin::PreferenceChange::Bandwidth(
                             &BandwidthPatch::default()
-                                .max_receive_kib_per_second(1)
+                                .max_receive_kib_per_second(
+                                    verysync_sidecar::RateLimitKibPerSecond::Limited(
+                                        std::num::NonZeroU32::new(1).unwrap(),
+                                    ),
+                                )
                                 .limit_in_lan(true),
                         ),
-                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                        verysync_sidecar::OperationOptions::new(
+                            verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(
+                                30,
+                            ))
+                            .unwrap(),
+                        ),
                     )
                     .await?,
             );
@@ -1307,9 +1379,11 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
         .folders()
         .prioritize_file_and_verify(
             folder,
-            &TargetPath::local(target),
-            page,
-            OperationOptions::new(Duration::from_secs(12)),
+            &verysync_sidecar::RelativeSubpath::parse(target).unwrap(),
+            verysync_sidecar::PageSize::new(page.per_page())?,
+            OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(12)).unwrap(),
+            ),
         )
         .await?;
     assert!(
@@ -1381,9 +1455,11 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
         .folders()
         .prioritize_file_and_verify(
             folder,
-            &TargetPath::local("unlisted-synthetic-name.bin"),
-            page,
-            OperationOptions::new(Duration::from_secs(12)),
+            &verysync_sidecar::RelativeSubpath::parse("unlisted-synthetic-name.bin").unwrap(),
+            verysync_sidecar::PageSize::new(page.per_page())?,
+            OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(12)).unwrap(),
+            ),
         )
         .await?;
     assert!(!absent.write.dispatched && absent.original?.is_none());
@@ -1412,20 +1488,22 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
         .await
         .is_err());
     assert!(matches!(
-        b.client()
-            .folders()
-            .prioritize_file(folder, &TargetPath::local("../escape"), page)
-            .await,
-        Err(Error::InvalidPath { .. })
+        verysync_sidecar::RelativeSubpath::parse("../escape"),
+        Err(Error::InvalidInput { .. })
     ));
     crate::preferences::assert_completed(
         &b.client()
             .admin()
             .change_preferences(
                 verysync_sidecar::admin::PreferenceChange::Bandwidth(
-                    &BandwidthPatch::default().max_receive_kib_per_second(0),
+                    &BandwidthPatch::default().max_receive_kib_per_second(
+                        verysync_sidecar::RateLimitKibPerSecond::Unlimited,
+                    ),
                 ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                ),
             )
             .await?,
     );
@@ -1456,7 +1534,9 @@ async fn actual_folder_order_and_specific_priority_change_preserve_samples() -> 
         let owner = instance.control_generation();
         let pid = instance.process_id();
         let stop = instance
-            .shutdown(OperationOptions::new(Duration::from_secs(24)))
+            .shutdown(OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(24)).unwrap(),
+            ))
             .await?;
         assert_eq!(stop.initial_limit, Duration::from_secs(10));
         assert_eq!(stop.generation, owner);
@@ -1538,11 +1618,18 @@ async fn clear_bandwidth(a: &ManagedInstance, b: &ManagedInstance) -> TestResult
                 .change_preferences(
                     verysync_sidecar::admin::PreferenceChange::Bandwidth(
                         &BandwidthPatch::default()
-                            .max_send_kib_per_second(0)
-                            .max_receive_kib_per_second(0)
+                            .max_send_kib_per_second(
+                                verysync_sidecar::RateLimitKibPerSecond::Unlimited,
+                            )
+                            .max_receive_kib_per_second(
+                                verysync_sidecar::RateLimitKibPerSecond::Unlimited,
+                            )
                             .limit_in_lan(true),
                     ),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap(),
+                    ),
                 )
                 .await?,
         );
@@ -1552,8 +1639,10 @@ async fn clear_bandwidth(a: &ManagedInstance, b: &ManagedInstance) -> TestResult
                 .update(
                     peer,
                     &DevicePatch::default()
-                        .max_send_kib_per_second(0)
-                        .max_receive_kib_per_second(0)
+                        .max_send_kib_per_second(verysync_sidecar::RateLimitKibPerSecond::Unlimited)
+                        .max_receive_kib_per_second(
+                            verysync_sidecar::RateLimitKibPerSecond::Unlimited
+                        )
                 )
                 .await?
                 .requested_fields_match
@@ -1614,12 +1703,24 @@ async fn actual_global_and_device_bandwidth_caps_preserve_transferred_bytes() ->
     let af = a
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                rw,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     let bf = b
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(ro, TargetPath::local(&receiver)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                ro,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&receiver).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     // With discovery disabled, the dynamic listener can finish setup before the first dial.
     // VerySync v2.33.2 defaults num_connections to 3. Pin one because ConnectionStats()
@@ -1638,7 +1739,7 @@ async fn actual_global_and_device_bandwidth_caps_preserve_transferred_bytes() ->
             .create(
                 &CreateDeviceOptions::new(peer.clone()).settings(
                     DevicePatch::default()
-                        .advanced_configuration(DeviceAdvancedPatch::default().num_connections(1))?
+                        .advanced_configuration(DeviceAdvancedPatch::default().num_connections(1))
                         .addresses(vec![address])
                         .allowed_transports(vec![DeviceTransport::Tcp])
                         .compression(DeviceCompression::Never),
@@ -1700,9 +1801,18 @@ async fn actual_global_and_device_bandwidth_caps_preserve_transferred_bytes() ->
                     .admin()
                     .change_preferences(
                         verysync_sidecar::admin::PreferenceChange::Bandwidth(
-                            &BandwidthPatch::default().max_send_kib_per_second(64),
+                            &BandwidthPatch::default().max_send_kib_per_second(
+                                verysync_sidecar::RateLimitKibPerSecond::Limited(
+                                    std::num::NonZeroU32::new(64).unwrap(),
+                                ),
+                            ),
                         ),
-                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                        verysync_sidecar::OperationOptions::new(
+                            verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(
+                                30,
+                            ))
+                            .unwrap(),
+                        ),
                     )
                     .await?,
             ),
@@ -1711,16 +1821,32 @@ async fn actual_global_and_device_bandwidth_caps_preserve_transferred_bytes() ->
                     .admin()
                     .change_preferences(
                         verysync_sidecar::admin::PreferenceChange::Bandwidth(
-                            &BandwidthPatch::default().max_receive_kib_per_second(64),
+                            &BandwidthPatch::default().max_receive_kib_per_second(
+                                verysync_sidecar::RateLimitKibPerSecond::Limited(
+                                    std::num::NonZeroU32::new(64).unwrap(),
+                                ),
+                            ),
                         ),
-                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                        verysync_sidecar::OperationOptions::new(
+                            verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(
+                                30,
+                            ))
+                            .unwrap(),
+                        ),
                     )
                     .await?,
             ),
             2 => assert!(
                 a.client()
                     .devices()
-                    .update(&b_id, &DevicePatch::default().max_send_kib_per_second(64))
+                    .update(
+                        &b_id,
+                        &DevicePatch::default().max_send_kib_per_second(
+                            verysync_sidecar::RateLimitKibPerSecond::Limited(
+                                std::num::NonZeroU32::new(64).unwrap()
+                            )
+                        )
+                    )
                     .await?
                     .requested_fields_match
             ),
@@ -1729,7 +1855,11 @@ async fn actual_global_and_device_bandwidth_caps_preserve_transferred_bytes() ->
                     .devices()
                     .update(
                         &a_id,
-                        &DevicePatch::default().max_receive_kib_per_second(64)
+                        &DevicePatch::default().max_receive_kib_per_second(
+                            verysync_sidecar::RateLimitKibPerSecond::Limited(
+                                std::num::NonZeroU32::new(64).unwrap()
+                            )
+                        )
                     )
                     .await?
                     .requested_fields_match
@@ -1875,8 +2005,8 @@ async fn actual_global_and_device_bandwidth_caps_preserve_transferred_bytes() ->
 #[tokio::test]
 async fn actual_selective_tree_pages_and_license_rejection_preserve_files() -> TestResult {
     use verysync_sidecar::{
-        folders::JoinFolderOptions, folders::SelectiveAction, folders::SelectiveBrowseOptions,
-        folders::SelectiveScope, folders::SelectiveSearchOptions, network::DeviceTransport,
+        folders::FolderScope, folders::JoinFolderOptions, folders::SelectiveAction,
+        folders::SelectiveBrowseOptions, folders::SelectiveSearchOptions, network::DeviceTransport,
     };
     let root = tempfile::Builder::new().prefix("vsssel-").tempdir()?.keep();
     let mut a = ManagedInstance::start(options(&root.join("a"))?).await?;
@@ -1916,12 +2046,24 @@ async fn actual_selective_tree_pages_and_license_rejection_preserve_files() -> T
     let af = a
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(ak, TargetPath::local(&source)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                ak,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     let bf = b
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(bk, TargetPath::local(&receiver)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                bk,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&receiver).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     let configured = b
         .client()
@@ -1973,7 +2115,7 @@ async fn actual_selective_tree_pages_and_license_rejection_preserve_files() -> T
         "selective remote-index preparation exceeded its original 20-second bound"
     })??;
     let folder = &bf.configuration.id;
-    let root_options = SelectiveBrowseOptions::new(SelectiveScope::FolderRoot).levels(2);
+    let root_options = SelectiveBrowseOptions::new(FolderScope::Root).levels(2);
     let tree = b
         .client()
         .folders()
@@ -1997,7 +2139,9 @@ async fn actual_selective_tree_pages_and_license_rejection_preserve_files() -> T
         .folders()
         .browse_selective(
             folder,
-            &SelectiveBrowseOptions::new(SelectiveScope::Path(TargetPath::local("nested"))),
+            &SelectiveBrowseOptions::new(FolderScope::Subpath(
+                verysync_sidecar::RelativeSubpath::parse("nested").unwrap(),
+            )),
         )
         .await?;
     assert_eq!(
@@ -2013,14 +2157,15 @@ async fn actual_selective_tree_pages_and_license_rejection_preserve_files() -> T
         .folders()
         .browse_selective(
             folder,
-            &SelectiveBrowseOptions::new(SelectiveScope::FolderRoot).directories_only(true),
+            &SelectiveBrowseOptions::new(FolderScope::Root).directories_only(true),
         )
         .await?;
     assert_eq!(
         dirs.entries.keys().map(String::as_str).collect::<Vec<_>>(),
         vec!["nested"]
     );
-    let search = SelectiveSearchOptions::new("child")?.limit(1);
+    let search =
+        SelectiveSearchOptions::new("child")?.limit(verysync_sidecar::PageSize::new(1).unwrap());
     let page = b
         .client()
         .folders()
@@ -2043,20 +2188,20 @@ async fn actual_selective_tree_pages_and_license_rejection_preserve_files() -> T
     assert!(!format!("{page:?}").contains("child.bin"));
     for (scope, action) in [
         (
-            SelectiveScope::Path(TargetPath::local("first.bin")),
+            FolderScope::Subpath(verysync_sidecar::RelativeSubpath::parse("first.bin").unwrap()),
             SelectiveAction::Select,
         ),
         (
-            SelectiveScope::Path(TargetPath::local("first.bin")),
+            FolderScope::Subpath(verysync_sidecar::RelativeSubpath::parse("first.bin").unwrap()),
             SelectiveAction::Deselect,
         ),
         (
-            SelectiveScope::Path(TargetPath::local("nested")),
+            FolderScope::Subpath(verysync_sidecar::RelativeSubpath::parse("nested").unwrap()),
             SelectiveAction::Select,
         ),
-        (SelectiveScope::FolderRoot, SelectiveAction::Select),
+        (FolderScope::Root, SelectiveAction::Select),
         (
-            SelectiveScope::Path(TargetPath::local("third.bin")),
+            FolderScope::Subpath(verysync_sidecar::RelativeSubpath::parse("third.bin").unwrap()),
             SelectiveAction::RemoveFromAll,
         ),
     ] {
@@ -2066,7 +2211,7 @@ async fn actual_selective_tree_pages_and_license_rejection_preserve_files() -> T
             .request_selection(folder, &scope, action)
             .await
             .unwrap_err();
-        let Error::LicenseRequired { code, response } = error else {
+        let Error::LicenseRequired { code, response, .. } = error else {
             return Err("expected actual Pro license refusal".into());
         };
         assert_eq!(code, 3000);
@@ -2093,22 +2238,13 @@ async fn actual_selective_tree_pages_and_license_rejection_preserve_files() -> T
         Err(Error::FolderNotFound { .. })
     ));
     assert!(matches!(
-        b.client()
-            .folders()
-            .request_selection(
-                folder,
-                &SelectiveScope::Path(TargetPath::local("../escape")),
-                SelectiveAction::RemoveFromAll
-            )
-            .await,
-        Err(Error::InvalidPath { .. })
+        verysync_sidecar::RelativeSubpath::parse("../escape"),
+        Err(Error::InvalidInput { .. })
     ));
-    assert!(b
-        .client()
-        .folders()
-        .search_selective(folder, &SelectiveSearchOptions::new("child")?.limit(0))
-        .await
-        .is_err());
+    assert!(matches!(
+        verysync_sidecar::PageSize::new(0),
+        Err(Error::InvalidInput { .. })
+    ));
     assert!(
         b.client()
             .folders()
@@ -2207,7 +2343,7 @@ async fn actual_selective_tree_pages_and_license_rejection_preserve_files() -> T
         let began = std::time::Instant::now();
         let exit = match core
             .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
             ))
             .await
             .and_then(crate::lifecycle::confirmed_exit)
@@ -2307,17 +2443,29 @@ async fn actual_receiveonly_revert_and_marker_repair_restore_owned_data() -> Tes
     let af = a
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(ak, TargetPath::local(&source)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                ak,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     let bf = b
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(bk, TargetPath::local(&receiver)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                bk,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&receiver).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     let r = b
         .client()
         .raw_request(
-            &RawRequest::new(
+            RawRequest::new(
                 RawMethod::Patch,
                 ["rest", "config", "folders", bf.configuration.id.as_str()],
                 RequestEffect::MayModify,
@@ -2366,7 +2514,7 @@ async fn actual_receiveonly_revert_and_marker_repair_restore_owned_data() -> Tes
             .folders()
             .request_override_remote_changes(&bf.configuration.id)
             .await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
@@ -2442,11 +2590,12 @@ async fn actual_receiveonly_revert_and_marker_repair_restore_owned_data() -> Tes
     use sha2::{Digest, Sha256};
     use verysync_sidecar::{folders::DeliveryFile, folders::FolderRecovery, OperationCompletion};
     let files = [DeliveryFile::new(
-        "revert.bin",
+        &verysync_sidecar::RelativeSubpath::parse("revert.bin").unwrap(),
         original.len() as u64,
         Sha256::digest(original).into(),
     )?];
-    let expected_target = TargetPath::local(&receiver);
+    let expected_target =
+        TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&receiver).unwrap());
     for expected_write in [true, false] {
         let checked = b
             .client()
@@ -2457,7 +2606,9 @@ async fn actual_receiveonly_revert_and_marker_repair_restore_owned_data() -> Tes
                     folder: &bf.configuration.id,
                     files: &files,
                 },
-                OperationOptions::new(Duration::from_secs(15)),
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
+                ),
             )
             .await?;
         assert_eq!(checked.write.dispatched, expected_write, "{checked:?}");
@@ -2518,7 +2669,15 @@ async fn actual_receiveonly_revert_and_marker_repair_restore_owned_data() -> Tes
     let mf = a
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(marker_share, TargetPath::local(&marker_data)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                marker_share,
+                TargetPath::local(
+                    verysync_sidecar::LocalAbsolutePath::parse(&marker_data).unwrap(),
+                ),
+            )
+            .paused(true),
+        )
         .await?;
     a.client()
         .sync()
@@ -2575,23 +2734,33 @@ async fn actual_receiveonly_revert_and_marker_repair_restore_owned_data() -> Tes
         .folders()
         .repair_marker_and_verify(
             &mf.configuration.id,
-            &TargetPath::local(root.join("marker-backup")),
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(20)),
+            &TargetPath::local(
+                verysync_sidecar::LocalAbsolutePath::parse(root.join("marker-backup")).unwrap(),
+            ),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(20)).unwrap(),
+            ),
         )
         .await?;
     assert!(matches!(
         wrong_path.original,
-        Err(Error::ConfigurationChanged)
+        Err(Error::StateChanged {
+            kind: verysync_sidecar::operation::ChangeKind::Configuration,
+            ..
+        })
     ));
     assert!(!wrong_path.write.dispatched && !marker_data.join(".verysync").exists());
-    let marker_path = TargetPath::local(&marker_data);
+    let marker_path =
+        TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&marker_data).unwrap());
     let repaired = a
         .client()
         .folders()
         .repair_marker_and_verify(
             &mf.configuration.id,
             &marker_path,
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(20)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(20)).unwrap(),
+            ),
         )
         .await?;
     assert!(
@@ -2612,7 +2781,9 @@ async fn actual_receiveonly_revert_and_marker_repair_restore_owned_data() -> Tes
         .repair_marker_and_verify(
             &mf.configuration.id,
             &marker_path,
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(20)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(20)).unwrap(),
+            ),
         )
         .await?;
     assert!(!already.write.dispatched && already.original?.is_none());
@@ -2690,17 +2861,29 @@ async fn actual_sendonly_override_restores_remote_data_and_preserves_authority()
     let af = a
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(ak, TargetPath::local(&source)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                ak,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     let bf = b
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(bk, TargetPath::local(&other)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                bk,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&other).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     let r = a
         .client()
         .raw_request(
-            &RawRequest::new(
+            RawRequest::new(
                 RawMethod::Patch,
                 ["rest", "config", "folders", af.configuration.id.as_str()],
                 RequestEffect::MayModify,
@@ -2770,13 +2953,13 @@ async fn actual_sendonly_override_restores_remote_data_and_preserves_authority()
         a_id.clone(),
         af.configuration.id.clone(),
         vec![DeliveryFile::new(
-            "override.bin",
+            &verysync_sidecar::RelativeSubpath::parse("override.bin").unwrap(),
             original.len() as u64,
             Sha256::digest(original).into(),
         )?],
         [(b_id.clone(), bf.configuration.id.clone())],
     )?;
-    let expected = TargetPath::local(&source);
+    let expected = TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap());
     let no_receiver = a
         .client()
         .folders()
@@ -2787,7 +2970,9 @@ async fn actual_sendonly_override_restores_remote_data_and_preserves_authority()
                 receivers: &[],
                 verification: DeliveryVerification::RequireReceiverReads,
             },
-            OperationOptions::new(Duration::from_secs(12)),
+            OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(12)).unwrap(),
+            ),
         )
         .await?;
     assert!(!no_receiver.write.dispatched && no_receiver.original.is_err());
@@ -2802,7 +2987,9 @@ async fn actual_sendonly_override_restores_remote_data_and_preserves_authority()
                 receivers: &[b.client()],
                 verification: DeliveryVerification::RequireReceiverReads,
             },
-            OperationOptions::new(Duration::from_secs(15)),
+            OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
+            ),
         )
         .await?;
     assert!(
@@ -2831,7 +3018,7 @@ async fn actual_sendonly_override_restores_remote_data_and_preserves_authority()
             .folders()
             .request_revert_local_changes(&af.configuration.id)
             .await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert_eq!(std::fs::read(source.join("override.bin"))?, original);
     a.client().devices().set_paused(&b_id, true).await?;

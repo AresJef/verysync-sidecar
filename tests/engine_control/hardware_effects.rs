@@ -189,7 +189,13 @@ async fn actual_native_hardware_data_and_backend_refusals_preserve_owned_state()
             for disk in disks.iter().flatten() {
                 for partition in disk.partitions.iter().flatten().flatten() {
                     if let Some(path) = partition.mount_point()? {
-                        assert_eq!(path.style(), TargetPath::local(&root).style());
+                        assert_eq!(
+                            path.style(),
+                            TargetPath::local(
+                                verysync_sidecar::LocalAbsolutePath::parse(&root).unwrap()
+                            )
+                            .style()
+                        );
                         assert!(path.local_path().is_none());
                     }
                 }

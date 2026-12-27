@@ -103,7 +103,9 @@ async fn registration_does_not_adopt_a_preexisting_id_or_replay_a_lost_post() ->
                 )
                 .label("retained label")
                 .paused(true),
-                OperationOptions::new(Duration::from_secs(3)),
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap(),
+                ),
             )
             .await?;
         assert_eq!(report.outcome, expected, "{case}: {report:?}");
@@ -144,7 +146,6 @@ async fn selective_path_workflow_checks_exact_index_and_never_replays_mutation()
     use verysync_sidecar::{
         folders::SelectiveAction, folders::SelectivePathOutcome, operation::OperationDispatch,
         operation::OperationNextStep, operation::OperationObservation, operation::OperationReply,
-        PathStyle, TargetPath,
     };
     let config = || {
         Reply::json(json!({"folders":[
@@ -240,10 +241,12 @@ async fn selective_path_workflow_checks_exact_index_and_never_replays_mutation()
             .folders()
             .set_selective_path_and_verify(
                 &FolderId::parse("folder-a")?,
-                &TargetPath::remote(PathStyle::Unix, "nested/item.bin")?,
+                &verysync_sidecar::RelativeSubpath::parse("nested/item.bin").unwrap(),
                 SelectiveAction::Select,
                 Some(true),
-                OperationOptions::new(Duration::from_secs(3)),
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap(),
+                ),
             )
             .await?;
         assert_eq!(received.outcome, expected, "{case}: {received:?}");
@@ -315,7 +318,9 @@ async fn folder_configuration_noop_keeps_zero_writes_and_can_read_activity() -> 
             &FolderId::parse("folder-a")?,
             true,
             Some(FolderState::Paused),
-            OperationOptions::new(Duration::from_secs(3)),
+            OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap(),
+            ),
         )
         .await?;
     assert_eq!(report.outcome, FolderConfigurationOutcome::AlreadyMatched);
@@ -362,7 +367,9 @@ async fn folder_configuration_keeps_one_write_and_original_failure_before_readba
             .update_and_verify(
                 &FolderId::parse("folder-a")?,
                 &FolderPatch::default().paused(true),
-                OperationOptions::new(Duration::from_secs(3)),
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap(),
+                ),
             )
             .await?;
         assert_eq!(report.outcome, expected);
@@ -493,7 +500,9 @@ async fn unregister_uses_one_delete_and_reports_config_and_file_evidence_separat
             .folders()
             .unregister_and_verify(
                 &FolderId::parse("folder-a")?,
-                OperationOptions::new(Duration::from_secs(3)),
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap(),
+                ),
             )
             .await?;
         assert_eq!(report.outcome, expected, "{name}: {report:?}");

@@ -56,10 +56,10 @@ async fn verified_upload_native_checks_destination_bytes_without_replacing_an_ex
         let source = root.path().join("source.txt");
         let bytes = b"fixed upload bytes, independently compared";
         std::fs::write(&source, bytes)?;
-        let remote = volume.clone().child("upload-target.txt")?;
-        let limits = || OperationOptions::new(Duration::from_secs(10));
+        let remote = volume.clone().child(&verysync_sidecar::files::PathSegment::parse("upload-target.txt").unwrap())?;
+        let limits = || OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap());
         let first = core.client().files().upload_file_and_verify(
-            &remote, &source, ResourceUploadConflict::RejectExisting, 1024, limits(),
+            &remote, &verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap(), ResourceUploadConflict::RejectExisting, verysync_sidecar::ByteLimit::new(1024).unwrap(), limits(),
         ).await?;
         assert_eq!(first.outcome, VerifiedUploadOutcome::CurrentMatches, "{first:?}");
         assert!(first.write.dispatched && first.write.response_complete);
@@ -67,20 +67,20 @@ async fn verified_upload_native_checks_destination_bytes_without_replacing_an_ex
         let target = profile.join("upload-target.txt");
         assert_eq!(std::fs::read(&target)?, bytes);
         let matched = core.client().files().upload_file_and_verify(
-            &remote, &source, ResourceUploadConflict::Replace, 1024, limits(),
+            &remote, &verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap(), ResourceUploadConflict::Replace, verysync_sidecar::ByteLimit::new(1024).unwrap(), limits(),
         ).await?;
         assert_eq!(matched.outcome, VerifiedUploadOutcome::AlreadyMatches);
         assert!(!matched.write.dispatched);
         std::fs::write(&source, b"different private source bytes")?;
         let conflict = core.client().files().upload_file_and_verify(
-            &remote, &source, ResourceUploadConflict::RejectExisting, 1024, limits(),
+            &remote, &verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap(), ResourceUploadConflict::RejectExisting, verysync_sidecar::ByteLimit::new(1024).unwrap(), limits(),
         ).await?;
-        assert!(matches!(conflict.original, Some(Err(Error::ResourceAlreadyExists))));
+        assert!(matches!(conflict.original, Some(Err(Error::ResourceAlreadyExists { .. }))));
         assert!(!conflict.write.dispatched);
         assert_eq!(std::fs::read(&target)?, bytes);
         std::fs::write(&source, b"")?;
         let empty = core.client().files().upload_file_and_verify(
-            &volume.child("upload-empty.txt")?, &source, ResourceUploadConflict::RejectExisting, 1024, limits(),
+            &volume.child(&verysync_sidecar::files::PathSegment::parse("upload-empty.txt").unwrap())?, &verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap(), ResourceUploadConflict::RejectExisting, verysync_sidecar::ByteLimit::new(1024).unwrap(), limits(),
         ).await?;
         assert_eq!(empty.outcome, VerifiedUploadOutcome::CurrentMatches, "{empty:?}");
         assert_eq!(std::fs::metadata(profile.join("upload-empty.txt"))?.len(), 0);
@@ -90,7 +90,7 @@ async fn verified_upload_native_checks_destination_bytes_without_replacing_an_ex
     }.await;
     let stopped = core
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(15),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
@@ -121,18 +121,24 @@ async fn public_owned_process_failure_retains_partial_download_and_recovers_expl
             .await??;
     println!("native process fault phase: synthetic_source_ready");
     let output = root.join("interrupted-download.bin");
-    let path = volume.child("owned-process-source.bin")?;
+    let path = volume
+        .child(&verysync_sidecar::files::PathSegment::parse("owned-process-source.bin").unwrap())?;
     let client = core.client().clone();
     let destination = output.clone();
-    let operation = ResourceTransferOptions {
-        max_bytes: total,
-        deadline: Duration::from_secs(30),
-    };
+    let operation = ResourceTransferOptions::new(
+        verysync_sidecar::ByteLimit::new(total).unwrap(),
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
+    );
     let limits = operation.clone();
     let download = tokio::spawn(async move {
         client
             .files()
-            .download_resource(&path, &destination, None, &limits)
+            .download_resource(
+                &path,
+                &verysync_sidecar::LocalAbsolutePath::parse(&destination).unwrap(),
+                None,
+                &limits,
+            )
             .await
     });
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -154,14 +160,16 @@ async fn public_owned_process_failure_retains_partial_download_and_recovers_expl
         }
     })
     .await?;
-    let exit = core.force_stop(Duration::from_secs(10)).await?;
+    let exit = core
+        .force_stop(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap())
+        .await?;
     assert!(exit.forced && exit.tree_stopped && exit.state_released);
     println!("native process fault phase: actual_owned_force_stop_verified");
     let result = tokio::time::timeout(Duration::from_secs(10), download).await??;
     assert!(
         matches!(
             result,
-            Err(Error::Transport { .. }) | Err(Error::ResourceTransferRejected { .. })
+            Err(Error::Transport { .. }) | Err(Error::PreconditionFailed { .. })
         ),
         "a truncated native connection must remain a transport/integrity failure: {result:?}"
     );
@@ -179,7 +187,9 @@ async fn public_owned_process_failure_retains_partial_download_and_recovers_expl
     let refused = core
         .restart(
             None,
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?;
     assert_eq!(
@@ -198,8 +208,10 @@ async fn public_owned_process_failure_retains_partial_download_and_recovers_expl
         .client()
         .files()
         .download_resource(
-            &volume.child("owned-process-source.bin")?,
-            &recovered,
+            &volume.child(
+                &verysync_sidecar::files::PathSegment::parse("owned-process-source.bin").unwrap(),
+            )?,
+            &verysync_sidecar::LocalAbsolutePath::parse(&recovered).unwrap(),
             None,
             &operation,
         )
@@ -221,7 +233,7 @@ async fn public_owned_process_failure_retains_partial_download_and_recovers_expl
     println!("native process fault phase: before_recovered_normal_shutdown");
     let normal = core
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
@@ -297,7 +309,9 @@ async fn public_native_paths_match_long_unicode_case_and_link_filesystem_effects
     let (profile, volume, _) = mount(&core).await?;
     let directory = profile.join("paths \u{4e2d}\u{6587} %2e%2e +#");
     std::fs::create_dir(&directory)?;
-    let remote = volume.clone().child("paths \u{4e2d}\u{6587} %2e%2e +#")?;
+    let remote = volume.clone().child(
+        &verysync_sidecar::files::PathSegment::parse("paths \u{4e2d}\u{6587} %2e%2e +#").unwrap(),
+    )?;
     let payload = b"owned native path bytes: Unicode, percent, case and links";
     std::fs::write(directory.join("source.txt"), payload)?;
     let mut long_directory = directory.clone();
@@ -305,7 +319,8 @@ async fn public_native_paths_match_long_unicode_case_and_link_filesystem_effects
     for index in 0..8 {
         let component = format!("s{index:02}_{}", "x".repeat(40));
         long_directory.push(&component);
-        long_remote = long_remote.child(component)?;
+        long_remote =
+            long_remote.child(&verysync_sidecar::files::PathSegment::parse(&component)?)?;
     }
     std::fs::create_dir_all(&long_directory)?;
     let leaf = "\u{4e2d}\u{6587} %2e%2e +#.txt";
@@ -323,7 +338,9 @@ async fn public_native_paths_match_long_unicode_case_and_link_filesystem_effects
     let native_long = core
         .client()
         .files()
-        .resource_info(&long_remote.child(leaf)?)
+        .resource_info(
+            &long_remote.child(&verysync_sidecar::files::PathSegment::parse(leaf).unwrap())?,
+        )
         .await?;
     assert_eq!(
         native_long.content.as_deref(),
@@ -362,7 +379,11 @@ async fn public_native_paths_match_long_unicode_case_and_link_filesystem_effects
             let actual = core
                 .client()
                 .files()
-                .resource_info(&remote.clone().child(name)?)
+                .resource_info(
+                    &remote
+                        .clone()
+                        .child(&verysync_sidecar::files::PathSegment::parse(name).unwrap())?,
+                )
                 .await?;
             assert_eq!(actual.content.as_deref(), Some(std::str::from_utf8(bytes)?));
             let expected: String = Sha256::digest(bytes)
@@ -372,7 +393,12 @@ async fn public_native_paths_match_long_unicode_case_and_link_filesystem_effects
             assert_eq!(
                 core.client()
                     .files()
-                    .resource_checksum(&remote.clone().child(name)?, ResourceChecksum::Sha256)
+                    .resource_checksum(
+                        &remote
+                            .clone()
+                            .child(&verysync_sidecar::files::PathSegment::parse(name).unwrap())?,
+                        ResourceChecksum::Sha256
+                    )
                     .await?,
                 expected
             );
@@ -418,13 +444,15 @@ async fn public_native_paths_match_long_unicode_case_and_link_filesystem_effects
         .client()
         .files()
         .download_resource(
-            &remote.clone().child("source.txt")?,
-            &destination,
+            &remote
+                .clone()
+                .child(&verysync_sidecar::files::PathSegment::parse("source.txt").unwrap())?,
+            &verysync_sidecar::LocalAbsolutePath::parse(&destination).unwrap(),
             None,
-            &ResourceTransferOptions {
-                max_bytes: 1024,
-                deadline: Duration::from_secs(20),
-            },
+            &ResourceTransferOptions::new(
+                verysync_sidecar::ByteLimit::new(1024).unwrap(),
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(20)).unwrap(),
+            ),
         )
         .await?;
     assert_eq!(receipt.bytes, payload.len() as u64);
@@ -445,8 +473,8 @@ async fn public_native_paths_match_long_unicode_case_and_link_filesystem_effects
     std::os::windows::fs::symlink_dir(&directory, &remote_alias)?;
     let linked = volume
         .clone()
-        .child("resource directory alias")?
-        .child("source.txt")?;
+        .child(&verysync_sidecar::files::PathSegment::parse("resource directory alias").unwrap())?
+        .child(&verysync_sidecar::files::PathSegment::parse("source.txt").unwrap())?;
     assert_eq!(
         core.client()
             .files()
@@ -505,13 +533,15 @@ async fn public_native_paths_match_long_unicode_case_and_link_filesystem_effects
         .client()
         .files()
         .download_resource(
-            &remote.clone().child("source.txt")?,
-            &native_destination,
+            &remote
+                .clone()
+                .child(&verysync_sidecar::files::PathSegment::parse("source.txt").unwrap())?,
+            &verysync_sidecar::LocalAbsolutePath::parse(&native_destination).unwrap(),
             None,
-            &ResourceTransferOptions {
-                max_bytes: 1024,
-                deadline: Duration::from_secs(20),
-            },
+            &ResourceTransferOptions::new(
+                verysync_sidecar::ByteLimit::new(1024).unwrap(),
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(20)).unwrap(),
+            ),
         )
         .await;
     if let Some(expected) = native_encoding_error {
@@ -531,12 +561,18 @@ async fn public_native_paths_match_long_unicode_case_and_link_filesystem_effects
         .create(
             &CreateFolderOptions::new(
                 FolderId::parse("invalid-native-encoding")?,
-                TargetPath::local(invalid),
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(invalid).unwrap()),
             )
             .paused(true),
         )
         .await;
-    assert!(matches!(result, Err(Error::PathEncoding)));
+    assert!(matches!(
+        result,
+        Err(Error::InvalidInput {
+            issue: verysync_sidecar::operation::InputIssue::Encoding,
+            ..
+        })
+    ));
     assert!(
         core.client()
             .admin()
@@ -584,16 +620,23 @@ async fn public_download_streams_full_ranges_and_archives_without_overwriting_ou
     ] {
         std::fs::write(profile.join("batch").join(name), bytes)?;
     }
-    let path = volume.clone().child("payload 二 %.bin")?;
-    let options = ResourceTransferOptions {
-        max_bytes: 4 * 1024 * 1024,
-        deadline: Duration::from_secs(30),
-    };
+    let path = volume
+        .clone()
+        .child(&verysync_sidecar::files::PathSegment::parse("payload 二 %.bin").unwrap())?;
+    let options = ResourceTransferOptions::new(
+        verysync_sidecar::ByteLimit::new(4 * 1024 * 1024).unwrap(),
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
+    );
     let output = root.join("full.bin");
     let full = core
         .client()
         .files()
-        .download_resource(&path, &output, None, &options)
+        .download_resource(
+            &path,
+            &verysync_sidecar::LocalAbsolutePath::parse(&output).unwrap(),
+            None,
+            &options,
+        )
         .await?;
     assert_eq!(std::fs::read(&output)?, data);
     assert_eq!(full.bytes, data.len() as u64);
@@ -602,7 +645,12 @@ async fn public_download_streams_full_ranges_and_archives_without_overwriting_ou
     assert!(core
         .client()
         .files()
-        .download_resource(&path, &output, None, &options)
+        .download_resource(
+            &path,
+            &verysync_sidecar::LocalAbsolutePath::parse(&output).unwrap(),
+            None,
+            &options
+        )
         .await
         .is_err());
     assert_eq!(std::fs::read(&output)?, data);
@@ -612,7 +660,7 @@ async fn public_download_streams_full_ranges_and_archives_without_overwriting_ou
         .files()
         .download_resource(
             &path,
-            &interval,
+            &verysync_sidecar::LocalAbsolutePath::parse(&interval).unwrap(),
             Some(ResourceByteRange::new(1023, 65538)?),
             &options,
         )
@@ -626,12 +674,11 @@ async fn public_download_streams_full_ranges_and_archives_without_overwriting_ou
         .files()
         .download_resource(
             &path,
-            &bounded,
+            &verysync_sidecar::LocalAbsolutePath::parse(&bounded).unwrap(),
             None,
-            &ResourceTransferOptions {
-                max_bytes: 1024,
-                ..options.clone()
-            }
+            &options
+                .clone()
+                .max_bytes(verysync_sidecar::ByteLimit::new(1024)?)
         )
         .await
         .is_err());
@@ -640,16 +687,30 @@ async fn public_download_streams_full_ranges_and_archives_without_overwriting_ou
     assert!(core
         .client()
         .files()
-        .download_resource(&volume.clone().child("missing")?, &missing, None, &options)
+        .download_resource(
+            &volume
+                .clone()
+                .child(&verysync_sidecar::files::PathSegment::parse("missing").unwrap())?,
+            &verysync_sidecar::LocalAbsolutePath::parse(&missing).unwrap(),
+            None,
+            &options
+        )
         .await
         .is_err());
     assert!(!missing.exists());
-    let directory = volume.clone().child("batch")?;
+    let directory = volume
+        .clone()
+        .child(&verysync_sidecar::files::PathSegment::parse("batch").unwrap())?;
     let archive = root.join("directory.zip");
     let result = core
         .client()
         .files()
-        .download_resource_archive(&directory, ResourceArchiveFormat::Zip, &archive, &options)
+        .download_resource_archive(
+            &directory,
+            ResourceArchiveFormat::Zip,
+            &verysync_sidecar::LocalAbsolutePath::parse(&archive).unwrap(),
+            &options,
+        )
         .await?;
     assert_eq!(result.media_type(), Some("application/zip"));
     assert_directory_payloads(zip_contents(&archive)?, &relative_base);
@@ -660,11 +721,11 @@ async fn public_download_streams_full_ranges_and_archives_without_overwriting_ou
         .download_selected_resources(
             &volume,
             &[
-                TargetPath::local(Path::new("batch").join("second.txt")),
-                TargetPath::local(Path::new("batch").join("first.txt")),
+                verysync_sidecar::RelativeSubpath::parse("batch/second.txt").unwrap(),
+                verysync_sidecar::RelativeSubpath::parse("batch/first.txt")?,
             ],
             ResourceArchiveFormat::Zip,
-            &selected,
+            &verysync_sidecar::LocalAbsolutePath::parse(&selected).unwrap(),
             &options,
         )
         .await?;
@@ -679,11 +740,11 @@ async fn public_download_streams_full_ranges_and_archives_without_overwriting_ou
         .download_selected_resources(
             &directory,
             &[
-                TargetPath::local(Path::new("second.txt")),
-                TargetPath::local(Path::new("first.txt")),
+                verysync_sidecar::RelativeSubpath::parse("second.txt").unwrap(),
+                verysync_sidecar::RelativeSubpath::parse("first.txt")?,
             ],
             ResourceArchiveFormat::Zip,
-            &nested,
+            &verysync_sidecar::LocalAbsolutePath::parse(&nested).unwrap(),
             &options,
         )
         .await?;
@@ -700,9 +761,9 @@ async fn public_download_streams_full_ranges_and_archives_without_overwriting_ou
         .files()
         .download_selected_resources(
             &volume,
-            &[TargetPath::local(Path::new("literal comma, %.txt"))],
+            &[verysync_sidecar::RelativeSubpath::parse("literal comma, %.txt").unwrap()],
             ResourceArchiveFormat::Zip,
-            &comma,
+            &verysync_sidecar::LocalAbsolutePath::parse(&comma).unwrap(),
             &options,
         )
         .await?;
@@ -718,7 +779,12 @@ async fn public_download_streams_full_ranges_and_archives_without_overwriting_ou
         assert!(core
             .client()
             .files()
-            .download_resource_archive(&path, format, &rejected, &options)
+            .download_resource_archive(
+                &path,
+                format,
+                &verysync_sidecar::LocalAbsolutePath::parse(&rejected).unwrap(),
+                &options
+            )
             .await
             .is_err());
         assert!(!rejected.exists());
@@ -730,7 +796,12 @@ async fn public_download_streams_full_ranges_and_archives_without_overwriting_ou
         assert!(core
             .client()
             .files()
-            .download_resource(&path, &root.join("link"), None, &options)
+            .download_resource(
+                &path,
+                &verysync_sidecar::LocalAbsolutePath::parse(root.join("link")).unwrap(),
+                None,
+                &options
+            )
             .await
             .is_err());
         assert_eq!(std::fs::read(&output)?, data);
@@ -763,17 +834,19 @@ async fn public_upload_streams_real_inputs_checks_remote_digest_and_controls_rep
         .collect();
     let input = root.join("input.bin");
     std::fs::write(&input, &data)?;
-    let target = volume.clone().child("upload 二 %.bin")?;
-    let options = ResourceTransferOptions {
-        max_bytes: 4 * 1024 * 1024,
-        deadline: Duration::from_secs(30),
-    };
+    let target = volume
+        .clone()
+        .child(&verysync_sidecar::files::PathSegment::parse("upload 二 %.bin").unwrap())?;
+    let options = ResourceTransferOptions::new(
+        verysync_sidecar::ByteLimit::new(4 * 1024 * 1024).unwrap(),
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
+    );
     let result = core
         .client()
         .files()
         .upload_resource(
             &target,
-            &input,
+            &verysync_sidecar::LocalAbsolutePath::parse(&input).unwrap(),
             ResourceUploadConflict::RejectExisting,
             &options,
         )
@@ -788,8 +861,10 @@ async fn public_upload_streams_real_inputs_checks_remote_digest_and_controls_rep
         .client()
         .files()
         .upload_resource(
-            &volume.clone().child("large-text.txt")?,
-            &text,
+            &volume
+                .clone()
+                .child(&verysync_sidecar::files::PathSegment::parse("large-text.txt").unwrap())?,
+            &verysync_sidecar::LocalAbsolutePath::parse(&text).unwrap(),
             ResourceUploadConflict::RejectExisting,
             &options,
         )
@@ -804,7 +879,7 @@ async fn public_upload_streams_real_inputs_checks_remote_digest_and_controls_rep
         .files()
         .upload_resource(
             &target,
-            &second,
+            &verysync_sidecar::LocalAbsolutePath::parse(&second).unwrap(),
             ResourceUploadConflict::RejectExisting,
             &options
         )
@@ -814,7 +889,12 @@ async fn public_upload_streams_real_inputs_checks_remote_digest_and_controls_rep
     let replaced = core
         .client()
         .files()
-        .upload_resource(&target, &second, ResourceUploadConflict::Replace, &options)
+        .upload_resource(
+            &target,
+            &verysync_sidecar::LocalAbsolutePath::parse(&second).unwrap(),
+            ResourceUploadConflict::Replace,
+            &options,
+        )
         .await?;
     assert_eq!(replaced.sha256, digest(replacement));
     assert_eq!(std::fs::read(profile.join("upload 二 %.bin"))?, replacement);
@@ -824,8 +904,10 @@ async fn public_upload_streams_real_inputs_checks_remote_digest_and_controls_rep
         .client()
         .files()
         .upload_resource(
-            &volume.clone().child("empty.bin")?,
-            &empty,
+            &volume
+                .clone()
+                .child(&verysync_sidecar::files::PathSegment::parse("empty.bin").unwrap())?,
+            &verysync_sidecar::LocalAbsolutePath::parse(&empty).unwrap(),
             ResourceUploadConflict::RejectExisting,
             &options,
         )
@@ -837,13 +919,14 @@ async fn public_upload_streams_real_inputs_checks_remote_digest_and_controls_rep
         .client()
         .files()
         .upload_resource(
-            &volume.clone().child("bounded.bin")?,
-            &input,
+            &volume
+                .clone()
+                .child(&verysync_sidecar::files::PathSegment::parse("bounded.bin").unwrap())?,
+            &verysync_sidecar::LocalAbsolutePath::parse(&input).unwrap(),
             ResourceUploadConflict::RejectExisting,
-            &ResourceTransferOptions {
-                max_bytes: 1,
-                ..options.clone()
-            }
+            &options
+                .clone()
+                .max_bytes(verysync_sidecar::ByteLimit::new(1)?)
         )
         .await
         .is_err());
@@ -851,7 +934,12 @@ async fn public_upload_streams_real_inputs_checks_remote_digest_and_controls_rep
     assert!(core
         .client()
         .files()
-        .upload_resource(&target, &root, ResourceUploadConflict::Replace, &options)
+        .upload_resource(
+            &target,
+            &verysync_sidecar::LocalAbsolutePath::parse(&root).unwrap(),
+            ResourceUploadConflict::Replace,
+            &options
+        )
         .await
         .is_err());
     assert_eq!(std::fs::read(profile.join("upload 二 %.bin"))?, replacement);
@@ -863,7 +951,7 @@ async fn public_upload_streams_real_inputs_checks_remote_digest_and_controls_rep
             .files()
             .upload_resource(
                 &target,
-                &root.join("link"),
+                &verysync_sidecar::LocalAbsolutePath::parse(root.join("link")).unwrap(),
                 ResourceUploadConflict::Replace,
                 &options
             )
@@ -906,11 +994,13 @@ async fn public_inflight_cancellation_retains_explicit_partial_outputs_and_owned
     let total = std::fs::metadata(&source)?.len();
     assert_eq!(total, 64 * 1024 * 1024);
     std::fs::copy(&source, profile.join("large-download.bin"))?;
-    let transfer = ResourceTransferOptions {
-        max_bytes: total,
-        deadline: Duration::from_secs(30),
-    };
-    let path = volume.clone().child("large-download.bin")?;
+    let transfer = ResourceTransferOptions::new(
+        verysync_sidecar::ByteLimit::new(total).unwrap(),
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
+    );
+    let path = volume
+        .clone()
+        .child(&verysync_sidecar::files::PathSegment::parse("large-download.bin").unwrap())?;
     let output = root.join("partial-download.bin");
     let client = core.client().clone();
     let out = output.clone();
@@ -918,7 +1008,12 @@ async fn public_inflight_cancellation_retains_explicit_partial_outputs_and_owned
     let download = tokio::spawn(async move {
         client
             .files()
-            .download_resource(&path, &out, None, &opts)
+            .download_resource(
+                &path,
+                &verysync_sidecar::LocalAbsolutePath::parse(&out).unwrap(),
+                None,
+                &opts,
+            )
             .await
     });
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -940,7 +1035,9 @@ async fn public_inflight_cancellation_retains_explicit_partial_outputs_and_owned
     download.abort();
     assert!(download.await.unwrap_err().is_cancelled());
     core.client().system_status().await?;
-    let target = volume.clone().child("partial-upload.bin")?;
+    let target = volume
+        .clone()
+        .child(&verysync_sidecar::files::PathSegment::parse("partial-upload.bin").unwrap())?;
     let native = profile.join("partial-upload.bin");
     let client = core.client().clone();
     let input = source.clone();
@@ -950,7 +1047,7 @@ async fn public_inflight_cancellation_retains_explicit_partial_outputs_and_owned
             .files()
             .upload_resource(
                 &target,
-                &input,
+                &verysync_sidecar::LocalAbsolutePath::parse(&input).unwrap(),
                 ResourceUploadConflict::RejectExisting,
                 &opts,
             )
@@ -977,14 +1074,21 @@ async fn public_inflight_cancellation_retains_explicit_partial_outputs_and_owned
     core.client().system_status().await?;
     let replaced_native = profile.join("replace-cancel.bin");
     std::fs::write(&replaced_native, b"previous synthetic target bytes")?;
-    let target = volume.clone().child("replace-cancel.bin")?;
+    let target = volume
+        .clone()
+        .child(&verysync_sidecar::files::PathSegment::parse("replace-cancel.bin").unwrap())?;
     let client = core.client().clone();
     let input = source.clone();
     let opts = transfer.clone();
     let replace = tokio::spawn(async move {
         client
             .files()
-            .upload_resource(&target, &input, ResourceUploadConflict::Replace, &opts)
+            .upload_resource(
+                &target,
+                &verysync_sidecar::LocalAbsolutePath::parse(&input).unwrap(),
+                ResourceUploadConflict::Replace,
+                &opts,
+            )
             .await
     });
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -1109,13 +1213,13 @@ async fn public_native_archives_preserve_directory_and_selected_payloads_in_all_
     ] {
         std::fs::write(profile.join("batch").join(name), bytes)?;
     }
-    let options = ResourceTransferOptions {
-        max_bytes: 1024 * 1024,
-        deadline: Duration::from_secs(20),
-    };
+    let options = ResourceTransferOptions::new(
+        verysync_sidecar::ByteLimit::new(1024 * 1024).unwrap(),
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(20)).unwrap(),
+    );
     let selected = [
-        TargetPath::local(Path::new("batch").join("second.txt")),
-        TargetPath::local(Path::new("batch").join("first.txt")),
+        verysync_sidecar::RelativeSubpath::parse("batch/second.txt")?,
+        verysync_sidecar::RelativeSubpath::parse("batch/first.txt")?,
     ];
     for (name, format) in [
         ("zip", ResourceArchiveFormat::Zip),
@@ -1131,9 +1235,11 @@ async fn public_native_archives_preserve_directory_and_selected_payloads_in_all_
             .client()
             .files()
             .download_resource_archive(
-                &volume.clone().child("batch")?,
+                &volume
+                    .clone()
+                    .child(&verysync_sidecar::files::PathSegment::parse("batch").unwrap())?,
                 format,
-                &directory,
+                &verysync_sidecar::LocalAbsolutePath::parse(&directory).unwrap(),
                 &options,
             )
             .await?;
@@ -1143,7 +1249,13 @@ async fn public_native_archives_preserve_directory_and_selected_payloads_in_all_
         let result = core
             .client()
             .files()
-            .download_selected_resources(&volume, &selected, format, &output, &options)
+            .download_selected_resources(
+                &volume,
+                &selected,
+                format,
+                &verysync_sidecar::LocalAbsolutePath::parse(&output).unwrap(),
+                &options,
+            )
             .await?;
         assert_eq!(result.sha256, digest(&std::fs::read(&output)?));
         assert_eq!(

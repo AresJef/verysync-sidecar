@@ -55,15 +55,17 @@ async fn verified_upload_observes_destination_after_lost_reply_without_replaying
             ResourceVolumeId::parse("dedicated-private")?,
             PathStyle::Unix,
         )
-        .child("sample.bin")?;
+        .child(&verysync_sidecar::files::PathSegment::parse("sample.bin").unwrap())?;
         let report = client
             .files()
             .upload_file_and_verify(
                 &remote,
-                &source,
+                &verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap(),
                 ResourceUploadConflict::RejectExisting,
-                1024,
-                OperationOptions::new(Duration::from_secs(3)),
+                verysync_sidecar::ByteLimit::new(1024).unwrap(),
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap(),
+                ),
             )
             .await?;
         assert_eq!(report.outcome, expected, "{report:?}");
@@ -130,12 +132,12 @@ async fn resource_download_rejects_wrong_ranges_and_preserves_partial_and_error_
     let server = ScriptedServer::start(replies).await?;
     let client = Client::connect(server.options()?).await?;
     let path = ResourcePath::root(ResourceVolumeId::parse("private-volume")?, PathStyle::Unix)
-        .child("literal %.bin")?;
+        .child(&verysync_sidecar::files::PathSegment::parse("literal %.bin").unwrap())?;
     let root = tempfile::tempdir()?;
-    let options = ResourceTransferOptions {
-        max_bytes: 1024,
-        deadline: Duration::from_secs(2),
-    };
+    let options = ResourceTransferOptions::new(
+        verysync_sidecar::ByteLimit::new(1024).unwrap(),
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(2)).unwrap(),
+    );
     for case in 0..10 {
         let output = root.path().join(format!("result-{case}.bin"));
         let range = if case < 3 {
@@ -144,16 +146,20 @@ async fn resource_download_rejects_wrong_ranges_and_preserves_partial_and_error_
             None
         };
         let opts = if case == 8 {
-            ResourceTransferOptions {
-                max_bytes: 2,
-                ..options.clone()
-            }
+            options
+                .clone()
+                .max_bytes(verysync_sidecar::ByteLimit::new(2)?)
         } else {
             options.clone()
         };
         let result = client
             .files()
-            .download_resource(&path, &output, range, &opts)
+            .download_resource(
+                &path,
+                &verysync_sidecar::LocalAbsolutePath::parse(&output).unwrap(),
+                range,
+                &opts,
+            )
             .await;
         if case == 3 {
             assert_eq!(
@@ -165,15 +171,23 @@ async fn resource_download_rejects_wrong_ranges_and_preserves_partial_and_error_
             let error = result.unwrap_err();
             assert!(!format!("{error:?} {error}").contains(KEY));
             match case {
-                0 | 1 | 2 | 7 | 8 | 9 => {
-                    assert!(matches!(error, Error::ResourceTransferRejected { .. }))
+                8 => assert!(matches!(
+                    error,
+                    Error::LimitExceeded {
+                        resource: verysync_sidecar::operation::LimitResource::TransferBytes,
+                        limit: 2,
+                        ..
+                    }
+                )),
+                0 | 1 | 2 | 7 | 9 => {
+                    assert!(matches!(error, Error::PreconditionFailed { .. }))
                 }
-                4 => assert!(matches!(error, Error::Authentication { status: 401 })),
+                4 => assert!(matches!(error, Error::Authentication { status: 401, .. })),
                 5 => assert!(
-                    matches!(error,Error::AccessDenied{response} if response.status()==403 && response.body_bytes()==KEY.as_bytes())
+                    matches!(error,Error::AccessDenied { response, .. } if response.status()==403 && response.body_bytes()==KEY.as_bytes())
                 ),
                 6 => assert!(
-                    matches!(error,Error::Http{response} if response.status()==404 && response.body_bytes()==KEY.as_bytes())
+                    matches!(error,Error::Http { response, .. } if response.status()==404 && response.body_bytes()==KEY.as_bytes())
                 ),
                 _ => unreachable!(),
             }
@@ -234,38 +248,44 @@ async fn resource_upload_keeps_unknown_ack_or_digest_outcomes_and_preflight_time
     ]).await?;
     let client = Client::connect(server.options()?).await?;
     let path = ResourcePath::root(ResourceVolumeId::parse("private-volume")?, PathStyle::Unix)
-        .child("target")?;
+        .child(&verysync_sidecar::files::PathSegment::parse("target").unwrap())?;
     let root = tempfile::tempdir()?;
     let input = root.path().join("source.bin");
     std::fs::write(&input, b"hello")?;
-    let options = ResourceTransferOptions {
-        max_bytes: 5,
-        deadline: Duration::from_secs(2),
-    };
+    let options = ResourceTransferOptions::new(
+        verysync_sidecar::ByteLimit::new(5).unwrap(),
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(2)).unwrap(),
+    );
     assert!(
-        matches!(client.files().upload_resource(&path,&input,ResourceUploadConflict::RejectExisting,&options).await,
-        Err(Error::MutationOutcomeUnknown{source,..}) if matches!(*source,Error::ResourceTransferRejected{..}))
+        matches!(client.files().upload_resource(&path,&verysync_sidecar::LocalAbsolutePath::parse(&input).unwrap(),ResourceUploadConflict::RejectExisting,&options).await,
+        Err(Error::MutationOutcomeUnknown { source,.. }) if matches!(*source,Error::PreconditionFailed { .. }))
     );
     let error = client
         .files()
-        .upload_resource(&path, &input, ResourceUploadConflict::Replace, &options)
+        .upload_resource(
+            &path,
+            &verysync_sidecar::LocalAbsolutePath::parse(&input).unwrap(),
+            ResourceUploadConflict::Replace,
+            &options,
+        )
         .await
         .unwrap_err();
     assert!(!format!("{error:?} {error}").contains(KEY));
     assert!(
-        matches!(error,Error::MutationOutcomeUnknown{source,..} if matches!(source.as_ref(),Error::InvalidResponse{response,..} if response.body_bytes()==KEY.as_bytes()))
+        matches!(error,Error::MutationOutcomeUnknown { source,.. } if matches!(source.as_ref(),Error::InvalidResponse { response:Some(response),.. } if response.body_bytes()==KEY.as_bytes()))
     );
     assert!(matches!(
         client
             .files()
             .upload_resource(
                 &path,
-                &input,
+                &verysync_sidecar::LocalAbsolutePath::parse(&input).unwrap(),
                 ResourceUploadConflict::Replace,
-                &ResourceTransferOptions {
-                    deadline: Duration::from_millis(20),
-                    ..options
-                }
+                &options
+                    .clone()
+                    .deadline(verysync_sidecar::NonZeroTimeout::new(
+                        Duration::from_millis(20)
+                    )?)
             )
             .await,
         Err(Error::Timeout { .. })
@@ -298,6 +318,11 @@ async fn streamed_download_retains_real_partial_files_after_chunk_limit_and_tran
     };
     for chunked in [false, true] {
         let root = tempfile::tempdir()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755))?;
+        }
         let output = root.path().join("partial.bin");
         let observed = output.clone();
         let listener = http_wire::bind().await?;
@@ -339,22 +364,34 @@ async fn streamed_download_retains_real_partial_files_after_chunk_limit_and_tran
         });
         let client = Client::connect(ConnectOptions::new(endpoint, ApiKey::new(KEY)?)).await?;
         let path = ResourcePath::root(ResourceVolumeId::parse("volume")?, PathStyle::Unix)
-            .child("file")?;
+            .child(&verysync_sidecar::files::PathSegment::parse("file").unwrap())?;
         let error = client
             .files()
             .download_resource(
                 &path,
-                &output,
+                &verysync_sidecar::LocalAbsolutePath::parse(&output).unwrap(),
                 None,
-                &ResourceTransferOptions {
-                    max_bytes: if chunked { 4 } else { 1024 },
-                    deadline: Duration::from_secs(3),
-                },
+                &ResourceTransferOptions::new(
+                    verysync_sidecar::ByteLimit::new(if chunked { 4 } else { 1024 }).unwrap(),
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap(),
+                ),
             )
             .await
             .unwrap_err();
+        assert_eq!(error.location().entry(), "FilesClient::download_resource");
+        assert_eq!(
+            error.reply(),
+            Some(verysync_sidecar::operation::OperationReply::HttpHeaders { status: 200 })
+        );
         if chunked {
-            assert!(matches!(error, Error::ResourceTransferRejected { .. }));
+            assert!(matches!(
+                error,
+                Error::LimitExceeded {
+                    resource: verysync_sidecar::operation::LimitResource::TransferBytes,
+                    limit: 4,
+                    ..
+                }
+            ));
         } else {
             assert!(matches!(error, Error::Transport { .. }));
         }
@@ -466,7 +503,11 @@ async fn delivery_workflow_keeps_one_scan_when_the_receiver_denies_post_write_re
     let batch = DeliveryBatch::new(
         DeviceId::parse(ID)?,
         FolderId::parse("source")?,
-        vec![DeliveryFile::new("selected.bin", 5, [0x11; 32])?],
+        vec![DeliveryFile::new(
+            &verysync_sidecar::RelativeSubpath::parse("selected.bin").unwrap(),
+            5,
+            [0x11; 32],
+        )?],
         [(target_id.clone(), FolderId::parse("recipient")?)],
     )?;
     let report = source
@@ -477,7 +518,9 @@ async fn delivery_workflow_keeps_one_scan_when_the_receiver_denies_post_write_re
             &[],
             std::time::SystemTime::now(),
             DeliveryVerification::RequireReceiverReads,
-            OperationOptions::new(Duration::from_secs(10)),
+            OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+            ),
         )
         .await?;
     assert_eq!(
@@ -529,8 +572,7 @@ async fn delivery_workflow_keeps_one_scan_when_the_receiver_denies_post_write_re
 #[tokio::test]
 async fn file_priority_workflow_observes_delayed_queue_change_after_one_post() -> TestResult {
     use verysync_sidecar::{
-        folders::FilePriorityState, sync::ListPage, FolderId, OperationCompletion,
-        OperationOptions, TargetPath,
+        folders::FilePriorityState, FolderId, OperationCompletion, OperationOptions,
     };
     let version = linux_version;
     let status =
@@ -621,9 +663,11 @@ async fn file_priority_workflow_observes_delayed_queue_change_after_one_post() -
             .folders()
             .prioritize_file_and_verify(
                 &FolderId::parse("reviewed")?,
-                &TargetPath::remote(verysync_sidecar::PathStyle::Unix, "selected.bin")?,
-                ListPage::new(1, 20)?,
-                OperationOptions::new(Duration::from_secs(8)),
+                &verysync_sidecar::RelativeSubpath::parse("selected.bin").unwrap(),
+                verysync_sidecar::PageSize::new(20)?,
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(8)).unwrap(),
+                ),
             )
             .await?;
         assert_eq!(report.before, Some(FilePriorityState::Waiting));
@@ -702,14 +746,19 @@ async fn verified_download_rejects_native_nonregular_modes_before_creating_outpu
         let client = Client::connect(source.options()?).await?;
         let destination = private.path().join(name);
         let path = ResourcePath::root(ResourceVolumeId::parse("synthetic")?, PathStyle::Unix)
-            .child(name)?;
+            .child(&verysync_sidecar::files::PathSegment::parse(name).unwrap())?;
         let result = client
             .files()
             .download_file_and_verify(
                 &path,
-                &destination,
-                VerifiedDownloadOptions::new(1024, OperationOptions::new(Duration::from_secs(5)))
-                    .resume_once(),
+                &verysync_sidecar::LocalAbsolutePath::parse(&destination).unwrap(),
+                VerifiedDownloadOptions::with_operation(
+                    verysync_sidecar::ByteLimit::new(1024).unwrap(),
+                    OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(5)).unwrap(),
+                    ),
+                )
+                .resume_once(),
             )
             .await?;
         assert!(
@@ -718,7 +767,7 @@ async fn verified_download_rejects_native_nonregular_modes_before_creating_outpu
         );
         assert_eq!(result.data_requests, 0, "{name}: {result:?}");
         assert!(
-            matches!(result.error, Some(Error::ResourceTransferRejected { .. })),
+            matches!(result.error, Some(Error::PreconditionFailed { .. })),
             "{name}: {result:?}"
         );
         assert!(!destination.exists(), "{name}");
@@ -728,5 +777,383 @@ async fn verified_download_rejects_native_nonregular_modes_before_creating_outpu
     }
     assert_eq!(std::fs::read_dir(private.path())?.count(), 0);
     println!("verified download refused each nonregular native source before opening a stream or staging directory");
+    Ok(())
+}
+
+#[tokio::test]
+async fn refused_resource_and_interrupted_resume_preserve_each_response() -> TestResult {
+    use sha2::{Digest, Sha256};
+    use verysync_sidecar::{
+        files::{ResourcePath, ResourceTransferOptions, ResourceVolumeId, VerifiedDownloadOptions},
+        operation::{LimitResource, OperationReply},
+        OperationOptions, PathStyle,
+    };
+    let path = ResourcePath::root(ResourceVolumeId::parse("synthetic")?, PathStyle::Unix)
+        .child(&verysync_sidecar::files::PathSegment::parse("sample").unwrap())?;
+    let root = tempfile::tempdir()?;
+    let output = root.path().join("sample");
+    let partial = |status| Reply {
+        body: b"prefix".to_vec(),
+        headers: "Content-Length: 4096\r\n".into(),
+        ..Reply::status(status)
+    };
+    let server = ScriptedServer::start(vec![
+        linux_version(),
+        identity(),
+        identity(),
+        partial(503),
+        identity(),
+        Reply {
+            body: vec![b'x'; 11],
+            ..Reply::status(200)
+        },
+    ])
+    .await?;
+    let client = Client::connect(server.options()?).await?;
+    let options = ResourceTransferOptions::new(
+        verysync_sidecar::ByteLimit::new(10).unwrap(),
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap(),
+    );
+    let refusal = client
+        .files()
+        .download_resource(
+            &path,
+            &verysync_sidecar::LocalAbsolutePath::parse(&output).unwrap(),
+            None,
+            &options,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refusal.response().ok_or("missing prefix")?.body_bytes(),
+        b"prefix"
+    );
+    for error in [
+        &refusal,
+        refusal.secondary_error().ok_or("missing body error")?,
+    ] {
+        assert_eq!(error.location().entry(), "FilesClient::download_resource");
+        assert_eq!(error.http_status(), Some(503));
+        assert_eq!(
+            error.reply(),
+            Some(OperationReply::HttpHeaders { status: 503 })
+        );
+        assert!(!error.is_transient_read_error());
+    }
+    let oversized = client
+        .files()
+        .download_resource(
+            &path,
+            &verysync_sidecar::LocalAbsolutePath::parse(&output).unwrap(),
+            None,
+            &options,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        oversized.location().entry(),
+        "FilesClient::download_resource"
+    );
+    assert_eq!(
+        oversized.reply(),
+        Some(OperationReply::HttpHeaders { status: 200 })
+    );
+    assert!(matches!(
+        oversized,
+        Error::LimitExceeded {
+            resource: LimitResource::TransferBytes,
+            limit: 10,
+            ..
+        }
+    ));
+    assert!(!output.exists());
+    assert_eq!(server.finish().await?.len(), 6);
+
+    let mut contents = vec![b'x'; 4096];
+    contents[..6].copy_from_slice(b"prefix");
+    let metadata = Reply::json(serde_json::json!({
+        "path":"/sample","name":"sample","size":4096,"mode":420,"modified":"native","isDir":false,
+        "checksums":{"sha256":format!("{:x}",Sha256::digest(&contents))}
+    }));
+    let server = ScriptedServer::start(vec![
+        linux_version(),
+        identity(),
+        identity(),
+        metadata,
+        identity(),
+        partial(200),
+        identity(),
+        Reply::status(403),
+    ])
+    .await?;
+    let client = Client::connect(server.options()?).await?;
+    let report = client
+        .files()
+        .download_file_and_verify(
+            &path,
+            &verysync_sidecar::LocalAbsolutePath::parse(&output).unwrap(),
+            VerifiedDownloadOptions::with_operation(
+                verysync_sidecar::ByteLimit::new(4096).unwrap(),
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(4)).unwrap(),
+                ),
+            )
+            .resume_once(),
+        )
+        .await?;
+    assert_eq!(report.staged_bytes, 6);
+    let first = report
+        .initial_error
+        .as_ref()
+        .ok_or("missing interrupted response")?;
+    assert_eq!(
+        first.reply(),
+        Some(OperationReply::HttpHeaders { status: 200 })
+    );
+    let last = report.error.as_ref().ok_or("missing metadata refusal")?;
+    assert_eq!(
+        last.reply(),
+        Some(OperationReply::HttpComplete { status: Some(403) })
+    );
+    for error in [first, last] {
+        assert_eq!(
+            error.location().entry(),
+            "FilesClient::download_file_and_verify"
+        );
+    }
+    assert_eq!(server.finish().await?.len(), 8);
+    Ok(())
+}
+
+#[tokio::test]
+async fn staging_inventory_errors_identify_the_public_download_entry() -> TestResult {
+    use verysync_sidecar::{
+        files::{
+            PathSegment, ResourcePath, ResourceVolumeId, ResumableDownloadOptions,
+            VerifiedDownloadOptions,
+        },
+        operation::LimitResource,
+        ByteLimit, LocalAbsolutePath, NonZeroTimeout, OperationOptions, PathStyle,
+    };
+    let root = tempfile::tempdir()?;
+    for index in 0..=256 {
+        std::fs::create_dir(root.path().join(format!(".verysync-download-{index:032x}")))?;
+    }
+    let output = LocalAbsolutePath::parse(root.path().join("sample"))?;
+    let path = ResourcePath::root(ResourceVolumeId::parse("synthetic")?, PathStyle::Unix)
+        .child(&PathSegment::parse("sample")?)?;
+    let metadata = || {
+        Reply::json(serde_json::json!({
+            "path":"/sample","name":"sample","size":10,"mode":420,"modified":"native",
+            "isDir":false,"checksums":{"sha256":"11".repeat(32)}
+        }))
+    };
+    let server = ScriptedServer::start(vec![
+        linux_version(),
+        identity(),
+        identity(),
+        metadata(),
+        linux_version(),
+        identity(),
+        metadata(),
+    ])
+    .await?;
+    let client = Client::connect(server.options()?).await?;
+    let limit = ByteLimit::new(10).unwrap();
+    let operation = || OperationOptions::new(NonZeroTimeout::new(Duration::from_secs(15)).unwrap());
+    let report = client
+        .files()
+        .download_file_and_verify(
+            &path,
+            &output,
+            VerifiedDownloadOptions::with_operation(limit, operation()),
+        )
+        .await?;
+    let verified = report.error.ok_or("expected staging admission failure")?;
+    let resumable = client
+        .files()
+        .prepare_resumable_download(
+            &path,
+            &output,
+            ResumableDownloadOptions::with_operation(limit, operation()),
+        )
+        .await
+        .unwrap_err();
+    for (error, entry) in [
+        (verified, "FilesClient::download_file_and_verify"),
+        (resumable, "FilesClient::prepare_resumable_download"),
+    ] {
+        assert!(
+            matches!(
+                error,
+                Error::LimitExceeded {
+                    resource: LimitResource::InventoryEntries,
+                    limit: 256,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(error.location().entry(), entry);
+    }
+    assert!(!output.as_path().try_exists()?);
+    assert_eq!(server.finish().await?.len(), 7);
+    Ok(())
+}
+
+#[tokio::test]
+async fn verified_download_distinguishes_limits_from_version_mismatches() -> TestResult {
+    use verysync_sidecar::{
+        files::{ResourcePath, ResourceVolumeId, VerifiedDownloadOptions},
+        operation::{LimitResource, OperationReply},
+        OperationOptions, PathStyle,
+    };
+    let path = ResourcePath::root(ResourceVolumeId::parse("synthetic")?, PathStyle::Unix)
+        .child(&verysync_sidecar::files::PathSegment::parse("sample").unwrap())?;
+    for (size, headers, body) in [
+        (11, "", ""),
+        (10, "", "abcdefghijk"),
+        (
+            10,
+            "Transfer-Encoding: chunked\r\n",
+            "b\r\nabcdefghijk\r\n0\r\n\r\n",
+        ),
+        (10, "", "abcdefghij"),
+    ] {
+        let mut replies = vec![
+            linux_version(),
+            identity(),
+            identity(),
+            Reply::json(serde_json::json!({
+                "path":"/sample","name":"sample","size":size,"mode":420,"modified":"native","isDir":false,"checksums":{"sha256":"11".repeat(32)}
+            })),
+        ];
+        if size == 10 {
+            replies.extend([
+                identity(),
+                Reply {
+                    headers: headers.into(),
+                    body: body.as_bytes().to_vec(),
+                    ..Reply::status(200)
+                },
+            ]);
+        }
+        let server = ScriptedServer::start(replies).await?;
+        let client = Client::connect(server.options()?).await?;
+        let root = tempfile::tempdir()?;
+        let output = root.path().join("verified");
+        let report = client
+            .files()
+            .download_file_and_verify(
+                &path,
+                &verysync_sidecar::LocalAbsolutePath::parse(&output).unwrap(),
+                VerifiedDownloadOptions::with_operation(
+                    verysync_sidecar::ByteLimit::new(10).unwrap(),
+                    OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(4)).unwrap(),
+                    ),
+                ),
+            )
+            .await?;
+        let error = report.error.as_ref().ok_or("unexpected publication")?;
+        if body == "abcdefghij" {
+            assert!(matches!(error, Error::PreconditionFailed { .. }));
+        } else {
+            assert!(
+                matches!(
+                    error,
+                    Error::LimitExceeded {
+                        resource: LimitResource::TransferBytes,
+                        limit: 10,
+                        ..
+                    }
+                ),
+                "{error:?}"
+            );
+            if size == 10 {
+                assert_eq!(
+                    error.reply(),
+                    Some(OperationReply::HttpHeaders { status: 200 })
+                );
+            }
+        }
+        assert!(!output.exists());
+        assert_eq!(server.finish().await?.len(), if size == 10 { 6 } else { 4 });
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn direct_download_cleanup_depends_on_the_verified_parent_and_never_follows_links(
+) -> TestResult {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use verysync_sidecar::{
+        files::{PathSegment, ResourcePath, ResourceTransferOptions, ResourceVolumeId},
+        ByteLimit, LocalAbsolutePath, NonZeroTimeout, PathStyle,
+    };
+    let path = ResourcePath::root(ResourceVolumeId::parse("volume")?, PathStyle::Unix)
+        .child(&PathSegment::parse("item")?)?;
+    let options = ResourceTransferOptions::new(ByteLimit::new(100)?, NonZeroTimeout::from_secs(5)?);
+    for mode in [0o700, 0o755] {
+        let fixture = tempfile::tempdir()?;
+        let parent = fixture.path().join("downloads");
+        std::fs::create_dir(&parent)?;
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(mode))?;
+        let destination = LocalAbsolutePath::parse(parent.join("file"))?;
+        let mut short = Reply::status(200);
+        short.headers = "Content-Length: 20\r\n".into();
+        short.body = b"partial".to_vec();
+        let server = ScriptedServer::start(vec![
+            linux_version(),
+            identity(),
+            identity(),
+            short,
+            identity(),
+            Reply::status(200),
+            identity(),
+            Reply::status(200),
+        ])
+        .await?;
+        let client = Client::connect(server.options()?).await?;
+        let error = client
+            .files()
+            .download_resource(&path, &destination, None, &options)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Transport { .. }));
+        if mode == 0o700 {
+            assert!(error.secondary_error().is_none());
+            assert!(!destination.as_path().try_exists()?);
+        } else {
+            assert!(matches!(
+                error.secondary_error(),
+                Some(Error::LocalIo { .. })
+            ));
+            assert_eq!(std::fs::read(destination.as_path())?, b"partial");
+        }
+        let complete = LocalAbsolutePath::parse(parent.join("complete"))?;
+        client
+            .files()
+            .download_resource(&path, &complete, None, &options)
+            .await?;
+        assert_eq!(
+            std::fs::metadata(complete.as_path())?.permissions().mode() & 0o777,
+            0o600
+        );
+        let linked = LocalAbsolutePath::parse(parent.join("link"))?;
+        let original = std::fs::read(complete.as_path())?;
+        symlink(complete.as_path(), linked.as_path())?;
+        assert!(matches!(
+            client
+                .files()
+                .download_resource(&path, &linked, None, &options)
+                .await,
+            Err(Error::LocalIo { .. })
+        ));
+        assert_eq!(std::fs::read(complete.as_path())?, original);
+        assert!(std::fs::symlink_metadata(linked.as_path())?.is_symlink());
+        assert_eq!(server.finish().await?.len(), 8);
+    }
     Ok(())
 }

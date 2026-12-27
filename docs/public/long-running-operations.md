@@ -14,7 +14,6 @@ acknowledgement, not a completion receipt; modifying requests are never retried
 automatically. Reconcile an unknown mutation outcome before choosing a retry.
 
 ```rust
-use std::time::Duration;
 use verysync_sidecar::{Client, FolderId, Result, operation::ScanCompletion};
 
 async fn request_and_observe(client: &Client, id: &FolderId) -> Result<ScanCompletion> {
@@ -22,7 +21,7 @@ async fn request_and_observe(client: &Client, id: &FolderId) -> Result<ScanCompl
     let mut observation = client.sync().observe_next_scan(id).await?;
     let (request, observed) = tokio::join!(
         client.folders().request_scan(id),
-        observation.wait(Duration::from_secs(30)),
+        observation.wait(verysync_sidecar::NonZeroTimeout::from_secs(30)?),
     );
     observation.close().await?;
     request?;

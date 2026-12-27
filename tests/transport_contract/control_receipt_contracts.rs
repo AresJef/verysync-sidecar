@@ -25,7 +25,7 @@ async fn receipt_checkpoint_failure_proves_zero_writes() -> TestResult {
         .admin()
         .execute_gui_listener_change(
             operation,
-            Some(&mut {
+            Some(verysync_sidecar::operation::CheckpointSink::new({
                 let observed = saved.clone();
                 move |receipt| {
                     let mut checkpoints = observed.lock().unwrap();
@@ -39,10 +39,15 @@ async fn receipt_checkpoint_failure_proves_zero_writes() -> TestResult {
                         }
                     })
                 }
-            }),
+            })),
         )
         .await;
-    assert!(matches!(report.result, Err(Error::LocalIo { .. })));
+    assert!(matches!(report.result, Err(Error::CallbackFailed { .. })));
+    assert!(
+        std::error::Error::source(report.result.as_ref().unwrap_err())
+            .unwrap()
+            .is::<std::io::Error>()
+    );
     assert_eq!(report.receipt.submission(), ControlSubmission::NotSubmitted);
     assert!(!format!("{report:?}").contains(KEY));
     {
@@ -107,7 +112,9 @@ async fn receipt_distinguishes_acknowledgement_and_uncertain_transport() -> Test
             reply,
         ])
         .await?;
-        let options = server.options()?.request_timeout(Duration::from_secs(1))?;
+        let options = server.options()?.request_timeout(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(1)).unwrap(),
+        );
         let client = Client::connect(options).await?;
         let patch = GuiListenerPatch::default().address(GuiListenAddress::tcp("127.0.0.1:41234")?);
         let operation = client.admin().prepare_gui_listener_change(&patch)?;
@@ -167,26 +174,125 @@ async fn receipt_cancellation_during_initial_save_leaves_zero_writes() -> TestRe
     let prepared = client.admin().prepare_gui_listener_change(&patch)?;
     let saving = Arc::new(Notify::new());
     let signal = saving.clone();
-    let mut checkpoint = |receipt: ControlOperationReceipt| -> std::pin::Pin<
+    let observed = std::sync::Mutex::new(None);
+    let checkpoint = |receipt: ControlOperationReceipt| -> std::pin::Pin<
         Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>,
     > {
-        assert_eq!(receipt.submission(), ControlSubmission::Prepared);
+        *observed.lock().unwrap() = Some(receipt.submission());
         signal.notify_one();
         Box::pin(std::future::pending())
     };
-    let mut future = Box::pin(
-        client
-            .admin()
-            .execute_gui_listener_change(prepared, Some(&mut checkpoint)),
-    );
+    let mut future = Box::pin(client.admin().execute_gui_listener_change(
+        prepared,
+        Some(verysync_sidecar::operation::CheckpointSink::new(checkpoint)),
+    ));
     tokio::select! {
         _ = saving.notified() => {}
         _ = &mut future => panic!("a pending save should suspend dispatch"),
         _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("save callback was not polled"),
     }
     drop(future);
+    assert_eq!(*observed.lock().unwrap(), Some(ControlSubmission::Prepared));
     let requests = server.finish().await?;
     assert_eq!(requests.len(), 2);
     assert!(requests.iter().all(|request| request.starts_with("GET ")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn persistence_error_and_unwind_stop_before_first_control_dispatch() -> TestResult {
+    use super::error_contracts::SaveFailure;
+    use std::error::Error as _;
+    use verysync_sidecar::operation::{CallbackKind, CheckpointSink};
+    for unwind in [false, true] {
+        let server = ScriptedServer::start(vec![linux_version(), identity()]).await?;
+        let client = Client::connect(server.options()?).await?;
+        let address = url::Url::parse(&server.base)?;
+        let patch = GuiListenerPatch::default().address(GuiListenAddress::tcp(&format!(
+            "127.0.0.1:{}",
+            address.port().unwrap()
+        ))?);
+        let operation = client.admin().prepare_gui_listener_change(&patch)?;
+        let sink = CheckpointSink::new(move |_| async move {
+            if unwind {
+                panic!("synthetic persistence panic");
+            }
+            Err(SaveFailure)
+        });
+        let report = client
+            .admin()
+            .execute_gui_listener_change(operation, Some(sink))
+            .await;
+        assert_eq!(report.receipt.submission(), ControlSubmission::NotSubmitted);
+        let error = report.result.unwrap_err();
+        assert_eq!(error.is_callback_panic(), unwind);
+        assert!(!error.is_transient_read_error());
+        if unwind {
+            assert!(matches!(
+                error,
+                Error::CallbackPanicked {
+                    kind: CallbackKind::ControlCheckpoint,
+                    ..
+                }
+            ));
+        } else {
+            assert!(matches!(
+                error,
+                Error::CallbackFailed {
+                    kind: CallbackKind::ControlCheckpoint,
+                    ..
+                }
+            ));
+            assert!(error
+                .source()
+                .unwrap()
+                .downcast_ref::<SaveFailure>()
+                .is_some());
+        }
+        assert_eq!(server.finish().await?.len(), 2);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn losing_select_branch_contains_a_panicking_checkpoint_destructor() -> TestResult {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use verysync_sidecar::operation::CheckpointSink;
+    struct Cleanup(Arc<AtomicUsize>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            panic!("synthetic checkpoint cleanup failure");
+        }
+    }
+    let server = ScriptedServer::start(vec![linux_version(), identity()]).await?;
+    let client = Client::connect(server.options()?).await?;
+    let address = url::Url::parse(&server.base)?;
+    let patch = GuiListenerPatch::default().address(GuiListenAddress::tcp(&format!(
+        "127.0.0.1:{}",
+        address.port().unwrap()
+    ))?);
+    let prepared = client.admin().prepare_gui_listener_change(&patch)?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let drops = calls.clone();
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let entered = ready.clone();
+    let sink = CheckpointSink::new(move |_| {
+        let cleanup = Cleanup(drops.clone());
+        let entered = entered.clone();
+        async move {
+            let _cleanup = cleanup;
+            entered.notify_one();
+            std::future::pending::<std::io::Result<()>>().await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5),async {
+        tokio::select! {
+            _=ready.notified()=>{},
+            _=client.admin().execute_gui_listener_change(prepared,Some(sink))=>panic!("pending callback completed"),
+        }
+    }).await?;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(server.finish().await?.len(), 2);
     Ok(())
 }

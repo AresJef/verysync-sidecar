@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 use verysync_sidecar::{
-    operation::FolderObservationPosition, operation::FolderObservationRefresh, sync::EventOptions,
-    sync::EventStreamItem, ApiKey, Client, ConnectOptions, DeviceId, EndpointKind, Error, FolderId,
-    ManagementEndpoint, ManagementTransport,
+    operation::FolderObservationPosition, operation::FolderObservationRefresh,
+    sync::EventStreamItem, sync::EventStreamPolicy, ApiKey, Client, ConnectOptions, DeviceId,
+    EndpointKind, Error, FolderId, ManagementEndpoint, ManagementTransport,
 };
 
 const USAGE: &str = "Usage\n  observe_control start NEW_POSITION\n  observe_control resume SAVED_POSITION NEW_POSITION\n\
@@ -84,16 +84,14 @@ fn write_position(path: &Path, position: &FolderObservationPosition) -> Result<(
 }
 
 impl Input {
-    fn connect(&self) -> verysync_sidecar::Result<ConnectOptions> {
+    fn connect(&self) -> Result<ConnectOptions, Box<dyn std::error::Error>> {
         let endpoint = ManagementEndpoint::http(&self.endpoint)?;
         if endpoint.kind() == EndpointKind::RemoteHttp
             && endpoint
                 .http_url()
                 .is_some_and(|url| url.scheme() != "https")
         {
-            return Err(Error::InvalidConfiguration {
-                reason: "choose HTTPS for a remote management endpoint",
-            });
+            return Err("choose HTTPS for a remote management endpoint".into());
         }
         let mut transport = ManagementTransport::default();
         if let Some(pem) = &self.ca_pem {
@@ -123,7 +121,7 @@ async fn observe(old: Option<PathBuf>, new: PathBuf) -> Result<(), Box<dyn std::
         None => None,
     };
     let client = Client::connect(input.connect()?).await?;
-    let options = EventOptions::default().queue_capacity(4)?;
+    let options = EventStreamPolicy::default().queue_capacity(4)?;
     let mut observation = match saved {
         Some(position) => {
             client
@@ -144,7 +142,9 @@ async fn observe(old: Option<PathBuf>, new: PathBuf) -> Result<(), Box<dyn std::
     };
     println!("Read the selected folder's current status. VerySync supplied no task ID.");
     let result = observation
-        .next_within(Duration::from_millis(wait_ms))
+        .next_within(verysync_sidecar::NonZeroTimeout::new(
+            Duration::from_millis(wait_ms),
+        )?)
         .await;
     match &result {
         Ok(Some(update)) => {

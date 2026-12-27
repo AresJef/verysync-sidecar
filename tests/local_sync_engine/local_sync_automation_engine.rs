@@ -5,7 +5,7 @@ use managed_fixture::{options, TestResult};
 use std::{path::Path, time::Duration};
 use verysync_sidecar::{
     sync::CreateLocalSyncJob, sync::LocalSyncCalendarRule, sync::LocalSyncJobPatch,
-    sync::LocalSyncMode, sync::LocalSyncSchedule, sync::StorageEndpoint, *,
+    sync::LocalSyncMode, sync::LocalSyncSchedule, *,
 };
 async fn wait_file(path: &Path, bytes: &[u8]) -> TestResult {
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -39,9 +39,23 @@ async fn public_native_enablement_and_startup_copy_actual_files_without_manual_r
         .create_job(
             &CreateLocalSyncJob::new(
                 "explicit startup",
-                StorageEndpoint::local(TargetPath::local(&a))?,
-                StorageEndpoint::local(TargetPath::local(&b))?,
-                LocalSyncMode::MirrorAToB,
+                verysync_sidecar::sync::StorageTarget::new(
+                    verysync_sidecar::sync::StorageBackend::Basic(TargetPath::local(
+                        verysync_sidecar::LocalAbsolutePath::parse(&a).unwrap(),
+                    )),
+                    1,
+                    verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+                )?,
+                verysync_sidecar::sync::StorageTarget::new(
+                    verysync_sidecar::sync::StorageBackend::Basic(TargetPath::local(
+                        verysync_sidecar::LocalAbsolutePath::parse(&b).unwrap(),
+                    )),
+                    1,
+                    verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+                )?,
+                LocalSyncMode::MirrorAToB {
+                    delete_extraneous: false,
+                },
             )?
             .ignore_permissions(true)
             .enabled(false)
@@ -114,16 +128,36 @@ async fn public_free_watch_and_schedules_are_reconciled_as_normalized_not_applie
     for kind in ["watch", "interval", "calendar"] {
         let base = CreateLocalSyncJob::new(
             kind,
-            StorageEndpoint::local(TargetPath::local(&a))?,
-            StorageEndpoint::local(TargetPath::local(&b))?,
-            LocalSyncMode::MirrorAToB,
+            verysync_sidecar::sync::StorageTarget::new(
+                verysync_sidecar::sync::StorageBackend::Basic(TargetPath::local(
+                    verysync_sidecar::LocalAbsolutePath::parse(&a).unwrap(),
+                )),
+                1,
+                verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+            )?,
+            verysync_sidecar::sync::StorageTarget::new(
+                verysync_sidecar::sync::StorageBackend::Basic(TargetPath::local(
+                    verysync_sidecar::LocalAbsolutePath::parse(&b).unwrap(),
+                )),
+                1,
+                verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+            )?,
+            LocalSyncMode::MirrorAToB {
+                delete_extraneous: false,
+            },
         )?
         .enabled(false)
         .ignore_permissions(true);
         let (input, patch) = match kind {
             "watch" => (
-                base.watch_changes(true, 10)?,
-                LocalSyncJobPatch::default().watch_changes(true, 10)?,
+                base.watch_policy(verysync_sidecar::sync::LocalSyncWatchPolicy::Enabled {
+                    check_interval_minutes: 10,
+                })?,
+                LocalSyncJobPatch::default().watch_policy(
+                    verysync_sidecar::sync::LocalSyncWatchPolicy::Enabled {
+                        check_interval_minutes: 10,
+                    },
+                ),
             ),
             "interval" => (
                 base.schedule(LocalSyncSchedule::interval(60)?),
@@ -135,7 +169,7 @@ async fn public_free_watch_and_schedules_are_reconciled_as_normalized_not_applie
                         vec![1, 2, 3, 4, 5, 6, 7],
                         vec!["23:59".to_owned()],
                     )?],
-                    "UTC",
+                    verysync_sidecar::sync::ScheduleTimezone::named("UTC")?,
                 )?;
                 (
                     base.schedule(schedule.clone()),

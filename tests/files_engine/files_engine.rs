@@ -32,10 +32,13 @@ async fn public_file_metadata_browses_owned_volume_and_hashes_actual_samples() -
     assert!(!volumes.is_empty());
     let (_, mount, _) = resource_fixture::owned_base(&core, &volumes)?;
     assert!(!format!("{volumes:?}").contains(root.to_str().ok_or("temporary root encoding")?));
-    let style = TargetPath::local(&directory).style();
+    let style =
+        TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&directory).unwrap()).style();
     let info = core.client().files().resource_info(&mount).await?;
     assert!(info.is_dir && info.items.is_some());
-    let folder = mount.clone().child("web-samples")?;
+    let folder = mount
+        .clone()
+        .child(&verysync_sidecar::files::PathSegment::parse("web-samples").unwrap())?;
     let listing = core.client().files().resource_info(&folder).await?;
     assert!(listing.is_dir);
     let items = listing.items.ok_or("actual directory entries missing")?;
@@ -44,18 +47,22 @@ async fn public_file_metadata_browses_owned_volume_and_hashes_actual_samples() -
     for name in ["sample.txt", "二 空格 %2e%2e %.txt"] {
         assert!(items.iter().any(|v| v.name == name && !v.is_dir));
     }
-    let target = folder.clone().child("sample.txt")?;
+    let target = folder
+        .clone()
+        .child(&verysync_sidecar::files::PathSegment::parse("sample.txt").unwrap())?;
     let file = core.client().files().resource_info(&target).await?;
     assert!(
         !file.is_dir
             && file.size == payload.len() as u64
             && file.content.as_deref() == Some(std::str::from_utf8(payload)?)
     );
-    let unicode = core
-        .client()
-        .files()
-        .resource_info(&folder.clone().child("二 空格 %2e%2e %.txt")?)
-        .await?;
+    let unicode =
+        core.client()
+            .files()
+            .resource_info(&folder.clone().child(
+                &verysync_sidecar::files::PathSegment::parse("二 空格 %2e%2e %.txt").unwrap(),
+            )?)
+            .await?;
     assert_eq!(unicode.name, "二 空格 %2e%2e %.txt");
     assert_eq!(
         unicode.content.as_deref(),
@@ -63,14 +70,16 @@ async fn public_file_metadata_browses_owned_volume_and_hashes_actual_samples() -
     );
     #[cfg(unix)]
     {
-        let control = core
-            .client()
-            .files()
-            .resource_info(&folder.clone().child("line\nbreak.txt")?)
-            .await
-            .inspect_err(|_| {
-                eprintln!("Native resource failure stage: exact Unix newline leaf metadata")
-            })?;
+        let control =
+            core.client()
+                .files()
+                .resource_info(&folder.clone().child(
+                    &verysync_sidecar::files::PathSegment::parse("line\nbreak.txt").unwrap(),
+                )?)
+                .await
+                .inspect_err(|_| {
+                    eprintln!("Native resource failure stage: exact Unix newline leaf metadata")
+                })?;
         assert_eq!(control.name, "line\nbreak.txt");
         assert_eq!(
             control.content.as_deref(),
@@ -80,7 +89,11 @@ async fn public_file_metadata_browses_owned_volume_and_hashes_actual_samples() -
     let empty = core
         .client()
         .files()
-        .resource_info(&folder.clone().child("empty")?)
+        .resource_info(
+            &folder
+                .clone()
+                .child(&verysync_sidecar::files::PathSegment::parse("empty").unwrap())?,
+        )
         .await?;
     assert!(empty.is_dir && empty.items.as_ref().is_some_and(Vec::is_empty));
     for (algorithm,expected) in [
@@ -90,9 +103,12 @@ async fn public_file_metadata_browses_owned_volume_and_hashes_actual_samples() -
         (ResourceChecksum::Sha512,"e6f799463a7ac695b3b54b78ac6ef0a10ecf8c8576724256d4bae783576a284981b3ef7beff721dd509338956a6ed0cefacf9d9196fd148bfa50b5e4e101d86b"),
     ]{assert_eq!(core.client().files().resource_checksum(&target,algorithm).await?,expected);}
     assert!(
-        matches!(core.client().files().resource_info(&folder.clone().child("missing")?).await,Err(Error::Http{response})if response.status()==404)
+        matches!(core.client().files().resource_info(&folder.clone().child(&verysync_sidecar::files::PathSegment::parse("missing").unwrap())?).await,Err(Error::Http { response, .. })if response.status()==404)
     );
-    assert!(folder.clone().child("..").is_err());
+    assert!(matches!(
+        verysync_sidecar::files::PathSegment::parse(".."),
+        Err(Error::InvalidInput { .. })
+    ));
     let wrong_style = if style == verysync_sidecar::PathStyle::Unix {
         verysync_sidecar::PathStyle::Windows
     } else {
@@ -103,7 +119,7 @@ async fn public_file_metadata_browses_owned_volume_and_hashes_actual_samples() -
             .files()
             .resource_info(&ResourcePath::root(mount.volume().clone(), wrong_style))
             .await,
-        Err(Error::InvalidPath { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert!(!format!("{file:?} {folder:?}").contains("sample.txt"));
     assert_eq!(std::fs::read(directory.join("sample.txt"))?, payload);
@@ -142,10 +158,15 @@ async fn public_native_thumbnails_read_actual_image_content_and_preserve_sources
                 &verysync_sidecar::admin::SystemPreferencesPatch::default()
                     .thumbnail_enabled(true)
                     .thumbnail_cache_directory(verysync_sidecar::admin::NativePathSelection::Path(
-                        TargetPath::local(selected_cache.clone()),
+                        TargetPath::local(
+                            verysync_sidecar::LocalAbsolutePath::parse(selected_cache.clone())
+                                .unwrap(),
+                        ),
                     )),
             ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?;
     crate::preferences::assert_completed(&selected);
@@ -268,7 +289,11 @@ async fn public_native_thumbnails_read_actual_image_content_and_preserve_sources
         let result = core
             .client()
             .files()
-            .resource_thumbnail(&base.clone().child(name)?)
+            .resource_thumbnail(
+                &base
+                    .clone()
+                    .child(&verysync_sidecar::files::PathSegment::parse(name).unwrap())?,
+            )
             .await?;
         assert!(result.media_type().starts_with("image/"));
         let (width, height) = raster_dimensions(result.body_bytes())?;
@@ -281,7 +306,9 @@ async fn public_native_thumbnails_read_actual_image_content_and_preserve_sources
     assert!(core
         .client()
         .files()
-        .resource_thumbnail(&base.child("absent.png")?)
+        .resource_thumbnail(
+            &base.child(&verysync_sidecar::files::PathSegment::parse("absent.png").unwrap())?
+        )
         .await
         .is_err());
     let cache_files = tokio::time::timeout(Duration::from_secs(5), async {
@@ -314,7 +341,9 @@ async fn public_native_thumbnails_read_actual_image_content_and_preserve_sources
                         verysync_sidecar::admin::NativePathSelection::Default,
                     ),
             ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?;
     crate::preferences::assert_completed(&disabled);
@@ -424,20 +453,26 @@ async fn public_owned_resource_volume_probe_reads_only_the_exact_private_sample(
     let info = core
         .client()
         .files()
-        .resource_info(&base.clone().child("owned-volume-probe.txt")?)
+        .resource_info(&base.clone().child(
+            &verysync_sidecar::files::PathSegment::parse("owned-volume-probe.txt").unwrap(),
+        )?)
         .await?;
     assert!(
         !info.is_dir
             && info.size == sample.len() as u64
             && info.content.as_deref() == Some(std::str::from_utf8(sample)?)
     );
-    let missing = core
-        .client()
-        .files()
-        .resource_info(&base.clone().child("missing-owned-probe")?)
-        .await;
+    let missing =
+        core.client()
+            .files()
+            .resource_info(&base.clone().child(
+                &verysync_sidecar::files::PathSegment::parse("missing-owned-probe").unwrap(),
+            )?)
+            .await;
     let missing_status = match missing {
-        Err(Error::Http { response }) | Err(Error::AccessDenied { response }) => response.status(),
+        Err(Error::Http { response, .. }) | Err(Error::AccessDenied { response, .. }) => {
+            response.status()
+        }
         Err(e) => return Err(e.into()),
         Ok(_) => return Err("missing sample unexpectedly present".into()),
     };

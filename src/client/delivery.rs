@@ -2,13 +2,14 @@
 
 use std::{
     collections::BTreeSet,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
 
 use tokio::{task::JoinSet, time::Instant};
 
 use super::{workflow_write_result, Client};
+use crate::internal::limits::{MAX_BATCH_DIAGNOSTIC_TOTAL_BYTES, MAX_RESPONSE_DIAGNOSTIC_BYTES};
 use crate::{
     delivery::reconcile_delivery, operation_options::OperationContext, DeliveryBatch,
     DeliveryEvidence, DeliveryEvidenceSource, DeliveryFileOutcome, DeliveryFileReport,
@@ -21,12 +22,118 @@ use crate::{
 const RECEIVE: &str = "verify delivered files on the selected receiving instances";
 const SCAN: &str = "request one scan of the selected source files";
 
+pub(super) struct DeliveryInputs<'a> {
+    pub(super) witnesses: &'a [DeliveryReceipt],
+    pub(super) observed_since: SystemTime,
+    pub(super) locations: &'static DeliveryLocations,
+}
+
+pub(super) struct DeliveryLocations {
+    receivers: crate::ErrorLocation,
+    witnesses: crate::ErrorLocation,
+    since: crate::ErrorLocation,
+}
+
+impl DeliveryLocations {
+    const fn new(
+        entry: &'static str,
+        receivers: &'static str,
+        witnesses: &'static str,
+        since: &'static str,
+    ) -> Self {
+        Self {
+            receivers: crate::ErrorLocation::new(entry, Some(receivers)),
+            witnesses: crate::ErrorLocation::new(entry, Some(witnesses)),
+            since: crate::ErrorLocation::new(entry, Some(since)),
+        }
+    }
+    const OBSERVE: Self = Self::new(
+        "SyncClient::observe_delivery_batch",
+        "receivers",
+        "witnesses",
+        "observed_since",
+    );
+    const SCAN: Self = Self::new(
+        "SyncClient::scan_delivery_batch_and_verify",
+        "receivers",
+        "witnessed_before",
+        "observed_since",
+    );
+    pub(super) const RECOVERY: Self = Self::new(
+        "FoldersClient::recover_and_verify",
+        "recovery",
+        "recovery",
+        "recovery",
+    );
+}
+
 type ReceiverSnapshot = Result<Vec<Result<DeliveryReceipt>>>;
+
+// One allowance spans every receiver, the initial observation and all
+// verification rounds. A discarded round never replenishes the allowance.
+#[derive(Clone)]
+pub(super) struct BatchDiagnostics(Arc<Mutex<usize>>);
+
+impl BatchDiagnostics {
+    pub(super) fn new() -> Self {
+        Self(Arc::new(Mutex::new(MAX_BATCH_DIAGNOSTIC_TOTAL_BYTES)))
+    }
+
+    fn capture(&self, response: &mut ResponseDiagnostic) {
+        let body = response.body_bytes();
+        let requested = body.len().min(MAX_RESPONSE_DIAGNOSTIC_BYTES);
+        let retained = {
+            let mut remaining = self
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let count = requested.min(*remaining);
+            *remaining -= count;
+            count
+        };
+        // Rebuild even a short prefix so no large backing allocation survives.
+        response.retain(retained);
+    }
+
+    pub(super) fn error(&self, mut error: Error) -> Error {
+        let mut cause = &mut error;
+        while let Error::MutationOutcomeUnknown { source, .. }
+        | Error::TlsCertificateRejected { source, .. } = cause
+        {
+            cause = source;
+        }
+        match cause {
+            Error::Http { response, .. }
+            | Error::Api { response, .. }
+            | Error::InvalidResponse {
+                response: Some(response),
+                ..
+            }
+            | Error::AccessDenied { response, .. }
+            | Error::LicenseRequired { response, .. }
+            | Error::ShareKeyRejected { response, .. }
+            | Error::OfficialAccountRejected { response, .. }
+            | Error::UpgradeReleaseUnavailable { response, .. } => self.capture(response),
+            _ => {}
+        }
+        error
+    }
+
+    pub(super) fn write(
+        &self,
+        result: Result<Option<crate::ResponseReceipt>>,
+    ) -> Result<Option<crate::ResponseReceipt>> {
+        result.map_err(|error| self.error(error))
+    }
+}
 
 impl Client {
     async fn check_delivery_generation(&self, expected: &str) -> Result<()> {
         if self.system_status().await?.start_time.as_deref() != Some(expected) {
-            return Err(Error::ConfigurationChanged);
+            return Err(Error::StateChanged {
+                kind: crate::ChangeKind::Configuration,
+                context: crate::error::context!("SyncClient::observe_delivery_batch", Observe),
+            });
         }
         Ok(())
     }
@@ -35,27 +142,47 @@ impl Client {
         &self,
         batch: &DeliveryBatch,
         receivers: &[&Client],
-        witnesses: &[DeliveryReceipt],
-        observed_since: SystemTime,
+        inputs: DeliveryInputs<'_>,
+        diagnostics: &BatchDiagnostics,
         context: &OperationContext,
         deadline: Instant,
     ) -> Result<DeliveryReport> {
         self.require_delivery_source(batch)?;
+        let (witnesses, observed_since) = (inputs.witnesses, inputs.observed_since);
         let mut chosen = BTreeSet::new();
         for receiver in receivers {
             let device = &receiver.instance().device_id;
             if !batch.targets.contains_key(device) || !chosen.insert(device.clone()) {
-                return Err(invalid(
+                return Err(Error::invalid_input(
                     "each receiver connection must belong to one distinct selected device",
+                    crate::ErrorContext::new(
+                        &inputs.locations.receivers,
+                        crate::ErrorStage::Validate,
+                    ),
                 ));
             }
         }
         let now = SystemTime::now();
         let slots = batch.targets.len() * batch.files.len();
-        if witnesses.len() > slots * 4 || observed_since > now {
-            return Err(invalid(
-                "the receipt count or earliest delivery observation time is invalid",
-            ));
+        if witnesses.len() > slots * 4 {
+            return Err(Error::LimitExceeded {
+                resource: crate::LimitResource::InputItems,
+                limit: slots * 4,
+                context: crate::ErrorContext::new(
+                    &inputs.locations.witnesses,
+                    crate::ErrorStage::Validate,
+                ),
+            });
+        }
+        if observed_since > now {
+            return Err(Error::InvalidInput {
+                reason: "the earliest observation cannot be in the future",
+                issue: crate::InputIssue::OutOfRange,
+                context: crate::ErrorContext::new(
+                    &inputs.locations.since,
+                    crate::ErrorStage::Validate,
+                ),
+            });
         }
         let mut report = DeliveryReport {
             batch_fingerprint: batch.fingerprint,
@@ -85,10 +212,16 @@ impl Client {
             observation_error: None,
         };
         for witness in witnesses {
-            witness.validate_for(batch)?;
+            witness.validate_for(batch, |_| {
+                crate::ErrorContext::new(&inputs.locations.witnesses, crate::ErrorStage::Validate)
+            })?;
             if witness.started < observed_since || witness.finished > now {
-                return Err(invalid(
+                return Err(Error::invalid_input(
                     "a receiving witness falls outside the requested observation interval",
+                    crate::ErrorContext::new(
+                        &inputs.locations.witnesses,
+                        crate::ErrorStage::Validate,
+                    ),
                 ));
             }
             let peer = report
@@ -119,16 +252,27 @@ impl Client {
             let client = (*receiver).clone();
             let device = client.instance().device_id.clone();
             let batch = batch.clone();
-            tasks.spawn(async move {
-                let observation = client.read_delivery_target(&batch, &device).await;
-                (device, observation)
-            });
+            let diagnostics = diagnostics.clone();
+            tasks.spawn(crate::error::at_entry!(
+                "SyncClient::observe_delivery_batch",
+                async move {
+                    let observation = client
+                        .read_delivery_target(&batch, &device, &diagnostics)
+                        .await
+                        .map_err(|error| diagnostics.error(error));
+                    (device, observation)
+                }
+            ));
         }
         context.phase(OperationPhase::Verifying);
         let receiver_result = context.wait(deadline, RECEIVE, async {
             while let Some(task) = tasks.join_next().await {
-                let (device, observation) = task
-                    .map_err(|_| invalid("a receiving observation task ended before reporting"))?;
+                let (device, observation) = task.map_err(|source| {
+                    Error::task_failed(
+                        source,
+                        crate::error::context!("SyncClient::observe_delivery_batch", Observe),
+                    )
+                })?;
                 let peer = report
                     .recipients
                     .get_mut(&device)
@@ -165,7 +309,7 @@ impl Client {
                     peer.source_progress = snapshots.remove(id);
                 }
             }
-            Err(error) => report.source_progress_error = Some(error),
+            Err(error) => report.source_progress_error = Some(diagnostics.error(error)),
         }
         for peer in report.recipients.values_mut() {
             for file in &mut peer.files {
@@ -181,6 +325,7 @@ impl Client {
             return Err(Error::IdentityMismatch {
                 expected: batch.source.clone(),
                 actual: self.instance().device_id.clone(),
+                context: crate::error::context!("SyncClient::observe_delivery_batch", Verify),
             });
         }
         Ok(())
@@ -190,6 +335,7 @@ impl Client {
         &self,
         batch: &DeliveryBatch,
         device: &DeviceId,
+        diagnostics: &BatchDiagnostics,
     ) -> ReceiverSnapshot {
         let folder = batch
             .targets
@@ -218,14 +364,17 @@ impl Client {
                 )
             }
             .await;
-            records.push(read);
+            records.push(read.map_err(|error| diagnostics.error(error)));
         }
         let current = self.delivery_folder_base(folder).await?;
         self.observe_control_identity().await?;
         if self.system_status().await?.start_time.as_deref() != Some(&start)
             || !same_resource(&initial, &current)
         {
-            return Err(Error::ConfigurationChanged);
+            return Err(Error::StateChanged {
+                kind: crate::ChangeKind::Configuration,
+                context: crate::error::context!("SyncClient::observe_delivery_batch", Observe),
+            });
         }
         Ok(records)
     }
@@ -264,7 +413,7 @@ impl Client {
         }
         suffix.iter().try_fold(
             ResourcePath::root(volume.id.clone(), style),
-            |path, component| path.child(*component),
+            |path, component| path.native_child(*component),
         )
     }
 }
@@ -275,6 +424,11 @@ impl crate::sync::SyncClient<'_> {
     /// A trusted external receipt can supply evidence where direct reads are
     /// unavailable. The earliest observation time scopes this invocation.
     /// This operation performs one read round and never starts transfers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the observation cannot be initialized for the selected identity.
+    /// Inspect the report for incomplete reads or changed state.
     pub async fn observe_delivery_batch(
         self,
         batch: &DeliveryBatch,
@@ -283,20 +437,28 @@ impl crate::sync::SyncClient<'_> {
         observed_since: SystemTime,
         options: OperationOptions,
     ) -> Result<DeliveryReport> {
-        let context = options.start()?;
-        let observation = self
-            .0
-            .delivery_observation_round(
-                batch,
-                receivers,
-                witnesses,
-                observed_since,
-                &context,
-                context.deadline,
-            )
-            .await;
-        context.phase(OperationPhase::Finished);
-        observation
+        crate::error::at_entry!("SyncClient::observe_delivery_batch", async move {
+            let context = options.start()?;
+            let diagnostics = BatchDiagnostics::new();
+            let observation = self
+                .0
+                .delivery_observation_round(
+                    batch,
+                    receivers,
+                    DeliveryInputs {
+                        witnesses,
+                        observed_since,
+                        locations: &DeliveryLocations::OBSERVE,
+                    },
+                    &diagnostics,
+                    &context,
+                    context.deadline,
+                )
+                .await;
+            context.phase(OperationPhase::Finished);
+            observation.map_err(|error| diagnostics.error(error))
+        })
+        .await
     }
 
     /// Request one scan at the source, then check the selected recipients'
@@ -307,6 +469,13 @@ impl crate::sync::SyncClient<'_> {
     /// Strict verification requires usable read access to each receiver at
     /// admission. Best effort can proceed with missing read access. If the
     /// requested state already matches, the SDK can return without a scan.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
+    /// original result and subsequent evidence.
+    /// Distinguish preflight failures and explicit refusals from a reported
+    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
     pub async fn scan_delivery_batch_and_verify(
         self,
         batch: &DeliveryBatch,
@@ -316,195 +485,270 @@ impl crate::sync::SyncClient<'_> {
         verification: DeliveryVerification,
         options: OperationOptions,
     ) -> Result<DeliveryScanReport> {
-        if batch.files.len() > 256 {
-            return Err(invalid(
-                "one native delivery scan accepts at most 256 selected paths",
-            ));
-        }
-        self.0.require_delivery_source(batch)?;
-        let context = options.start()?;
-        let qualification = context.started
-            + context
-                .deadline
-                .duration_since(context.started)
-                .mul_f64(1.0 / 3.0);
-        let generation = context
-            .wait(qualification, SCAN, async {
-                self.0
-                    .system_status()
-                    .await?
-                    .into_generation()
-                    .ok_or_else(|| invalid("the source did not report its start time"))
-            })
-            .await?;
-        let before = self
-            .0
-            .delivery_observation_round(
-                batch,
-                receivers,
-                witnessed_before,
-                observed_since,
-                &context,
-                qualification,
-            )
-            .await?;
-        let mut report = DeliveryScanReport {
-            verification,
-            before,
-            write: Default::default(),
-            original: Ok(None),
-            observed: None,
-            observation_error: None,
-        };
-        if report.before.completion() == OperationCompletion::Completed {
-            context.phase(OperationPhase::Finished);
-            return Ok(report);
-        }
-        if verification == DeliveryVerification::RequireReceiverReads
-            && !report.before.recipients.values().all(|receiver| {
-                receiver.files.iter().all(|file| {
-                    file.outcome != DeliveryFileOutcome::Conflicting
-                        && file
-                            .evidence
-                            .iter()
-                            .any(|item| item.source == DeliveryEvidenceSource::RecipientRead)
-                })
-            })
-        {
-            report.original = Err(invalid(
-                "at least one selected receiver cannot be verified with the supplied access",
-            ));
-            context.phase(OperationPhase::Finished);
-            return Ok(report);
-        }
-
-        let style = self.0.folder_path_style()?;
-        let separator = if style == PathStyle::Windows {
-            "\\"
-        } else {
-            "/"
-        };
-        let paths = batch
-            .files
-            .iter()
-            .map(|file| TargetPath::remote(style, file.components.join(separator)))
-            .collect::<Result<Vec<_>>>()?;
-        let query = self.0.scan_subpath_query(&batch.folder, &paths)?;
-        let url = self.0.connection.management_url("rest/db/scan", &query)?;
-        let dispatch = context.dispatch_deadline();
-        let result = context
-            .wait(dispatch, SCAN, async {
-                context.phase(OperationPhase::Checking);
-                let _guard = self.0.connection.mutation_lock.lock().await;
-                self.0.observe_control_identity().await?;
-                let folder = self.0.folders().get(&batch.folder).await?;
-                if folder.paused {
-                    return Err(Error::ScanNotIdle);
-                }
-                let peers = folder
-                    .extra
-                    .get("devices")
-                    .and_then(serde_json::Value::as_array)
-                    .ok_or_else(|| {
-                        invalid("the selected folder did not report its device associations")
-                    })?;
-                if !batch.targets.keys().all(|id| {
-                    peers.iter().any(|peer| {
-                        peer.get("deviceID").and_then(serde_json::Value::as_str)
-                            == Some(id.as_str())
-                    })
-                }) {
-                    return Err(invalid(
-                        "the source folder is not configured for every selected receiver",
-                    ));
-                }
-                let base = self.0.delivery_folder_base(&batch.folder).await?;
-                for file in &batch.files {
-                    let path = delivery_resource_path(&base, &file.components)?;
-                    let expected = ResourceFileState::Present {
-                        bytes: file.bytes,
-                        sha256: file.sha256,
-                    };
-                    if self.0.files().resource_file_state(&path).await? != expected {
-                        return Err(invalid("a source file differs from the selected batch"));
-                    }
-                }
-                let current = self.0.delivery_folder_base(&batch.folder).await?;
-                let current_folder = self.0.folders().get(&batch.folder).await?;
-                if !same_resource(&base, &current)
-                    || current_folder.path != folder.path
-                    || current_folder.paused
-                    || current_folder.extra.get("devices") != folder.extra.get("devices")
-                {
-                    return Err(Error::ConfigurationChanged);
-                }
-                self.0.check_delivery_generation(&generation).await?;
-                if Instant::now() >= dispatch {
-                    return Err(Error::Timeout { operation: SCAN });
-                }
-                let request =
+        crate::error::at_entry!("SyncClient::scan_delivery_batch_and_verify", async move {
+            if batch.files.len() > 256 {
+                return Err(Error::LimitExceeded {
+                    resource: crate::LimitResource::InputItems,
+                    limit: 256,
+                    context: crate::error::context!(
+                        "SyncClient::scan_delivery_batch_and_verify",
+                        Validate,
+                        Some("batch")
+                    ),
+                });
+            }
+            self.0.require_delivery_source(batch)?;
+            let context = options.start()?;
+            let diagnostics = BatchDiagnostics::new();
+            let qualification = context.started
+                + context
+                    .deadline
+                    .duration_since(context.started)
+                    .mul_f64(1.0 / 3.0);
+            let generation = context
+                .wait(qualification, SCAN, async {
                     self.0
-                        .connection
-                        .authorized_request(reqwest::Method::POST, url, None);
-                let reply = self
-                    .0
-                    .connection
-                    .send_workflow_write(SCAN, request, &context, &mut report.write)
-                    .await?;
-                Ok(Some(ResponseDiagnostic::new(reply.status, reply.body)))
-            })
-            .await;
-        report.original = workflow_write_result(SCAN, report.write, result);
-        let refused = report.write.response_complete
-            && matches!(
-                report.original,
-                Err(Error::Authentication { .. } | Error::AccessDenied { .. })
-            );
-        if report.write.dispatched && !refused && !receivers.is_empty() {
-            let started = SystemTime::now();
-            report.observation_error = context
-                .wait(context.deadline, RECEIVE, async {
-                    loop {
-                        self.0.check_delivery_generation(&generation).await?;
-                        let latest = self
-                            .0
-                            .delivery_observation_round(
-                                batch,
-                                receivers,
-                                &[],
-                                started,
-                                &context,
-                                context.deadline,
+                        .system_status()
+                        .await?
+                        .into_generation()
+                        .ok_or_else(|| {
+                            crate::Error::invalid_input(
+                                "the source did not report its start time",
+                                crate::error::context!(
+                                    "SyncClient::scan_delivery_batch_and_verify",
+                                    Validate,
+                                    Some("batch")
+                                ),
                             )
-                            .await?;
-                        self.0.check_delivery_generation(&generation).await?;
-                        let checked = receivers.iter().all(|client| {
-                            latest
-                                .recipients
-                                .get(&client.instance().device_id)
-                                .is_some_and(|peer| {
-                                    peer.files
-                                        .iter()
-                                        .all(|file| file.outcome == DeliveryFileOutcome::Matched)
-                                })
-                        });
-                        let unavailable = latest.observation_error.is_some()
-                            || latest.recipients.values().any(|recipient| {
-                                recipient.read_error.is_some()
-                                    || recipient.files.iter().any(|file| file.read_error.is_some())
-                            });
-                        report.observed = Some(latest);
-                        if checked || unavailable {
-                            return Ok(());
-                        }
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                    }
+                        })
                 })
                 .await
-                .err();
-        }
-        context.phase(OperationPhase::Finished);
-        Ok(report)
+                .map_err(|error| diagnostics.error(error))?;
+            let before = self
+                .0
+                .delivery_observation_round(
+                    batch,
+                    receivers,
+                    DeliveryInputs {
+                        witnesses: witnessed_before,
+                        observed_since,
+                        locations: &DeliveryLocations::SCAN,
+                    },
+                    &diagnostics,
+                    &context,
+                    qualification,
+                )
+                .await
+                .map_err(|error| diagnostics.error(error))?;
+            let mut report = DeliveryScanReport {
+                verification,
+                before,
+                write: Default::default(),
+                original: Ok(None),
+                observed: None,
+                observation_error: None,
+            };
+            if report.before.completion() == OperationCompletion::Completed {
+                context.phase(OperationPhase::Finished);
+                return Ok(report);
+            }
+            if verification == DeliveryVerification::RequireReceiverReads
+                && !report.before.recipients.values().all(|receiver| {
+                    receiver.files.iter().all(|file| {
+                        file.outcome != DeliveryFileOutcome::Conflicting
+                            && file
+                                .evidence
+                                .iter()
+                                .any(|item| item.source == DeliveryEvidenceSource::RecipientRead)
+                    })
+                })
+            {
+                report.original = Err(crate::Error::invalid_input(
+                    "at least one selected receiver cannot be verified with the supplied access",
+                    crate::error::context!(
+                        "SyncClient::scan_delivery_batch_and_verify",
+                        Validate,
+                        Some("receivers")
+                    ),
+                ));
+                context.phase(OperationPhase::Finished);
+                return Ok(report);
+            }
+
+            let style = self.0.folder_path_style()?;
+            let separator = if style == PathStyle::Windows {
+                "\\"
+            } else {
+                "/"
+            };
+            let paths = batch
+                .files
+                .iter()
+                .map(|file| TargetPath::remote(style, file.components.join(separator)))
+                .collect::<Result<Vec<_>>>()?;
+            let query = self.0.scan_subpath_query(&batch.folder, &paths)?;
+            let url = self.0.connection.management_url("rest/db/scan", &query)?;
+            let dispatch = context.dispatch_deadline();
+            let result = context
+                .wait(dispatch, SCAN, async {
+                    context.phase(OperationPhase::Checking);
+                    let _guard = self.0.connection.mutation_lock.lock().await;
+                    self.0.observe_control_identity().await?;
+                    let folder = self.0.folders().get(&batch.folder).await?;
+                    if folder.paused {
+                        return Err(Error::ScanNotIdle {
+                            context: crate::error::context!(
+                                "SyncClient::scan_delivery_batch_and_verify",
+                                Observe
+                            ),
+                        });
+                    }
+                    let peers = folder
+                        .extra
+                        .get("devices")
+                        .and_then(serde_json::Value::as_array)
+                        .ok_or_else(|| {
+                            crate::Error::invalid_input(
+                                "the selected folder did not report its device associations",
+                                crate::error::context!(
+                                    "SyncClient::scan_delivery_batch_and_verify",
+                                    Validate,
+                                    Some("batch")
+                                ),
+                            )
+                        })?;
+                    if !batch.targets.keys().all(|id| {
+                        peers.iter().any(|peer| {
+                            peer.get("deviceID").and_then(serde_json::Value::as_str)
+                                == Some(id.as_str())
+                        })
+                    }) {
+                        return Err(crate::Error::invalid_input(
+                            "the source folder is not configured for every selected receiver",
+                            crate::error::context!(
+                                "SyncClient::scan_delivery_batch_and_verify",
+                                Validate,
+                                Some("batch")
+                            ),
+                        ));
+                    }
+                    let base = self.0.delivery_folder_base(&batch.folder).await?;
+                    for file in &batch.files {
+                        let path = delivery_resource_path(&base, &file.components)?;
+                        let expected = ResourceFileState::Present {
+                            bytes: file.bytes,
+                            sha256: file.sha256,
+                        };
+                        if self.0.files().resource_file_state(&path).await? != expected {
+                            return Err(crate::Error::invalid_input(
+                                "a source file differs from the selected batch",
+                                crate::error::context!(
+                                    "SyncClient::scan_delivery_batch_and_verify",
+                                    Validate,
+                                    Some("batch")
+                                ),
+                            ));
+                        }
+                    }
+                    let current = self.0.delivery_folder_base(&batch.folder).await?;
+                    let current_folder = self.0.folders().get(&batch.folder).await?;
+                    if !same_resource(&base, &current)
+                        || current_folder.path != folder.path
+                        || current_folder.paused
+                        || current_folder.extra.get("devices") != folder.extra.get("devices")
+                    {
+                        return Err(Error::StateChanged {
+                            kind: crate::ChangeKind::Configuration,
+                            context: crate::error::context!(
+                                "SyncClient::scan_delivery_batch_and_verify",
+                                Observe
+                            ),
+                        });
+                    }
+                    self.0.check_delivery_generation(&generation).await?;
+                    if Instant::now() >= dispatch {
+                        return Err(Error::Timeout {
+                            operation: SCAN,
+                            source: None,
+                            context: crate::error::context!(
+                                "SyncClient::scan_delivery_batch_and_verify",
+                                Receive
+                            ),
+                        });
+                    }
+                    let request =
+                        self.0
+                            .connection
+                            .authorized_request(reqwest::Method::POST, url, None);
+                    let reply = self
+                        .0
+                        .connection
+                        .send_workflow_write(SCAN, request, &context, &mut report.write, None)
+                        .await?;
+                    Ok(Some(crate::ResponseReceipt::new(reply.status, reply.body)))
+                })
+                .await;
+            report.original = diagnostics.write(workflow_write_result(SCAN, report.write, result));
+            let refused = report.write.response_complete
+                && matches!(
+                    report.original,
+                    Err(Error::Authentication { .. } | Error::AccessDenied { .. })
+                );
+            if report.write.dispatched && !refused && !receivers.is_empty() {
+                let started = SystemTime::now();
+                report.observation_error = context
+                    .wait(context.deadline, RECEIVE, async {
+                        loop {
+                            self.0.check_delivery_generation(&generation).await?;
+                            let latest = self
+                                .0
+                                .delivery_observation_round(
+                                    batch,
+                                    receivers,
+                                    DeliveryInputs {
+                                        witnesses: &[],
+                                        observed_since: started,
+                                        locations: &DeliveryLocations::SCAN,
+                                    },
+                                    &diagnostics,
+                                    &context,
+                                    context.deadline,
+                                )
+                                .await?;
+                            self.0.check_delivery_generation(&generation).await?;
+                            let checked = receivers.iter().all(|client| {
+                                latest
+                                    .recipients
+                                    .get(&client.instance().device_id)
+                                    .is_some_and(|peer| {
+                                        peer.files.iter().all(|file| {
+                                            file.outcome == DeliveryFileOutcome::Matched
+                                        })
+                                    })
+                            });
+                            let unavailable = latest.observation_error.is_some()
+                                || latest.recipients.values().any(|recipient| {
+                                    recipient.read_error.is_some()
+                                        || recipient
+                                            .files
+                                            .iter()
+                                            .any(|file| file.read_error.is_some())
+                                });
+                            report.observed = Some(latest);
+                            if checked || unavailable {
+                                return Ok(());
+                            }
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                    })
+                    .await
+                    .err()
+                    .map(|error| diagnostics.error(error));
+            }
+            context.phase(OperationPhase::Finished);
+            Ok(report)
+        })
+        .await
     }
 }
 
@@ -514,7 +758,7 @@ pub(super) fn delivery_resource_path(
 ) -> Result<ResourcePath> {
     components
         .iter()
-        .try_fold(base.clone(), |path, component| path.child(component))
+        .try_fold(base.clone(), |path, component| path.native_child(component))
 }
 
 pub(super) fn same_resource(first: &ResourcePath, second: &ResourcePath) -> bool {
@@ -556,5 +800,46 @@ pub(super) fn native_path_parts(style: PathStyle, path: &str) -> Option<Vec<&str
 }
 
 fn invalid(reason: &'static str) -> Error {
-    Error::InvalidConfiguration { reason }
+    Error::InvalidInput {
+        reason,
+        issue: crate::InputIssue::Format,
+        context: crate::ErrorContext::request("verify delivery", crate::ErrorStage::Validate),
+    }
+}
+
+#[test]
+fn concurrent_receivers_share_one_diagnostic_allowance() {
+    let budget = BatchDiagnostics::new();
+    let sizes = std::thread::scope(|scope| {
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            tasks.push(scope.spawn(|| {
+                let mut total = 0;
+                for _ in 0..16 {
+                    let error = budget.error(Error::Http {
+                        response: ResponseDiagnostic::new(503, vec![7; 8192]),
+                        context: crate::error::context!(
+                            "SyncClient::scan_delivery_batch_and_verify",
+                            Receive
+                        ),
+                    });
+                    let Error::Http { response, .. } = error else {
+                        panic!("unexpected error")
+                    };
+                    assert_eq!(response.status(), 503);
+                    assert!(response.body_bytes().len() <= 4096);
+                    total += response.body_bytes().len();
+                }
+                total
+            }));
+        }
+        tasks
+            .into_iter()
+            .map(|task| task.join().unwrap())
+            .sum::<usize>()
+    });
+    assert_eq!(sizes, 65536);
+    let mut last = ResponseDiagnostic::new(500, vec![1; 5000]);
+    budget.capture(&mut last);
+    assert!(last.body_bytes().is_empty());
 }

@@ -710,13 +710,13 @@ impl PreflightObservation {
                 PreflightLicense::SelectedReadAccepted,
             ),
             Ok(()) => (PreflightReadAccess::Observed, PreflightLicense::Unobserved),
-            Err(Error::Authentication { status }) => (
+            Err(Error::Authentication { status, .. }) => (
                 PreflightReadAccess::AuthenticationRequired {
                     http_status: *status,
                 },
                 PreflightLicense::Unobserved,
             ),
-            Err(Error::AccessDenied { response }) => (
+            Err(Error::AccessDenied { response, .. }) => (
                 PreflightReadAccess::Denied {
                     http_status: response.status(),
                 },
@@ -725,6 +725,7 @@ impl PreflightObservation {
             Err(Error::LicenseRequired {
                 code: 3001,
                 response,
+                ..
             }) if local_need && identity_verified && response.status() == 200 => (
                 PreflightReadAccess::LicenseDenied,
                 PreflightLicense::ExplicitlyDenied {

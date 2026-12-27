@@ -44,7 +44,7 @@ assert!(receipt.requested_fields_match(&actual));
 # }
 ```
 
-`GuiListenAddress::tcp()` selects a native bind authority, not a management URL.
+`GuiListenAddress::tcp` selects a native bind authority, not a management URL.
 It accepts a hostname or IP with a numeric port, bracketed IPv6, an explicitly
 empty host and port zero. Empty-host binding can expose interfaces; port zero
 requires a reachable address obtained separately. Neither is substituted for a
@@ -130,7 +130,7 @@ returned receipt as well. If the application exits during the write or the last
 save fails, the checkpoint can still say the listener may have changed.
 
 After restarting the application, decode the saved receipt with
-`ControlOperationReceipt::decode()`. Create new `ConnectOptions` with an
+`ControlOperationReceipt::decode`. Create new `ConnectOptions` with an
 endpoint you already trust, the expected device ID, and the credentials your
 host has supplied for that connection. Call `observe_gui_listener()` on the
 receipt. It checks the selected device and reads the current listener settings.

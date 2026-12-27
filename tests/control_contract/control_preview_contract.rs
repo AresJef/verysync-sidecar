@@ -38,7 +38,7 @@ struct Fixture {
 struct FixtureState {
     device: &'static str,
     version: &'static str,
-    folder_items: BTreeMap<&'static str, Value>,
+    folder_items: BTreeMap<String, Value>,
     listener: Value,
     requests: Vec<(bool, String, String)>,
     drop_folder_reply: Option<&'static str>,
@@ -47,6 +47,7 @@ struct FixtureState {
     gate_patch: bool,
     drop_gui_reply: bool,
     send_wrong_folder: bool,
+    folder_status: u16,
 }
 
 impl Fixture {
@@ -57,7 +58,7 @@ impl Fixture {
             device: DEVICE,
             version: "v2.33.2",
             folder_items: ["test-a", "test-b", "test-c"].into_iter().map(|id| (
-                id, json!({"id":id,"label":"Old label","paused":false,"path":"/synthetic","future":17})
+                id.to_owned(), json!({"id":id,"label":"Old label","paused":false,"path":"/synthetic","future":17})
             )).collect(),
             listener: json!({
                 "enabled":true,"authMode":"static","user":"private-user","password":KEY,
@@ -71,6 +72,7 @@ impl Fixture {
             gate_patch: false,
             drop_gui_reply: false,
             send_wrong_folder: false,
+            folder_status: 200,
         }));
         let entered_write = Arc::new(Notify::new());
         let continue_write = Arc::new(Notify::new());
@@ -99,7 +101,9 @@ impl Fixture {
         Ok(
             ConnectOptions::new(self.endpoint.clone(), ApiKey::new(credential)?)
                 .expected_device_id(DeviceId::parse(DEVICE)?)
-                .request_timeout(Duration::from_secs(3))?,
+                .request_timeout(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap(),
+                ),
         )
     }
 
@@ -198,7 +202,7 @@ async fn serve(
                 {
                     Some((503, json!({})))
                 } else {
-                    Some((200, folder))
+                    Some((state.folder_status, folder))
                 }
             }
             ("PATCH", _, Some(id)) if state.folder_items.contains_key(id) => {
@@ -238,6 +242,172 @@ async fn serve(
         stream.write_all(header.as_bytes()).await?;
         stream.write_all(&encoded).await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn preview_checks_every_folder_id_before_reading_and_accepts_256_bytes() -> TestResult {
+    use verysync_sidecar::operation::{ErrorStage, InputIssue, LimitResource};
+    let fixture = Fixture::start().await?;
+    let client = fixture.connect(KEY).await?;
+    let first = FolderId::parse("test-a")?;
+    let patch = FolderPatch::default().paused(true);
+    for raw in [".", "..", &"x".repeat(257), &"\u{e9}".repeat(129)] {
+        let id = FolderId::parse(raw)?;
+        let error = client
+            .preview_settings(&[
+                SettingsChange::Folder {
+                    id: &first,
+                    patch: &patch,
+                },
+                SettingsChange::Folder {
+                    id: &id,
+                    patch: &patch,
+                },
+            ])
+            .await
+            .unwrap_err();
+        assert_eq!(error.stage(), ErrorStage::Validate);
+        let location = error.location();
+        assert_eq!(location.entry(), "Client::preview_settings");
+        assert_eq!(location.parameter(), Some("changes"));
+        assert_eq!(location.field(), Some("id"));
+        assert_eq!(location.index(), Some(1));
+        if raw.len() > 256 {
+            assert!(matches!(
+                error,
+                Error::LimitExceeded {
+                    resource: LimitResource::IdentifierBytes,
+                    limit: 256,
+                    ..
+                }
+            ));
+        } else {
+            assert!(matches!(
+                error,
+                Error::InvalidInput {
+                    issue: InputIssue::Format,
+                    ..
+                }
+            ));
+        }
+    }
+    let raw = "x".repeat(256);
+    let id = FolderId::parse(&raw)?;
+    {
+        let mut state = fixture.state.lock().unwrap();
+        assert_eq!(state.requests.len(), 2);
+        state.folder_items.insert(
+            raw.clone(),
+            json!({"id":raw,"label":"before","paused":false,"path":"/synthetic"}),
+        );
+    }
+    let preview = client
+        .preview_settings(&[SettingsChange::Folder {
+            id: &id,
+            patch: &patch,
+        }])
+        .await?;
+    let report = client.commit_settings_preview(preview).await;
+    assert_eq!(report.steps[0].fields[0].state, State::Confirmed);
+    let state = fixture.finish().await?;
+    assert_eq!(state.writes(false).len(), 1);
+    assert_eq!(state.folder_items[&raw]["paused"], true);
+    Ok(())
+}
+
+#[tokio::test]
+async fn folder_diagnostics_withhold_native_credentials() -> TestResult {
+    use verysync_sidecar::operation::{ErrorStage, ResponseIssue};
+    const SHARE: &str = "synthetic-folder-share";
+    const PASSWORD: &str = "synthetic-peer-password";
+    let id = FolderId::parse("test-a")?;
+    let patch = FolderPatch::default().paused(true);
+    let changes = [SettingsChange::Folder {
+        id: &id,
+        patch: &patch,
+    }];
+    for (status, padding) in [(200, 0), (200, 8192), (503, 0)] {
+        let fixture = Fixture::start().await?;
+        let client = fixture.connect(KEY).await?;
+        let preview = client.preview_settings(&changes).await?;
+        let body = {
+            let mut state = fixture.state.lock().unwrap();
+            state.folder_status = status;
+            let folder = state.folder_items.get_mut("test-a").unwrap();
+            folder["paused"] = if padding == 0 {
+                Value::Null
+            } else {
+                json!(KEY)
+            };
+            folder["readWriteSecret"] = json!(SHARE);
+            folder["devices"] = json!([{"deviceID":OTHER,"encryptionPassword":PASSWORD}]);
+            folder["apiKey"] = json!(KEY);
+            folder["suffix"] = json!("x".repeat(padding));
+            serde_json::to_vec(folder)?
+        };
+        let error = client.preview_settings(&changes).await.unwrap_err();
+        let mut report = client.commit_settings_preview(preview).await;
+        assert_eq!(report.steps[0].fields[0].state, State::NotExecuted);
+        let commit_error = report.steps[0].error.take().unwrap();
+        assert!(fixture.finish().await?.writes(false).is_empty());
+        for (entry, error) in [
+            ("Client::preview_settings", error),
+            ("Client::commit_settings_preview", commit_error),
+        ] {
+            assert_eq!(error.location().entry(), entry);
+            assert_eq!(error.location().parameter(), None);
+            assert_eq!(error.stage(), ErrorStage::Receive);
+            if status == 200 {
+                assert!(matches!(
+                    error,
+                    Error::InvalidResponse {
+                        issue: ResponseIssue::Decode,
+                        source: Some(_),
+                        ..
+                    }
+                ));
+            } else {
+                assert!(matches!(error, Error::Http { .. }));
+            }
+            let response = error.response().unwrap();
+            assert_eq!(response.status(), status);
+            assert_eq!(response.body_bytes(), &body[..body.len().min(4096)]);
+            let safe = response.safe_text_preview();
+            let formatted = format!("{error} {error:?}");
+            for secret in [KEY, SHARE, PASSWORD] {
+                assert!(!safe.as_str().contains(secret));
+                assert!(!formatted.contains(secret));
+            }
+            assert_eq!(safe.as_str(), "[REDACTED]");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn preview_rejects_a_different_folder_before_writing() -> TestResult {
+    use verysync_sidecar::operation::ErrorStage;
+    let fixture = Fixture::start().await?;
+    let client = fixture.connect(KEY).await?;
+    let id = FolderId::parse("test-a")?;
+    let patch = FolderPatch::default().paused(true);
+    fixture.state.lock().unwrap().send_wrong_folder = true;
+    let error = client
+        .preview_settings(&[SettingsChange::Folder {
+            id: &id,
+            patch: &patch,
+        }])
+        .await
+        .unwrap_err();
+    assert_eq!(error.location().entry(), "Client::preview_settings");
+    assert_eq!(error.location().parameter(), None);
+    assert_eq!(error.stage(), ErrorStage::Verify);
+    assert!(
+        matches!(error, Error::FolderIdentityMismatch { expected, actual, .. }
+        if expected == id && actual.as_str() == "unexpected-registration")
+    );
+    assert!(fixture.finish().await?.writes(false).is_empty());
     Ok(())
 }
 
@@ -328,7 +498,10 @@ async fn a_preexisting_conflict_on_later_target_prevents_every_write() -> TestRe
         .all(|field| field.state == State::NotExecuted));
     assert!(matches!(
         report.steps[1].error,
-        Some(Error::ConfigurationChanged)
+        Some(Error::StateChanged {
+            kind: verysync_sidecar::operation::ChangeKind::Configuration,
+            ..
+        })
     ));
     assert_eq!(report.steps[1].fields[0].state, State::Conflict);
     assert_eq!(report.steps[1].fields[1].state, State::NotExecuted);
@@ -484,10 +657,12 @@ async fn mismatch_identity_version_or_folder_id_rejects_the_write() -> TestResul
                 report.steps[0].error,
                 Some(Error::IncompatibleVersion { .. })
             ),
-            _ => matches!(
-                report.steps[0].error,
-                Some(Error::InvalidConfiguration { .. })
-            ),
+            _ => {
+                let error = report.steps[0].error.as_ref().unwrap();
+                assert_eq!(error.location().entry(), "Client::commit_settings_preview");
+                assert_eq!(error.location().parameter(), None);
+                matches!(error, Error::FolderIdentityMismatch { .. })
+            }
         });
         let state = fixture.finish().await?;
         assert!(state.writes(false).is_empty());
@@ -555,7 +730,7 @@ async fn changed_listener_and_different_connection_cannot_dispatch_a_preview() -
     assert_eq!(report.steps[0].submission, ControlSubmission::NotSubmitted);
     assert!(matches!(
         report.steps[0].error,
-        Some(Error::InvalidConfiguration { .. })
+        Some(Error::InvalidInput { .. })
     ));
     assert_eq!(before, replacement.finish().await?.requests.len());
 

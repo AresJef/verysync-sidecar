@@ -1,6 +1,6 @@
 //! Explicit raw requests bound to an authenticated management connection.
 
-use crate::{Error, Result};
+use crate::{internal::limits::*, Error, LimitResource, Result};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use std::fmt;
 
@@ -65,24 +65,51 @@ impl RawRequest {
     /// Empty, control-containing and literal dot components are rejected. An
     /// empty component collection addresses the configured base path itself.
     /// Slashes and percent signs inside a component are encoded as data.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for an invalid path component or `LimitExceeded` above 64
+    /// components or 8 KiB.
     pub fn new<S: Into<String>>(
         method: RawMethod,
         components: impl IntoIterator<Item = S>,
         effect: RequestEffect,
     ) -> Result<Self> {
-        let components: Vec<String> = components.into_iter().map(Into::into).collect();
-        if components.iter().any(|part| {
-            part.is_empty()
-                || matches!(part.as_str(), "." | "..")
-                || part.chars().any(char::is_control)
-        }) {
-            return Err(Error::InvalidConfiguration {
-                reason: "raw path components must be nonempty, non-dot and free of controls",
-            });
+        let mut parts = Vec::new();
+        let mut bytes = 0usize;
+        for (index, component) in components.into_iter().enumerate() {
+            let context = || {
+                crate::error::context!("RawRequest::new", Validate, Some("components"))
+                    .detail(None, Some(index))
+            };
+            if index >= MAX_RAW_COMPONENTS {
+                return Err(Error::LimitExceeded {
+                    resource: LimitResource::RawComponents,
+                    limit: MAX_RAW_COMPONENTS,
+                    context: context(),
+                });
+            }
+            let part = component.into();
+            bytes = bytes.saturating_add(part.len());
+            if bytes > MAX_RAW_COMPONENTS_BYTES {
+                return Err(Error::LimitExceeded {
+                    resource: LimitResource::InputBytes,
+                    limit: MAX_RAW_COMPONENTS_BYTES,
+                    context: context(),
+                });
+            }
+            crate::internal::validate::raw_component(&part).map_err(|failure| {
+                Error::InvalidInput {
+                    issue: crate::InputIssue::Format,
+                    reason: failure.detail,
+                    context: context(),
+                }
+            })?;
+            parts.push(part);
         }
         Ok(Self {
             method,
-            components,
+            components: parts,
             query: Vec::new(),
             headers: HeaderMap::new(),
             body: None,
@@ -90,19 +117,71 @@ impl RawRequest {
         })
     }
     /// Append one query parameter, encoding its name and value exactly once.
-    pub fn query(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.query.push((name.into(), value.into()));
-        self
+    ///
+    /// # Errors
+    ///
+    /// Returns `LimitExceeded` above 128 pairs or 16 KiB of query data.
+    pub fn query(mut self, name: impl Into<String>, value: impl Into<String>) -> Result<Self> {
+        if self.query.len() >= MAX_RAW_QUERY_COUNT {
+            return Err(Error::LimitExceeded {
+                resource: LimitResource::InputItems,
+                limit: MAX_RAW_QUERY_COUNT,
+                context: crate::error::context!("RawRequest::query", Validate, Some("name")),
+            });
+        }
+        let name = name.into();
+        let value = value.into();
+        let used: usize = self.query.iter().map(|(k, v)| k.len() + v.len()).sum();
+        if used.saturating_add(name.len()).saturating_add(value.len()) > MAX_RAW_QUERY_BYTES {
+            return Err(Error::LimitExceeded {
+                resource: LimitResource::RawQueryBytes,
+                limit: MAX_RAW_QUERY_BYTES,
+                context: crate::error::context!("RawRequest::query", Validate, Some("value")),
+            });
+        }
+        self.query.push((name, value));
+        Ok(self)
     }
     /// Set an ordinary request header without overriding transport/authentication.
     ///
     /// Host, connection authentication and hop-by-hop/framing headers are
     /// protected. Header parsing rejects controls without echoing their values.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for malformed or reserved headers and `LimitExceeded` above 64
+    /// headers or 16 KiB.
     pub fn header(mut self, name: &str, value: &str) -> Result<Self> {
-        let name =
-            HeaderName::from_bytes(name.as_bytes()).map_err(|_| Error::InvalidConfiguration {
-                reason: "invalid raw request header name",
-            })?;
+        let previous = self.headers.get(name);
+        if previous.is_none() && self.headers.len() >= MAX_RAW_HEADERS_COUNT {
+            return Err(Error::LimitExceeded {
+                resource: LimitResource::InputItems,
+                limit: MAX_RAW_HEADERS_COUNT,
+                context: crate::error::context!("RawRequest::header", Validate, Some("name")),
+            });
+        }
+        let used: usize = self
+            .headers
+            .iter()
+            .map(|(k, v)| k.as_str().len() + v.as_bytes().len())
+            .sum();
+        let retained = used - previous.map_or(0, |old| name.len() + old.as_bytes().len());
+        if retained
+            .saturating_add(name.len())
+            .saturating_add(value.len())
+            > MAX_RAW_HEADERS_BYTES
+        {
+            return Err(Error::LimitExceeded {
+                resource: LimitResource::RawHeaderBytes,
+                limit: MAX_RAW_HEADERS_BYTES,
+                context: crate::error::context!("RawRequest::header", Validate, Some("value")),
+            });
+        }
+        let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| Error::InvalidInput {
+            reason: "invalid raw request header name",
+            issue: crate::InputIssue::Format,
+            context: crate::error::context!("RawRequest::header", Validate, Some("name")),
+        })?;
         if matches!(
             name.as_str(),
             "host"
@@ -118,28 +197,64 @@ impl RawRequest {
                 | "te"
                 | "trailer"
         ) {
-            return Err(Error::InvalidConfiguration {
+            return Err(Error::InvalidInput {
                 reason: "raw requests cannot override connection authentication, host or framing",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!("RawRequest::header", Validate, Some("name")),
             });
         }
-        let mut value = HeaderValue::from_str(value).map_err(|_| Error::InvalidConfiguration {
+        let mut value = HeaderValue::from_str(value).map_err(|_| Error::InvalidInput {
             reason: "invalid raw request header value",
+            issue: crate::InputIssue::Format,
+            context: crate::error::context!("RawRequest::header", Validate, Some("value")),
         })?;
         value.set_sensitive(true);
         self.headers.insert(name, value);
         Ok(self)
     }
     /// Supply an explicit buffered body. No file is opened or streamed implicitly.
-    pub fn body(mut self, bytes: Vec<u8>) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns `LimitExceeded` for a body over 16 MiB.
+    pub fn body(mut self, bytes: Vec<u8>) -> Result<Self> {
+        if bytes.len() > MAX_RAW_BODY_BYTES {
+            return Err(Error::LimitExceeded {
+                resource: LimitResource::RawBodyBytes,
+                limit: MAX_RAW_BODY_BYTES,
+                context: crate::error::context!("RawRequest::body", Validate, Some("bytes")),
+            });
+        }
         self.body = Some(bytes);
-        self
+        Ok(self)
     }
     /// Encode a JSON value and select its JSON content type.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EncodingFailed` if JSON serialization fails or `LimitExceeded` above 16 MiB.
     pub fn json_body(self, value: &serde_json::Value) -> Result<Self> {
-        let bytes = serde_json::to_vec(value).map_err(|_| Error::InvalidConfiguration {
-            reason: "raw JSON body cannot be encoded",
+        let context = || crate::error::context!("RawRequest::json_body", Validate, Some("value"));
+        let mut buffer = crate::internal::validate::BoundedBuffer(Vec::new(), MAX_RAW_BODY_BYTES);
+        serde_json::to_writer(&mut buffer, value).map_err(|source| {
+            if source.is_io() {
+                Error::LimitExceeded {
+                    resource: LimitResource::RawBodyBytes,
+                    limit: MAX_RAW_BODY_BYTES,
+                    context: context(),
+                }
+            } else {
+                Error::EncodingFailed {
+                    source: crate::OpaqueError::new(source, crate::ErrorCategory::LocalSystem),
+                    context: context(),
+                }
+            }
         })?;
-        Ok(self.header("Content-Type", "application/json")?.body(bytes))
+        let mut request = self
+            .header("Content-Type", "application/json")
+            .map_err(|error| super::validation_at(error, context()))?;
+        request.body = Some(buffer.0);
+        Ok(request)
     }
 }
 impl fmt::Debug for RawRequest {

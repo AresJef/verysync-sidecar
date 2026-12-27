@@ -75,7 +75,7 @@ async fn encrypted_existing_transition_is_refused_before_patch_in_both_direction
                     &FolderAdvancedPatch::default().folder_type(desired)
                 )
                 .await,
-            Err(Error::InvalidConfiguration { .. })
+            Err(Error::InvalidInput { .. })
         ));
         assert_eq!(server.finish().await?.len(), 4);
     }
@@ -96,7 +96,7 @@ async fn policy_unknown_values_and_invalid_filters_cannot_be_submitted() -> Test
                 .folders()
                 .update_advanced_configuration(&FolderId::parse("synthetic")?, &patch)
                 .await,
-            Err(Error::InvalidConfiguration { .. })
+            Err(Error::InvalidInput { .. })
         ));
     }
     assert!(ExtendedAttributeRule::new("invalid\npattern", true).is_err());

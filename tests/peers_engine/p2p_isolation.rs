@@ -27,7 +27,7 @@ async fn fresh_core_uses_independent_tunnel_address_and_only_owned_loopback_list
     let mut instance = ManagedInstance::start(options(&root.join("state"))?).await?;
     let response = instance
         .client()
-        .raw_request(&RawRequest::new(
+        .raw_request(RawRequest::new(
             RawMethod::Get,
             ["rest", "config"],
             RequestEffect::ReadOnly,
@@ -65,7 +65,7 @@ async fn fresh_core_uses_independent_tunnel_address_and_only_owned_loopback_list
     let response = instance
         .client()
         .raw_request(
-            &RawRequest::new(
+            RawRequest::new(
                 RawMethod::Patch,
                 ["rest", "config", "options"],
                 RequestEffect::MayModify,
@@ -77,7 +77,9 @@ async fn fresh_core_uses_independent_tunnel_address_and_only_owned_loopback_list
     instance
         .restart(
             None,
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?
         .transition
@@ -85,7 +87,7 @@ async fn fresh_core_uses_independent_tunnel_address_and_only_owned_loopback_list
     assert_eq!(instance.client().instance().device_id, identity);
     let response = instance
         .client()
-        .raw_request(&RawRequest::new(
+        .raw_request(RawRequest::new(
             RawMethod::Get,
             ["rest", "config"],
             RequestEffect::ReadOnly,

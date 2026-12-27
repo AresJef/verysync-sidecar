@@ -110,7 +110,7 @@ async fn invalid_default_archive_and_policy_inputs_do_not_send_requests() -> Tes
                 cleanup_interval_seconds: 3600
             })
             .await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert!(matches!(
         client
@@ -119,7 +119,7 @@ async fn invalid_default_archive_and_policy_inputs_do_not_send_requests() -> Tes
                 TargetPath::remote(PathStyle::Unix, "/wrong-target-syntax")?
             ))
             .await,
-        Err(Error::InvalidPath { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert_eq!(server.finish().await?.len(), 2);
     Ok(())

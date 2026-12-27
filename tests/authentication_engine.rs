@@ -25,10 +25,10 @@ use verysync_sidecar::{
     admin::GuiSession, admin::LdapPatch, admin::LdapTransport, admin::OfficialAccountCredentials,
     admin::OfficialAccountState, devices::CreateDeviceOptions, devices::DevicePatch,
     folders::CreateFolderOptions, folders::FolderPatch, folders::FolderScanPatch,
-    folders::FolderState, folders::SelectiveAction, folders::SelectiveScope, folders::ShareKey,
+    folders::FolderScope, folders::FolderState, folders::SelectiveAction, folders::ShareKey,
     local_api::LocalApiClient, local_api::LocalApiConnectOptions, local_api::LocalApiExitAction,
     local_api::LocalApiHistoryFilter, raw::RawMethod, raw::RawRequest, raw::RequestEffect,
-    sync::EventFilter, sync::EventKind, sync::EventOptions, sync::ListPage, *,
+    sync::EventFilter, sync::EventKind, sync::EventStreamPolicy, sync::ListPage, *,
 };
 
 #[tokio::test]
@@ -49,23 +49,39 @@ async fn native_local_api_explicit_startup_and_no_gui_key_reads_preserve_owned_s
     drop(listener);
     let endpoint = ManagementEndpoint::http(&format!("http://{address}/"))?;
     let program = options(&state)?.program().clone();
-    let selected = ManagedOptions::new(program, &state, endpoint.clone())?
-        .startup_timeout(Duration::from_secs(25))?;
-    let mut disabled = ManagedInstance::start(selected.clone().local_api_enabled(false)?).await?;
+    let selected = |local_api| -> verysync_sidecar::Result<ManagedOptions> {
+        Ok(ManagedOptions::new(
+            program.clone(),
+            verysync_sidecar::LocalAbsolutePath::parse(&state).unwrap(),
+            verysync_sidecar::managed::ManagedBindTarget::LoopbackHttp {
+                endpoint: verysync_sidecar::managed::LoopbackEndpoint::new(endpoint.clone())
+                    .unwrap(),
+                local_api,
+            },
+        )?
+        .startup_timeout(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(25)).unwrap()))
+    };
+    let mut disabled = ManagedInstance::start(selected(
+        verysync_sidecar::managed::HttpLocalApiPolicy::Disable,
+    )?)
+    .await?;
     let identity = disabled.client().instance().device_id.clone();
     let denied = LocalApiClient::connect(LocalApiConnectOptions::new(endpoint.clone())?)
         .await
         .unwrap_err();
-    assert!(matches!(denied, Error::Http { response } if response.status() == 404));
+    assert!(matches!(denied, Error::Http { response, .. } if response.status() == 404));
     let exit = disabled
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(15),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(!exit.forced && exit.tree_stopped && exit.state_released);
     drop(disabled);
-    let mut enabled = ManagedInstance::start(selected.local_api_enabled(true)?).await?;
+    let mut enabled = ManagedInstance::start(selected(
+        verysync_sidecar::managed::HttpLocalApiPolicy::Enable,
+    )?)
+    .await?;
     let local = LocalApiClient::connect(
         LocalApiConnectOptions::new(endpoint)?.expected_device_id(identity.clone()),
     )
@@ -73,7 +89,7 @@ async fn native_local_api_explicit_startup_and_no_gui_key_reads_preserve_owned_s
     assert_eq!(local.version().await?.version, BASELINE_ENGINE_VERSION);
     assert_eq!(local.system_status().await?.device_id, identity);
     let folders = local
-        .raw(RawRequest::new(
+        .raw_request(RawRequest::new(
             RawMethod::Get,
             ["config", "folders"],
             RequestEffect::ReadOnly,
@@ -92,12 +108,17 @@ async fn native_local_api_explicit_startup_and_no_gui_key_reads_preserve_owned_s
         .client()
         .folders()
         .create(
-            &CreateFolderOptions::new(folder_id.clone(), TargetPath::local(&folder_path))
-                .label("isolated-localapi"),
+            &CreateFolderOptions::new(
+                folder_id.clone(),
+                TargetPath::local(
+                    verysync_sidecar::LocalAbsolutePath::parse(&folder_path).unwrap(),
+                ),
+            )
+            .label("isolated-localapi"),
         )
         .await?;
     let raw = local
-        .raw(RawRequest::new(
+        .raw_request(RawRequest::new(
             RawMethod::Get,
             ["config", "folders"],
             RequestEffect::ReadOnly,
@@ -126,10 +147,7 @@ async fn native_local_api_explicit_startup_and_no_gui_key_reads_preserve_owned_s
     let history = local
         .folder_history(
             ListPage::new(1, 100)?,
-            &LocalApiHistoryFilter {
-                folder: Some(folder_id.clone()),
-                ..Default::default()
-            },
+            &LocalApiHistoryFilter::new(None, Some(folder_id.clone()), None, None, None)?,
         )
         .await?;
     assert!(history.total >= 0);
@@ -178,7 +196,9 @@ async fn native_local_api_explicit_startup_and_no_gui_key_reads_preserve_owned_s
     let template = enabled.client().admin().folder_defaults().await?;
     let new_options = CreateFolderOptions::new(
         FolderId::parse("localapi-not-created")?,
-        TargetPath::local(root.join("not-created")),
+        TargetPath::local(
+            verysync_sidecar::LocalAbsolutePath::parse(root.join("not-created")).unwrap(),
+        ),
     )
     .paused(true);
     for error in [
@@ -191,9 +211,18 @@ async fn native_local_api_explicit_startup_and_no_gui_key_reads_preserve_owned_s
             .update_folder(&folder_id, &FolderPatch::default().label("not-applied"))
             .await
             .unwrap_err(),
-        local.replace_folder_configuration(&full).await.unwrap_err(),
         local
-            .replace_folder_configurations(std::slice::from_ref(&full))
+            .replace_folder_configuration(
+                &verysync_sidecar::folders::FolderReplacement::from_snapshot(&full)?,
+            )
+            .await
+            .unwrap_err(),
+        local
+            .replace_folder_configurations(&verysync_sidecar::folders::FolderReplacements::new(
+                vec![verysync_sidecar::folders::FolderReplacement::from_snapshot(
+                    &full,
+                )?],
+            )?)
             .await
             .unwrap_err(),
         local
@@ -206,13 +235,14 @@ async fn native_local_api_explicit_startup_and_no_gui_key_reads_preserve_owned_s
     assert!(!root.join("not-created").exists());
     for error in [
         local
-            .subscribe_index_events(EventOptions::default())
+            .subscribe_index_events(EventStreamPolicy::default(), None)
             .await
             .unwrap_err(),
         local
             .subscribe_filtered_index_events(
-                EventFilter::new([EventKind::Unknown("LocalIndexUpdated".to_owned())])?,
-                EventOptions::default(),
+                EventFilter::from_set([EventKind::Unknown("LocalIndexUpdated".to_owned())])?,
+                EventStreamPolicy::default(),
+                None,
             )
             .await
             .unwrap_err(),
@@ -228,9 +258,7 @@ async fn native_local_api_explicit_startup_and_no_gui_key_reads_preserve_owned_s
     assert!(projected.path.local_path().is_none());
     assert!(!projected.extra.contains_key("label"));
     assert!(matches!(
-        local
-            .browse_folder(&folder_id, &SelectiveScope::FolderRoot)
-            .await,
+        local.browse_folder(&folder_id, &FolderScope::Root).await,
         Err(Error::LicenseRequired { code: 3001, .. })
     ));
     assert!(matches!(
@@ -239,11 +267,7 @@ async fn native_local_api_explicit_startup_and_no_gui_key_reads_preserve_owned_s
     ));
     assert!(matches!(
         local
-            .request_selection(
-                &folder_id,
-                &SelectiveScope::FolderRoot,
-                SelectiveAction::Select
-            )
+            .request_selection(&folder_id, &FolderScope::Root, SelectiveAction::Select)
             .await,
         Err(Error::LicenseRequired { code: 3001, .. })
     ));
@@ -263,7 +287,9 @@ async fn native_local_api_explicit_startup_and_no_gui_key_reads_preserve_owned_s
     enabled
         .restart(
             None,
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?
         .transition
@@ -282,7 +308,7 @@ async fn native_local_api_explicit_startup_and_no_gui_key_reads_preserve_owned_s
     std::fs::create_dir(&subdirectory)?;
     let payload = b"new sample indexed through explicit Local-API scan";
     std::fs::write(subdirectory.join("after.txt"), payload)?;
-    let relative = TargetPath::local(std::path::Path::new("nested").join("after.txt"));
+    let relative = TargetPath::remote(verysync_sidecar::PathStyle::Unix, "nested/after.txt")?;
     let before_scan = enabled
         .client()
         .sync()
@@ -293,11 +319,16 @@ async fn native_local_api_explicit_startup_and_no_gui_key_reads_preserve_owned_s
             info.local.name.is_empty(),
             "new sample was already indexed before explicit scan"
         ),
-        Err(Error::Http { response }) if response.status() == 404 => {}
+        Err(Error::Http { response, .. }) if response.status() == 404 => {}
         Err(error) => return Err(error.into()),
     }
     let scan = local
-        .request_scan(&folder_id, &SelectiveScope::Path(relative.clone()))
+        .request_scan(
+            &folder_id,
+            &FolderScope::Subpath(verysync_sidecar::RelativeSubpath::parse(
+                "nested/after.txt",
+            )?),
+        )
         .await?;
     assert_eq!(scan.response.status(), 200);
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -314,9 +345,7 @@ async fn native_local_api_explicit_startup_and_no_gui_key_reads_preserve_owned_s
         }
     })
     .await??;
-    local
-        .request_scan(&folder_id, &SelectiveScope::FolderRoot)
-        .await?;
+    local.request_scan(&folder_id, &FolderScope::Root).await?;
     assert_eq!(std::fs::read(subdirectory.join("after.txt"))?, payload);
     let temporary = folder_path.join(".verysync");
     std::fs::create_dir_all(temporary.join("owned.sess"))?;
@@ -341,7 +370,9 @@ async fn native_local_api_explicit_startup_and_no_gui_key_reads_preserve_owned_s
     enabled
         .restart(
             None,
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?
         .transition
@@ -437,10 +468,16 @@ async fn native_tunnel_permissions_negative_probe_and_restart_preserve_owned_dat
     drop(listener);
     let b_options = ManagedOptions::new(
         b_default.program().clone(),
-        b_default.state_directory(),
-        ManagementEndpoint::http(&format!("http://{b_addr}/"))?,
+        verysync_sidecar::LocalAbsolutePath::parse(b_default.state_directory()).unwrap(),
+        verysync_sidecar::managed::ManagedBindTarget::LoopbackHttp {
+            endpoint: verysync_sidecar::managed::LoopbackEndpoint::new(ManagementEndpoint::http(
+                &format!("http://{b_addr}/"),
+            )?)
+            .unwrap(),
+            local_api: verysync_sidecar::managed::HttpLocalApiPolicy::Preserve,
+        },
     )?
-    .startup_timeout(Duration::from_secs(25))?;
+    .startup_timeout(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(25)).unwrap());
     let mut b = ManagedInstance::start(b_options).await?;
     // One explicit active dialer avoids competing private connection epochs.
     // Both authorization assertions require actual peer connections first.
@@ -456,9 +493,11 @@ async fn native_tunnel_permissions_negative_probe_and_restart_preserve_owned_dat
             verysync_sidecar::admin::PreferenceChange::DeviceDefaults(
                 &DevicePatch::default()
                     .allow_tunnel(false)
-                    .remote_gui_port(b_addr.port())?,
+                    .remote_gui_port(verysync_sidecar::NonZeroPort::new(b_addr.port()).unwrap()),
             ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?;
 
@@ -478,7 +517,9 @@ async fn native_tunnel_permissions_negative_probe_and_restart_preserve_owned_dat
         let patch = if *peer == bid {
             patch
         } else {
-            patch.allow_tunnel(false).remote_gui_port(b_addr.port())?
+            patch
+                .allow_tunnel(false)
+                .remote_gui_port(verysync_sidecar::NonZeroPort::new(b_addr.port()).unwrap())
         };
         assert!(
             client
@@ -566,7 +607,7 @@ async fn native_tunnel_permissions_negative_probe_and_restart_preserve_owned_dat
     for core in [&mut b, &mut a] {
         let exit = core
             .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(30),
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
             ))
             .await
             .and_then(crate::lifecycle::confirmed_exit)?;
@@ -681,7 +722,7 @@ async fn official_account_empty_logout_and_upstream_failure_preserve_gui_and_ide
         .err()
         .ok_or("native upstream rejection expected")?;
     assert!(!format!("{error:?} {credentials:?}").contains("synthetic-never-real-password"));
-    let Error::OfficialAccountRejected { code, response } = error else {
+    let Error::OfficialAccountRejected { code, response, .. } = error else {
         return Err("native official account rejection category differs".into());
     };
     assert_eq!(code, 5000);
@@ -782,7 +823,9 @@ async fn gui_preferences_reload_preserve_credentials_and_control_actual_metrics_
             verysync_sidecar::admin::PreferenceChange::Gui(
                 &GuiPreferencesPatch::default().metrics_without_auth(true),
             ),
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(10)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+            ),
         )
         .await?;
     assert!(matches!(enabled.original, Ok(Some(_))));
@@ -824,7 +867,9 @@ async fn gui_preferences_reload_preserve_credentials_and_control_actual_metrics_
                     .session_cookie_duration_seconds(600)
                     .session_cookie_path("/"),
             ),
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(10)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+            ),
         )
         .await?;
     assert!(matches!(changed.original, Ok(Some(_))));
@@ -903,7 +948,7 @@ async fn native_ldap_search_filter_requires_a_matching_directory_entry() -> Test
     let identity = core.client().instance().device_id.clone();
     let login = GuiLoginOptions::new(core.client().endpoint().clone(), peer.credentials.clone())
         .expected_device_id(identity.clone())
-        .request_timeout(Duration::from_secs(3))?;
+        .request_timeout(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap());
     crate::preferences::assert_completed(
         &core
             .client()
@@ -911,19 +956,28 @@ async fn native_ldap_search_filter_requires_a_matching_directory_entry() -> Test
             .change_preferences(
                 verysync_sidecar::admin::PreferenceChange::Ldap(
                     &LdapPatch::default()
-                        .address(peer.address.clone())
+                        .address(
+                            verysync_sidecar::admin::HostPort::parse(&peer.address.clone())
+                                .unwrap(),
+                        )
                         .bind_dn("uid=%s,dc=example,dc=test")
                         .transport(LdapTransport::Plain)
                         .insecure_skip_verify(false)
                         .search_base_dn("dc=example,dc=test")
                         .search_filter("(uid=%s)"),
                 ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                ),
             )
             .await?,
     );
-    core.set_gui_auth_mode(&GuiAuthMode::Ldap, Duration::from_secs(10))
-        .await?;
+    core.set_gui_auth_mode(
+        &GuiAuthMode::Ldap,
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+    )
+    .await?;
     let session = GuiSession::login(login.clone()).await?;
     assert_eq!(session.system_status().await?.device_id, identity);
     assert!(session.logout().await?.session_rejected);
@@ -933,20 +987,29 @@ async fn native_ldap_search_filter_requires_a_matching_directory_entry() -> Test
             .search_filter("(uid=%s)")
             .search_base_dn("dc=missing,dc=test"),
     ] {
-        core.set_gui_auth_mode(&GuiAuthMode::Static, Duration::from_secs(10))
-            .await?;
+        core.set_gui_auth_mode(
+            &GuiAuthMode::Static,
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+        )
+        .await?;
         crate::preferences::assert_completed(
             &core
                 .client()
                 .admin()
                 .change_preferences(
                     verysync_sidecar::admin::PreferenceChange::Ldap(&patch),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap(),
+                    ),
                 )
                 .await?,
         );
-        core.set_gui_auth_mode(&GuiAuthMode::Ldap, Duration::from_secs(10))
-            .await?;
+        core.set_gui_auth_mode(
+            &GuiAuthMode::Ldap,
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+        )
+        .await?;
         assert_login_denied(
             GuiSession::login(login.clone())
                 .await
@@ -990,8 +1053,8 @@ async fn native_ldap_starttls_upgrades_before_sending_bind_credentials() -> Test
 
 fn assert_login_denied(result: Result<GuiSession>) {
     assert!(
-        matches!(&result,Err(Error::AccessDenied{response}) if response.status()==403)
-            || matches!(&result, Err(Error::Authentication { status: 401 }))
+        matches!(&result,Err(Error::AccessDenied { response, .. }) if response.status()==403)
+            || matches!(&result, Err(Error::Authentication { status: 401, .. }))
     );
 }
 
@@ -1008,7 +1071,7 @@ async fn ldap_encrypted_authentication(
     let identity = core.client().instance().device_id.clone();
     let login = GuiLoginOptions::new(core.client().endpoint().clone(), peer.credentials.clone())
         .expected_device_id(identity.clone())
-        .request_timeout(Duration::from_secs(3))?;
+        .request_timeout(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap());
     crate::preferences::assert_completed(
         &core
             .client()
@@ -1016,19 +1079,28 @@ async fn ldap_encrypted_authentication(
             .change_preferences(
                 verysync_sidecar::admin::PreferenceChange::Ldap(
                     &LdapPatch::default()
-                        .address(peer.address.clone())
+                        .address(
+                            verysync_sidecar::admin::HostPort::parse(&peer.address.clone())
+                                .unwrap(),
+                        )
                         .bind_dn("uid=%s,dc=example,dc=test")
                         .transport(transport)
                         .insecure_skip_verify(false)
-                        .search_base_dn("")
-                        .search_filter(""),
+                        .clear_search_base_dn()
+                        .clear_search_filter(),
                 ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                ),
             )
             .await?,
     );
-    core.set_gui_auth_mode(&GuiAuthMode::Ldap, Duration::from_secs(10))
-        .await?;
+    core.set_gui_auth_mode(
+        &GuiAuthMode::Ldap,
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+    )
+    .await?;
     assert_login_denied(
         GuiSession::login(login.clone())
             .await
@@ -1039,8 +1111,11 @@ async fn ldap_encrypted_authentication(
         .iter()
         .any(|r| r["operation"] == "tlsHandshakeRejected"));
     assert!(!strict.iter().any(|r| r["operation"] == "bindRequest"));
-    core.set_gui_auth_mode(&GuiAuthMode::Static, Duration::from_secs(10))
-        .await?;
+    core.set_gui_auth_mode(
+        &GuiAuthMode::Static,
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+    )
+    .await?;
     crate::preferences::assert_completed(
         &core
             .client()
@@ -1049,12 +1124,18 @@ async fn ldap_encrypted_authentication(
                 verysync_sidecar::admin::PreferenceChange::Ldap(
                     &LdapPatch::default().insecure_skip_verify(true),
                 ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                ),
             )
             .await?,
     );
-    core.set_gui_auth_mode(&GuiAuthMode::Ldap, Duration::from_secs(10))
-        .await?;
+    core.set_gui_auth_mode(
+        &GuiAuthMode::Ldap,
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+    )
+    .await?;
     let session = GuiSession::login(login).await?;
     assert_eq!(session.system_status().await?.device_id, identity);
     assert_login_denied(
@@ -1064,7 +1145,9 @@ async fn ldap_encrypted_authentication(
                 GuiCredentials::new("ldap-test-user", "deliberately-wrong-password")?,
             )
             .expected_device_id(identity.clone())
-            .request_timeout(Duration::from_secs(3))?,
+            .request_timeout(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap(),
+            ),
         )
         .await
         .map_err(verysync_sidecar::Error::from),
@@ -1115,14 +1198,18 @@ async fn native_ldap_bind_and_authentication_failure_preserve_api_management() -
         .change_preferences(
             verysync_sidecar::admin::PreferenceChange::Ldap(
                 &LdapPatch::default()
-                    .address(peer.address.clone())
+                    .address(
+                        verysync_sidecar::admin::HostPort::parse(&peer.address.clone()).unwrap(),
+                    )
                     .bind_dn("uid=%s,dc=example,dc=test")
                     .transport(LdapTransport::Plain)
                     .insecure_skip_verify(false)
-                    .search_base_dn("")
-                    .search_filter(""),
+                    .clear_search_base_dn()
+                    .clear_search_filter(),
             ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?;
 
@@ -1135,12 +1222,15 @@ async fn native_ldap_bind_and_authentication_failure_preserve_api_management() -
     assert_eq!(configured_settings.transport, LdapTransport::Plain);
     assert!(!configured_settings.insecure_skip_verify);
     let mode = core
-        .set_gui_auth_mode(&GuiAuthMode::Ldap, Duration::from_secs(10))
+        .set_gui_auth_mode(
+            &GuiAuthMode::Ldap,
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+        )
         .await?;
     assert!(mode.requested_mode_matches);
     let login = GuiLoginOptions::new(endpoint.clone(), peer.credentials.clone())
         .expected_device_id(identity.clone())
-        .request_timeout(Duration::from_secs(3))?;
+        .request_timeout(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap());
     let session = GuiSession::login(login).await?;
     assert_eq!(session.system_status().await?.device_id, identity);
     for credentials in [
@@ -1150,13 +1240,15 @@ async fn native_ldap_bind_and_authentication_failure_preserve_api_management() -
         let denied = GuiSession::login(
             GuiLoginOptions::new(endpoint.clone(), credentials)
                 .expected_device_id(identity.clone())
-                .request_timeout(Duration::from_secs(3))?,
+                .request_timeout(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap(),
+                ),
         )
         .await
         .map_err(verysync_sidecar::Error::from);
         assert!(
-            matches!(&denied,Err(Error::AccessDenied{response}) if response.status()==403)
-                || matches!(&denied, Err(Error::Authentication { status: 401 }))
+            matches!(&denied,Err(Error::AccessDenied { response, .. }) if response.status()==403)
+                || matches!(&denied, Err(Error::Authentication { status: 401, .. }))
         );
     }
     let observations = peer.observations()?;
@@ -1174,7 +1266,10 @@ async fn native_ldap_bind_and_authentication_failure_preserve_api_management() -
     assert_eq!(core.client().system_status().await?.device_id, identity);
     assert!(session.logout().await?.session_rejected);
     let mode = core
-        .set_gui_auth_mode(&GuiAuthMode::Static, Duration::from_secs(10))
+        .set_gui_auth_mode(
+            &GuiAuthMode::Static,
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+        )
         .await?;
     assert!(mode.requested_mode_matches);
     let exit = crate::lifecycle::shutdown(&mut core).await?;
@@ -1205,7 +1300,10 @@ async fn gui_password_sessions_logout_and_api_key_management_are_independent() -
         .admin()
         .change_gui_credentials(
             &credentials,
-            OperationOptions::new(Duration::from_secs(15)).with_diagnostics(trace.clone()),
+            OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
+            )
+            .with_diagnostics(trace.clone()),
         )
         .await?;
     let diagnostic = String::from_utf8(trace.snapshot().encode()?)?;
@@ -1265,11 +1363,15 @@ async fn gui_password_sessions_logout_and_api_key_management_are_independent() -
     .await
     .map_err(verysync_sidecar::Error::from);
     assert!(
-        matches!(&wrong,Err(Error::AccessDenied{response}) if response.status()==403)
-            || matches!(&wrong, Err(Error::Authentication { status: 401 }))
+        matches!(&wrong,Err(Error::AccessDenied { response, .. }) if response.status()==403)
+            || matches!(&wrong, Err(Error::Authentication { status: 401, .. }))
     );
     let stale = session.clone();
-    let bounded = || OperationOptions::new(Duration::from_secs(10));
+    let bounded = || {
+        OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+        )
+    };
     let checked = session.logout_and_verify(bounded()).await?;
     assert_eq!(checked.outcome, GuiLogoutOutcome::CookieRejected);
     assert!(checked.write.dispatched && checked.write.response_complete);
@@ -1278,8 +1380,8 @@ async fn gui_password_sessions_logout_and_api_key_management_are_independent() -
     assert!(!no_repeat.write.dispatched);
     let denied = stale.system_status().await;
     assert!(
-        matches!(&denied,Err(Error::AccessDenied{response}) if response.status()==403)
-            || matches!(&denied, Err(Error::Authentication { status: 401 }))
+        matches!(&denied,Err(Error::AccessDenied { response, .. }) if response.status()==403)
+            || matches!(&denied, Err(Error::Authentication { status: 401, .. }))
     );
     assert_eq!(second.system_status().await?.device_id, identity);
     assert_eq!(core.client().system_status().await?.device_id, identity);
@@ -1323,7 +1425,14 @@ async fn key_rotation_reauthenticates_owner_retains_files_and_rejects_old_key() 
         .gui_authentication()
         .await?
         .api_key()?;
-    let new_key = ApiKey::generate()?;
+    let mut random = [0u8; 32];
+    getrandom::fill(&mut random).map_err(|_| "fixture entropy unavailable")?;
+    let new_key = verysync_sidecar::admin::ReplacementApiKey::parse(
+        &random
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>(),
+    )?;
     let data = root.join("synthetic-data");
     std::fs::create_dir(&data)?;
     let sentinel = data.join("retained.txt");
@@ -1331,10 +1440,19 @@ async fn key_rotation_reauthenticates_owner_retains_files_and_rejects_old_key() 
     let folder = FolderId::parse("synthetic-authentication")?;
     core.client()
         .folders()
-        .create(&CreateFolderOptions::new(folder.clone(), TargetPath::local(data)).paused(true))
+        .create(
+            &CreateFolderOptions::new(
+                folder.clone(),
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(data).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     let rotated = core
-        .rotate_api_key(new_key.clone(), Duration::from_secs(10))
+        .rotate_api_key(
+            new_key.clone(),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+        )
         .await?;
     assert!(rotated.requested_key_matches && rotated.previous_key_rejected);
     assert_eq!(rotated.client.system_status().await?.device_id, identity);
@@ -1354,8 +1472,8 @@ async fn key_rotation_reauthenticates_owner_retains_files_and_rejects_old_key() 
         .reconnect_with_api_key(old_key.clone())
         .await;
     assert!(
-        matches!(&denied, Err(Error::AccessDenied { response }) if response.status() == 403)
-            || matches!(&denied, Err(Error::Authentication { status: 401 }))
+        matches!(&denied, Err(Error::AccessDenied { response, .. }) if response.status() == 403)
+            || matches!(&denied, Err(Error::Authentication { status: 401, .. }))
     );
     let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
@@ -1365,13 +1483,13 @@ async fn key_rotation_reauthenticates_owner_retains_files_and_rejects_old_key() 
     assert!(core
         .client()
         .admin()
-        .reconnect_with_api_key(new_key.clone())
+        .reconnect_with_api_key(new_key.clone().into())
         .await
         .is_ok());
     let denied = old_client.admin().reconnect_with_api_key(old_key).await;
     assert!(
-        matches!(&denied, Err(Error::AccessDenied { response }) if response.status() == 403)
-            || matches!(&denied, Err(Error::Authentication { status: 401 }))
+        matches!(&denied, Err(Error::AccessDenied { response, .. }) if response.status() == 403)
+            || matches!(&denied, Err(Error::Authentication { status: 401, .. }))
     );
     assert_eq!(
         other.client().system_status().await?.device_id,
@@ -1394,13 +1512,23 @@ async fn key_rotation_reauthenticates_owner_retains_files_and_rejects_old_key() 
     // A separately borrowed client can rotate; the owner explicitly adopts the
     // supplied new key before using its own subsequent lifecycle operations.
     let borrowed = core.client().clone();
-    let next_key = ApiKey::generate()?;
+    let mut random = [0u8; 32];
+    getrandom::fill(&mut random).map_err(|_| "fixture entropy unavailable")?;
+    let next_key = verysync_sidecar::admin::ReplacementApiKey::parse(
+        &random
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>(),
+    )?;
     let rotation = borrowed
         .admin()
-        .rotate_api_key(next_key.clone(), Duration::from_secs(10))
+        .rotate_management_api_key(
+            next_key.clone(),
+            verysync_sidecar::NonZeroTimeout::from_secs(10)?,
+        )
         .await?;
     assert!(rotation.requested_key_matches && rotation.previous_key_rejected);
-    core.reconnect_with_api_key(next_key).await?;
+    core.reconnect_with_api_key(next_key.into()).await?;
     assert_eq!(core.client().system_status().await?.device_id, identity);
     assert!(
         core.client()

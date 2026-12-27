@@ -10,10 +10,11 @@ use std::{
     time::Duration,
 };
 use verysync_sidecar::{
+    managed::LocalArchiveOptions,
     managed::StateBackupOptions,
     releases::{official_programs, PinnedProgramSpec},
-    DownloadOptions, LocalProgram, ManagedInstance, ManagedOptions, ManagementEndpoint,
-    OfficialProgram, OperationOptions, PinnedVersion, VersionPolicy,
+    LocalProgram, ManagedInstance, ManagedOptions, ManagementEndpoint, OfficialProgram,
+    OperationOptions, PinnedVersion, VersionPolicy,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -107,7 +108,9 @@ fn read_sentinel(path: &Path) -> Result<Vec<u8>> {
 
 async fn stop(owner: &mut ManagedInstance) -> Result<()> {
     let exit = owner
-        .shutdown(OperationOptions::new(Duration::from_secs(30)))
+        .shutdown(OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30))?,
+        ))
         .await?
         .original?;
     if exit.code != Some(0) || exit.forced || !exit.tree_stopped || !exit.state_released {
@@ -166,19 +169,27 @@ async fn main() -> Result<()> {
     }
     // The manifest constructor checks the filename and format-specific suffix.
     let filename = name.replace(baseline, version.as_str());
-    let asset = OfficialProgram::from_pinned_manifest(PinnedProgramSpec {
-        version: version.as_str().into(),
-        target: template.target(),
-        url: format!("https://mirror.invalid/{filename}").parse()?,
-        archive_bytes: text(size)?.parse()?,
-        archive_sha256: text(archive_hash)?.into(),
-        binary_sha256: Some(text(binary_hash)?.into()),
-        format: template.archive_format(),
-        executable_name: template.executable_name().into(),
-    })?;
+    let asset = OfficialProgram::from_pinned_manifest(
+        PinnedProgramSpec::new(
+            version.clone(),
+            template.target(),
+            verysync_sidecar::releases::DownloadSourceUrl::parse(&format!(
+                "https://mirror.invalid/{filename}"
+            ))?,
+            text(size)?.parse()?,
+            text(archive_hash)?.into(),
+            template.archive_format(),
+            template.executable_name().into(),
+        )
+        .with_binary_sha256(text(binary_hash)?.into()),
+    )?;
     let digest = asset.binary_sha256().ok_or("Missing executable pin")?;
-    let download = DownloadOptions::from_local_archive(asset, archive, next)?;
-    let backup = StateBackupOptions::new(backup)?;
+    let download = LocalArchiveOptions::new(
+        asset,
+        verysync_sidecar::LocalAbsolutePath::parse(archive)?,
+        verysync_sidecar::LocalAbsolutePath::parse(next)?,
+    )?;
+    let backup = StateBackupOptions::new(verysync_sidecar::LocalAbsolutePath::parse(backup)?)?;
     let sentinel = PathBuf::from(sentinel);
     let next = Path::new(next);
     let current = Path::new(current);
@@ -193,14 +204,27 @@ async fn main() -> Result<()> {
     {
         return Err("Use an absolute sentinel path and a separate new executable.".into());
     }
-    let mut program = LocalProgram::new(current)?;
+    let mut program = LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(current)?);
     if apply {
         let mut hasher = Sha256::new();
-        std::io::copy(&mut open_regular(current)?, &mut hasher)?;
+        const MAX_PROGRAM_BYTES: u64 = 256 * 1024 * 1024;
+        let mut file = open_regular(current)?.take(MAX_PROGRAM_BYTES + 1);
+        if std::io::copy(&mut file, &mut hasher)? > MAX_PROGRAM_BYTES {
+            return Err("The current executable exceeds the 256 MiB upgrade limit.".into());
+        }
         program = program.expected_sha256(hasher.finalize().into());
     }
-    let settings = ManagedOptions::new(program, state, ManagementEndpoint::http(text(endpoint)?)?)?
-        .version_policy(VersionPolicy::AllowUnverified);
+    let settings = ManagedOptions::new(
+        program,
+        verysync_sidecar::LocalAbsolutePath::parse(state)?,
+        verysync_sidecar::managed::ManagedBindTarget::LoopbackHttp {
+            endpoint: verysync_sidecar::managed::LoopbackEndpoint::new(ManagementEndpoint::http(
+                text(endpoint)?,
+            )?)?,
+            local_api: verysync_sidecar::managed::HttpLocalApiPolicy::Preserve,
+        },
+    )?
+    .version_policy(VersionPolicy::AllowUnverified);
     println!("Plan for {target} {}. Verify local archive and executable pins, stop the owned process normally, back up state, restart and check identity and sentinel.",version.as_str());
     if !apply {
         println!("Dry run complete. No files changed and no engine contacted.");
@@ -221,7 +245,9 @@ async fn main() -> Result<()> {
     let report = owner
         .restart(
             Some(prepared.program().clone()),
-            OperationOptions::new(Duration::from_secs(60)),
+            OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(
+                60,
+            ))?),
         )
         .await?;
     if let Some(error) = report.startup_error {

@@ -18,7 +18,7 @@ use verysync_sidecar::{local_api::LocalApiClient, local_api::LocalApiConnectOpti
 let endpoint = ManagementEndpoint::http("http://127.0.0.1:12345/")?;
 let local = LocalApiClient::connect(LocalApiConnectOptions::new(endpoint)?).await?;
 let status = local.system_status().await?;
-println!("{}", status.device_id);
+println!("{}", status.device_id.as_str());
 # Ok(())
 # }
 ```
@@ -32,7 +32,7 @@ key, reuse a GUI login session or automatically retry a request.
 
 `version()` and `system_status()` return typed snapshots. Absent metrics remain
 `None`, distinct from a reported zero. Unknown fields remain explicitly available
-and are omitted from ordinary debug output. `raw()` encodes structured components
+and are omitted from ordinary debug output. `raw_request(request)` encodes structured components
 beneath `rest/localapi/` on the selected endpoint, preserving any proxy prefix.
 Components exclude that fixed prefix. Raw status, headers and body are preserved;
 HTTP success alone does not establish a native operation's effect or entitlement.
@@ -48,7 +48,7 @@ Unmodeled fields, including share material, remain private explicit `extra` data
 device settings or a live connection report. Private peer names are omitted from
 ordinary debug output. Returned target paths are never treated as local paths.
 
-`request_scan(folder, scope)` accepts a folder root or a strictly relative path
+`request_scan(folder, scope)` uses `FolderScope` and accepts a folder root or a strictly relative path
 in the target's syntax. It checks the configured folder and pause setting, sends
 one POST and requires the fixed native `ok: scanning` acknowledgement. It does
 not retry or claim correlated scan completion. Changed/malformed acknowledgements
@@ -114,9 +114,11 @@ template, retaining its other native fields. Template origin/version and sharing
 material remain the caller's explicit responsibility.
 
 `update_folder()` sends only selected label/pause fields.
-`replace_folder_configuration()` sends the caller's complete snapshot.
-`replace_folder_configurations()` explicitly replaces the entire collection and
-can remove omitted IDs. The latter reads full items in the observed projection
+`replace_folder_configuration()` takes a validated `FolderReplacement`.
+`replace_folder_configurations(replacements)` with `FolderReplacements` explicitly replaces the entire collection and
+can remove omitted IDs. `FolderReplacements::new` rejects an empty list.
+Use `FolderReplacements::clear_all()` only to remove every registration.
+The replacement operation reads full items in the observed projection
 order; matching flags compare exact IDs and complete per-ID bodies. A successful
 acknowledgement with different native readback remains a mismatch.
 `remove_folder_keep_files()` sends a single configuration DELETE without file
@@ -169,8 +171,8 @@ verify required file effects independently. The local native case observed both
 a matching file and a matching directory removed, with ordinary bytes retained.
 It does not sweep other folders, retry removal or automatically request a scan.
 
-`subscribe_index_events(options)` and
-`subscribe_filtered_index_events(filter, options)` use the native licensed
+`subscribe_index_events(policy, cursor)` and
+`subscribe_filtered_index_events(filter, policy, cursor)` use the native licensed
 Local-API event buffer and the existing bounded event-stream behavior: consumed
 cursors, backpressure, explicit gaps, finite read recovery and explicit close.
 `EventSource::LocalIndex` binds each cursor to this source and its canonical
@@ -181,7 +183,7 @@ promise durable history or gap-free replay. Local free-instance default and
 filtered subscription attempts both returned native license code3001. Licensed
 positive index events and final current-source platform coverage remain pending.
 
-For a library-owned instance, `ManagedOptions::local_api_enabled(true)` explicitly
+For a library-owned instance, `HttpLocalApiPolicy::Enable` on `ManagedBindTarget::LoopbackHttp` explicitly
 sets the native startup flag. It requires an HTTP(S) management endpoint and
 grants no commercial entitlement. The default preserves Local-API settings.
 Only known library-generated `appconf.yaml` forms may be replaced, including the

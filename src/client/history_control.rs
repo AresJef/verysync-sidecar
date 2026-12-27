@@ -5,7 +5,7 @@ use crate::{
     AuditHistoryUpdate, OperationOptions, OperationPhase,
 };
 use crate::{
-    DirectoryVersionOrder, VersionArchiveLocation, VersionedDirectory, VersioningChangeReport,
+    DirectoryVersionOrder, FolderScope, VersionArchiveLocation, VersioningChangeReport,
     VersioningTarget,
 };
 use crate::{
@@ -15,6 +15,7 @@ use crate::{
     TargetPath, VerifiedRestoreReport, VerifiedRestoreSelection,
 };
 use reqwest::Method;
+use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Duration,
@@ -22,7 +23,11 @@ use std::{
 use tokio::time::Instant;
 
 fn restore_precondition(reason: &'static str) -> Error {
-    Error::ArchiveRestorePrecondition { reason }
+    Error::PreconditionFailed {
+        reason,
+        condition: crate::Precondition::ArchiveRestore,
+        context: crate::error::context!("FilesClient::folder_version_inventory", Preflight),
+    }
 }
 
 fn decode_audit_reset(operation: &'static str, status: u16, bytes: Vec<u8>) -> Result<()> {
@@ -36,7 +41,10 @@ fn decode_audit_reset(operation: &'static str, status: u16, bytes: Vec<u8>) -> R
             true,
             Error::InvalidResponse {
                 operation,
-                response: ResponseDiagnostic::new(status, bytes.clone()),
+                response: Some(ResponseDiagnostic::new(status, &bytes)),
+                issue: crate::ResponseIssue::Decode,
+                source: None,
+                context: crate::error::context!("FilesClient::folder_version_inventory", Receive),
             },
         )
     })?;
@@ -47,6 +55,7 @@ fn decode_audit_reset(operation: &'static str, status: u16, bytes: Vec<u8>) -> R
             Error::Api {
                 operation,
                 response: ResponseDiagnostic::new(status, bytes),
+                context: crate::error::context!("FilesClient::folder_version_inventory", Receive),
             },
         ));
     }
@@ -90,7 +99,10 @@ impl Client {
         // controller wall time or rewrite the native token submitted in POST.
         let status = self.system_status().await?;
         if generation.is_some() && status.start_time.as_deref() != generation {
-            return Err(Error::ConfigurationChanged);
+            return Err(Error::StateChanged {
+                kind: crate::ChangeKind::Configuration,
+                context: crate::error::context!("FilesClient::folder_version_inventory", Observe),
+            });
         }
         let now = archive_second(
             status
@@ -108,12 +120,14 @@ impl Client {
     async fn directory_restore_inventory(
         &self,
         folder: &FolderId,
-        scope: &VersionedDirectory,
+        scope: &FolderScope,
     ) -> Result<(i64, BTreeSet<Vec<String>>)> {
         let style = self.folder_path_style()?;
         let selected = match scope {
-            VersionedDirectory::FolderRoot => Vec::new(),
-            VersionedDirectory::Path(path) => archive_components(path.to_protocol()?, style)?,
+            FolderScope::Root => Vec::new(),
+            FolderScope::Subpath(path) => {
+                archive_components(crate::selective::logical_target_path(path, style)?, style)?
+            }
         };
         let mut stack = vec![(None, Vec::<String>::new())];
         let mut seen = BTreeSet::from([Vec::<String>::new()]);
@@ -151,7 +165,10 @@ impl Client {
                     if !seen.insert(components.clone()) {
                         return Err(restore_precondition("archive browse repeated a directory"));
                     }
-                    stack.push((Some(TargetPath::remote(style, name)?), components));
+                    stack.push((
+                        Some(crate::RelativeSubpath::parse(&components.join("/"))?),
+                        components,
+                    ));
                 } else {
                     if components == selected {
                         return Err(restore_precondition(
@@ -200,14 +217,20 @@ impl Client {
             || !same_resource(base, &self.local_file_manager_base(&current.path).await?)
             || self.system_status().await?.start_time.as_deref() != Some(generation)
         {
-            return Err(Error::ConfigurationChanged);
+            return Err(Error::StateChanged {
+                kind: crate::ChangeKind::Configuration,
+                context: crate::error::context!("FilesClient::folder_version_inventory", Observe),
+            });
         }
         Ok(())
     }
 
     async fn read_audit_history_for_reset(&self) -> Result<AuditHistoryPage> {
         const PAGE_SIZE: u16 = 20;
-        let page = self.files().audit_history(1, PAGE_SIZE).await?;
+        let page = self
+            .files()
+            .audit_history(crate::ListPage::new(1, PAGE_SIZE)?)
+            .await?;
         let count = page.records.as_ref().map_or(0, Vec::len) as u64;
         if page
             .error
@@ -215,8 +238,15 @@ impl Client {
             .is_some_and(|reason| !reason.is_empty())
             || count != page.total.min(u64::from(PAGE_SIZE))
         {
-            return Err(Error::InvalidConfiguration {
-                reason: "the selected audit history page did not account for the reported records",
+            return Err(Error::InvalidResponse {
+                operation: "check audit history record count",
+                response: None,
+                source: None,
+                issue: crate::ResponseIssue::Shape,
+                context: crate::error::context!(
+                    "FilesClient::reset_audit_history_and_verify",
+                    Receive
+                ),
             });
         }
         Ok(page)
@@ -254,6 +284,7 @@ impl Client {
         expected: FolderVersioningConfiguration,
         operation: &'static str,
     ) -> Result<FolderVersioningUpdate> {
+        expected.validate_for_target(self.folder_path_style()?)?;
         let url = self.connection.folder_url(folder)?;
         self.connection
             .request_bytes(
@@ -281,19 +312,27 @@ impl crate::files::FilesClient<'_> {
     /// native errors. Empty maps are valid; null/malformed maps are errors.
     /// Existing response/deadline bounds apply. No recursive requests, restore,
     /// scan, timestamp rewriting or controller filesystem access occurs.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Transport` or `Timeout` if the request fails, `Http` for an unsuccessful HTTP
+    /// response or `InvalidResponse` if the reply cannot be decoded.
     pub async fn folder_version_inventory(self, folder: &FolderId) -> Result<FolderVersionHistory> {
-        self.0.system_status().await?;
-        self.0.folders().get(folder).await?;
-        let records: std::collections::BTreeMap<String, Vec<crate::ArchivedFileVersion>> = self
-            .0
-            .connection
-            .get_json_with_query(
-                "read whole folder version inventory",
-                "rest/folder/versions",
-                &[("folder", folder.as_str())],
-            )
-            .await?;
-        Ok(FolderVersionHistory(records))
+        crate::error::at_entry!("FilesClient::folder_version_inventory", async move {
+            self.0.system_status().await?;
+            self.0.folders().get(folder).await?;
+            let records: std::collections::BTreeMap<String, Vec<crate::ArchivedFileVersion>> = self
+                .0
+                .connection
+                .get_json_with_query(
+                    "read whole folder version inventory",
+                    "rest/folder/versions",
+                    &[("folder", folder.as_str())],
+                )
+                .await?;
+            Ok(FolderVersionHistory(records))
+        })
+        .await
     }
 
     /// Request the native directory version restore planner for one explicit
@@ -313,36 +352,75 @@ impl crate::files::FilesClient<'_> {
     /// entries/records, 64 KiB and 30 seconds of inventory work. All observed
     /// archive records must precede the fresh target clock; no controller clock,
     /// implicit waiting, partial inventory or unsafe fallback is used.
+    ///
+    /// # Errors
+    ///
+    /// Returns `FolderPaused` for a paused folder or `PreconditionFailed` for an unsafe restore.
+    /// Preflight failures and explicit access refusals can return directly. If dispatch leaves the
+    /// outcome uncertain, keep [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// and check the affected state before retrying.
     pub async fn restore_directory_versions(
         self,
         folder: &FolderId,
-        scope: &VersionedDirectory,
+        scope: &FolderScope,
         order: DirectoryVersionOrder,
     ) -> Result<FileVersionRestoreReport> {
-        let body = directory_restore_body(self.0.folder_path_style()?, scope, order)?;
-        let operation = "restore archived directory versions";
-        let _guard = self.0.connection.mutation_lock.lock().await;
-        self.0.system_status().await?;
-        if self.0.folders().get(folder).await?.paused {
-            return Err(Error::FolderPaused { id: folder.clone() });
-        }
-        let (latest, _) = tokio::time::timeout(
-            Duration::from_secs(30),
-            self.0.directory_restore_inventory(folder, scope),
-        )
+        crate::error::at_entry!("FilesClient::restore_directory_versions", async move {
+            crate::folders::validate_write_id(
+                folder,
+                crate::error::context!(
+                    "FilesClient::restore_directory_versions",
+                    Validate,
+                    Some("folder")
+                ),
+            )?;
+            let body = directory_restore_body(self.0.folder_path_style()?, scope, order).map_err(
+                |error| {
+                    crate::core::validation_at(
+                        error,
+                        crate::error::context!(
+                            "FilesClient::restore_directory_versions",
+                            Validate,
+                            Some("scope")
+                        ),
+                    )
+                },
+            )?;
+            let operation = "restore archived directory versions";
+            let _guard = self.0.connection.mutation_lock.lock().await;
+            self.0.system_status().await?;
+            if self.0.folders().get(folder).await?.paused {
+                return Err(Error::FolderPaused {
+                    id: folder.clone(),
+                    context: crate::error::context!(
+                        "FilesClient::restore_directory_versions",
+                        Preflight
+                    ),
+                });
+            }
+            let (latest, _) = tokio::time::timeout(
+                Duration::from_secs(30),
+                self.0.directory_restore_inventory(folder, scope),
+            )
+            .await
+            .map_err(|_| Error::Timeout {
+                operation,
+                source: None,
+                context: crate::error::context!("FilesClient::restore_directory_versions", Receive),
+            })??;
+            self.0.require_past_archive_second(latest, None).await?;
+            let url = self.0.connection.management_url(
+                "rest/folder/versions/restore",
+                &[("folder", folder.as_str())],
+            )?;
+            let (status, bytes) = self
+                .0
+                .connection
+                .request_bytes(operation, reqwest::Method::POST, url, Some(&body), true)
+                .await?;
+            decode_restore_reply(operation, status, bytes)
+        })
         .await
-        .map_err(|_| Error::Timeout { operation })??;
-        self.0.require_past_archive_second(latest, None).await?;
-        let url = self.0.connection.management_url(
-            "rest/folder/versions/restore",
-            &[("folder", folder.as_str())],
-        )?;
-        let (status, bytes) = self
-            .0
-            .connection
-            .request_bytes(operation, reqwest::Method::POST, url, Some(&body), true)
-            .await?;
-        decode_restore_reply(operation, status, bytes)
     }
 
     /// Restore an exact historical selection once and verify the bytes on the
@@ -351,279 +429,344 @@ impl crate::files::FilesClient<'_> {
     /// This can overwrite current files. Keep separate copies and coordinate
     /// other writers and peers. A known-good current selection needs no write.
     /// After an uncertain reply the SDK only reads the same instance and paths.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
+    /// original result and subsequent evidence.
+    /// Distinguish preflight failures and explicit refusals from a reported
+    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
     pub async fn restore_versions_and_verify(
         self,
         folder: &FolderId,
         selection: VerifiedRestoreSelection<'_>,
         options: OperationOptions,
     ) -> Result<VerifiedRestoreReport> {
-        const WRITE: &str = "restore the selected historical files";
-        const CHECK: &str = "verify the selected restored files";
-        let style = self.0.folder_path_style()?;
-        let (route, body, expected, files, directory) = match selection {
-            VerifiedRestoreSelection::Files { versions, expected } => {
-                let (body, latest) = file_restore_body(style, versions)?;
-                let files = versions
-                    .iter()
-                    .map(|item| archive_components(item.path.to_protocol()?, style))
-                    .collect::<Result<BTreeSet<_>>>()?;
-                (
-                    "rest/folder/versions",
-                    body,
-                    expected,
-                    Some((latest, files)),
-                    None,
+        crate::error::at_entry!("FilesClient::restore_versions_and_verify", async move {
+            crate::folders::validate_write_id(
+                folder,
+                crate::error::context!(
+                    "FilesClient::restore_versions_and_verify",
+                    Validate,
+                    Some("folder")
+                ),
+            )?;
+            const WRITE: &str = "restore the selected historical files";
+            const CHECK: &str = "verify the selected restored files";
+            let style = self.0.folder_path_style()?;
+            let at_selection = || {
+                crate::error::context!(
+                    "FilesClient::restore_versions_and_verify",
+                    Validate,
+                    Some("selection")
                 )
-            }
-            VerifiedRestoreSelection::Directory {
-                scope,
-                order,
-                expected,
-            } => {
-                let body = directory_restore_body(style, scope, order)?;
-                (
-                    "rest/folder/versions/restore",
-                    body,
-                    expected,
-                    None,
-                    Some(scope),
-                )
-            }
-        };
-        if !(1..=1024).contains(&expected.len()) {
-            return Err(restore_precondition(
-                "restore verification needs 1 through 1024 explicit checksums",
-            ));
-        }
-        let mut names = BTreeSet::new();
-        let mut total = 0usize;
-        let mut paths = Vec::with_capacity(expected.len());
-        for file in expected {
-            let path = crate::scans::validate_subpath(&file.path, style)?;
-            total = total.saturating_add(path.len());
-            let components = archive_components(path, style)?;
-            if total > 65536 || !names.insert(components.clone()) {
-                return Err(restore_precondition(
-                    "restore verification paths must be unique and bounded",
-                ));
-            }
-            paths.push(components);
-        }
-        let url = self
-            .0
-            .connection
-            .management_url(route, &[("folder", folder.as_str())])?;
-        let context = options.start()?;
-        let mut write = Default::default();
-        let mut guard = None;
-        let mut chosen = None;
-        let mut observations = Vec::new();
-        let attempted = context
-            .dispatch_write(self.0, &mut guard, WRITE, async {
-                let generation =
-                    self.0
-                        .system_status()
-                        .await?
-                        .into_generation()
-                        .ok_or_else(|| {
-                            restore_precondition(
-                                "the selected instance did not report its start time",
-                            )
-                        })?;
-                let config = self.0.folders().get(folder).await?;
-                if config.paused {
-                    return Err(Error::FolderPaused { id: folder.clone() });
-                }
-                let (latest, inventory) = if let Some(scope) = directory {
-                    tokio::time::timeout(
-                        Duration::from_secs(30),
-                        self.0.directory_restore_inventory(folder, scope),
+            };
+            let invalid_selection = |error| crate::core::validation_at(error, at_selection());
+            let (route, body, expected, files, directory) = match selection {
+                VerifiedRestoreSelection::Files { versions, expected } => {
+                    let (body, latest) =
+                        file_restore_body(style, versions).map_err(invalid_selection)?;
+                    let files = versions
+                        .iter()
+                        .map(|item| archive_components(item.path.as_str(), style))
+                        .collect::<Result<BTreeSet<_>>>()?;
+                    (
+                        "rest/folder/versions",
+                        body,
+                        expected,
+                        Some((latest, files)),
+                        None,
                     )
-                    .await
-                    .map_err(|_| Error::Timeout { operation: WRITE })??
-                } else {
-                    files.ok_or_else(|| restore_precondition("restore scope was not selected"))?
-                };
-                if inventory != names {
-                    return Err(restore_precondition(
-                        "expected checksums do not cover exactly the selected historical files",
+                }
+                VerifiedRestoreSelection::Directory {
+                    scope,
+                    order,
+                    expected,
+                } => {
+                    let body =
+                        directory_restore_body(style, scope, order).map_err(invalid_selection)?;
+                    (
+                        "rest/folder/versions/restore",
+                        body,
+                        expected,
+                        None,
+                        Some(scope),
+                    )
+                }
+            };
+            check_restore_count(expected.len(), at_selection())?;
+            let mut names = BTreeSet::new();
+            let mut total = 0usize;
+            let mut paths = Vec::with_capacity(expected.len());
+            for file in expected {
+                let path = crate::selective::logical_target_path(&file.path, style)
+                    .map_err(invalid_selection)?;
+                total = total.saturating_add(path.len());
+                let components = archive_components(path, style)?;
+                check_restore_bytes(total, at_selection())?;
+                if !names.insert(components.clone()) {
+                    return Err(Error::invalid_input(
+                        "restore verification paths must be unique",
+                        at_selection(),
                     ));
                 }
-                let base = self.0.local_file_manager_base(&config.path).await?;
-                let resources = paths
-                    .iter()
-                    .map(|components| {
-                        components
-                            .iter()
-                            .try_fold(base.clone(), |parent, item| parent.child(item))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let mut matched = Vec::with_capacity(resources.len());
-                for (path, file) in resources.iter().zip(expected) {
-                    let current = self.resource_file_state(path).await?;
-                    if current == ResourceFileState::OtherKind {
+                paths.push(components);
+            }
+            let url = self
+                .0
+                .connection
+                .management_url(route, &[("folder", folder.as_str())])?;
+            let context = options.start()?;
+            let mut write = Default::default();
+            let mut guard = None;
+            let mut chosen = None;
+            let mut observations = Vec::new();
+            let attempted = context
+                .dispatch_write(self.0, &mut guard, WRITE, async {
+                    let generation =
+                        self.0
+                            .system_status()
+                            .await?
+                            .into_generation()
+                            .ok_or_else(|| {
+                                restore_precondition(
+                                    "the selected instance did not report its start time",
+                                )
+                            })?;
+                    let config = self.0.folders().get(folder).await?;
+                    if config.paused {
+                        return Err(Error::FolderPaused {
+                            id: folder.clone(),
+                            context: crate::error::context!(
+                                "FilesClient::restore_versions_and_verify",
+                                Preflight
+                            ),
+                        });
+                    }
+                    let (latest, inventory) = if let Some(scope) = directory {
+                        tokio::time::timeout(
+                            Duration::from_secs(30),
+                            self.0.directory_restore_inventory(folder, scope),
+                        )
+                        .await
+                        .map_err(|_| Error::Timeout {
+                            operation: WRITE,
+                            source: None,
+                            context: crate::error::context!(
+                                "FilesClient::restore_versions_and_verify",
+                                Receive
+                            ),
+                        })??
+                    } else {
+                        files
+                            .ok_or_else(|| restore_precondition("restore scope was not selected"))?
+                    };
+                    if inventory != names {
                         return Err(restore_precondition(
-                            "a selected restoration path contains a different resource kind",
+                            "expected checksums do not cover exactly the selected historical files",
                         ));
                     }
-                    matched.push(
-                        current
-                            == (ResourceFileState::Present {
-                                bytes: file.bytes,
-                                sha256: file.sha256,
-                            }),
-                    );
-                }
-                self.0
-                    .verify_restore_scope(folder, &config.path, &base, &generation)
-                    .await?;
-                self.0
-                    .require_past_archive_second(latest, Some(&generation))
-                    .await?;
-                let already = matched.iter().all(|entry| *entry);
-                observations = matched
-                    .into_iter()
-                    .map(|already_matched| RestoreFileObservation {
-                        already_matched,
-                        current_matches: already.then_some(true),
-                        observation_error: None,
-                    })
-                    .collect();
-                if already {
-                    return Ok(None);
-                }
-                if Instant::now() >= context.dispatch_deadline() {
-                    return Err(Error::Timeout { operation: WRITE });
-                }
-                chosen = Some((config.path, base, generation, resources));
-                let request = self
-                    .0
-                    .connection
-                    .authorized_request(Method::POST, url, Some(&body));
-                let reply = self
-                    .0
-                    .connection
-                    .send_workflow_write(WRITE, request, &context, &mut write)
-                    .await?;
-                decode_restore_reply(WRITE, reply.status, reply.body).map(Some)
-            })
-            .await;
-        let original = workflow_write_result(WRITE, write, attempted);
-        let refused = write.response_complete
-            && matches!(
-                original,
-                Err(Error::Authentication { .. } | Error::AccessDenied { .. })
-            );
-        let mut report = VerifiedRestoreReport {
-            write,
-            original,
-            files: observations,
-            observation_error: None,
-        };
-        if let Some((path, base, generation, resources)) =
-            chosen.filter(|_| write.dispatched && !refused)
-        {
-            let observed = context
-                .verify_write(CHECK, async {
-                    self.0
-                        .verify_restore_scope(folder, &path, &base, &generation)
-                        .await?;
-                    let mut observed = Vec::with_capacity(resources.len());
+                    let base = self.0.local_file_manager_base(&config.path).await?;
+                    let resources = paths
+                        .iter()
+                        .map(|components| {
+                            components
+                                .iter()
+                                .try_fold(base.clone(), |parent, item| parent.native_child(item))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let mut matched = Vec::with_capacity(resources.len());
                     for (path, file) in resources.iter().zip(expected) {
-                        observed.push(self.resource_file_state(path).await.map(|current| {
+                        let current = self.resource_file_state(path).await?;
+                        if current == ResourceFileState::OtherKind {
+                            return Err(restore_precondition(
+                                "a selected restoration path contains a different resource kind",
+                            ));
+                        }
+                        matched.push(
                             current
                                 == (ResourceFileState::Present {
                                     bytes: file.bytes,
                                     sha256: file.sha256,
-                                })
-                        }));
+                                }),
+                        );
                     }
                     self.0
-                        .verify_restore_scope(folder, &path, &base, &generation)
+                        .verify_restore_scope(folder, &config.path, &base, &generation)
                         .await?;
-                    Ok(observed)
+                    self.0
+                        .require_past_archive_second(latest, Some(&generation))
+                        .await?;
+                    let already = matched.iter().all(|entry| *entry);
+                    observations = matched
+                        .into_iter()
+                        .map(|already_matched| RestoreFileObservation {
+                            already_matched,
+                            current_matches: already.then_some(true),
+                            observation_error: None,
+                        })
+                        .collect();
+                    if already {
+                        return Ok(None);
+                    }
+                    if Instant::now() >= context.dispatch_deadline() {
+                        return Err(Error::Timeout {
+                            operation: WRITE,
+                            source: None,
+                            context: crate::error::context!(
+                                "FilesClient::restore_versions_and_verify",
+                                Receive
+                            ),
+                        });
+                    }
+                    chosen = Some((config.path, base, generation, resources));
+                    let request =
+                        self.0
+                            .connection
+                            .authorized_request(Method::POST, url, Some(&body));
+                    let reply = self
+                        .0
+                        .connection
+                        .send_workflow_write(WRITE, request, &context, &mut write, Some(&body))
+                        .await?;
+                    decode_restore_reply(WRITE, reply.status, reply.body).map(Some)
                 })
                 .await;
-            match observed {
-                Ok(observed) => {
-                    for (file, state) in report.files.iter_mut().zip(observed) {
-                        match state {
-                            Ok(matched) => file.current_matches = Some(matched),
-                            Err(source) => file.observation_error = Some(source),
+            let original = workflow_write_result(WRITE, write, attempted);
+            let refused = write.response_complete
+                && matches!(
+                    original,
+                    Err(Error::Authentication { .. } | Error::AccessDenied { .. })
+                );
+            let mut report = VerifiedRestoreReport {
+                write,
+                original,
+                files: observations,
+                observation_error: None,
+            };
+            if let Some((path, base, generation, resources)) =
+                chosen.filter(|_| write.dispatched && !refused)
+            {
+                let observed = context
+                    .verify_write(CHECK, async {
+                        self.0
+                            .verify_restore_scope(folder, &path, &base, &generation)
+                            .await?;
+                        let mut observed = Vec::with_capacity(resources.len());
+                        for (path, file) in resources.iter().zip(expected) {
+                            observed.push(self.resource_file_state(path).await.map(|current| {
+                                current
+                                    == (ResourceFileState::Present {
+                                        bytes: file.bytes,
+                                        sha256: file.sha256,
+                                    })
+                            }));
+                        }
+                        self.0
+                            .verify_restore_scope(folder, &path, &base, &generation)
+                            .await?;
+                        Ok(observed)
+                    })
+                    .await;
+                match observed {
+                    Ok(observed) => {
+                        for (file, state) in report.files.iter_mut().zip(observed) {
+                            match state {
+                                Ok(matched) => file.current_matches = Some(matched),
+                                Err(source) => file.observation_error = Some(source),
+                            }
                         }
                     }
+                    Err(error) => report.observation_error = Some(error),
                 }
-                Err(error) => report.observation_error = Some(error),
             }
-        }
-        drop(guard);
-        context.phase(OperationPhase::Finished);
-        Ok(report)
+            drop(guard);
+            context.phase(OperationPhase::Finished);
+            Ok(report)
+        })
+        .await
     }
 
     /// Read native audit-log settings, without inferring actual entitlement or
     /// successful recording from an enabled flag alone.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Transport` or `Timeout` if the request fails, `Http` for an unsuccessful HTTP
+    /// response or `InvalidResponse` if the reply cannot be decoded.
     pub async fn audit_history_settings(self) -> Result<AuditHistorySettings> {
-        self.0.system_status().await?;
-        self.0
-            .connection
-            .get_json("read global file audit settings", "rest/config/options")
-            .await
+        crate::error::at_entry!("FilesClient::audit_history_settings", async move {
+            self.0.system_status().await?;
+            self.0
+                .connection
+                .get_json("read global file audit settings", "rest/config/options")
+                .await
+        })
+        .await
     }
 
     /// Attempt explicit audit recording/retention settings once, then read back
     /// actual values. The SDK does not enable a license or bypass Pro checks.
     /// A zero maximum_records explicitly requests unlimited native retention.
+    ///
+    /// # Errors
+    ///
+    /// Preflight failures and explicit access refusals can return directly. If dispatch leaves the
+    /// outcome uncertain, keep [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// and check the affected state before retrying.
     pub async fn set_audit_history_settings(
         self,
-        settings: AuditHistorySettings,
+        policy: crate::AuditHistoryPolicy,
     ) -> Result<AuditHistoryUpdate> {
-        if settings.maximum_records > i32::MAX as u32 {
-            return Err(Error::InvalidConfiguration {
-                reason: "audit retention exceeds the native signed integer bound",
-            });
-        }
-        let operation = "set global file audit settings";
-        let _guard = self.0.connection.mutation_lock.lock().await;
-        self.0.system_status().await?;
-        let url = self
-            .0
-            .connection
-            .management_url("rest/config/options", &[])?;
-        self.0.connection.request_bytes(operation,reqwest::Method::PATCH,url,Some(&serde_json::json!({"folderHistoryEnabled":settings.enabled,"folderHistoryMaxRecords":settings.maximum_records})),true).await?;
-        let configuration: AuditHistorySettings = self
-            .0
-            .connection
-            .get_json(operation, "rest/config/options")
-            .await
-            .map_err(|e| mutation_error(operation, true, e))?;
-        Ok(AuditHistoryUpdate {
-            requested_fields_match: settings == configuration,
-            configuration,
-        })
+        crate::error::at_entry!("FilesClient::set_audit_history_settings", async move {
+            let settings = policy.settings();
+            let operation = "set global file audit settings";
+            let _guard = self.0.connection.mutation_lock.lock().await;
+            self.0.system_status().await?;
+            let url = self
+                .0
+                .connection
+                .management_url("rest/config/options", &[])?;
+            self.0.connection.request_bytes(operation,reqwest::Method::PATCH,url,Some(&serde_json::json!({"folderHistoryEnabled":settings.enabled,"folderHistoryMaxRecords":settings.maximum_records})),true).await?;
+            let configuration: AuditHistorySettings = self
+                .0
+                .connection
+                .get_json(operation, "rest/config/options")
+                .await
+                .map_err(|e| mutation_error(operation, true, e))?;
+            Ok(AuditHistoryUpdate {
+                requested_fields_match: settings == configuration,
+                configuration,
+            })
+        }).await
     }
 
     /// Read one explicit global audit-log page. Page numbers start at one and
     /// requested page sizes are bounded to 1..=1000. There is no automatic
     /// pagination, filtering, licensing inference or controller file access.
-    pub async fn audit_history(self, page: u32, per_page: u16) -> Result<AuditHistoryPage> {
-        if page == 0 || !(1..=1000).contains(&per_page) {
-            return Err(Error::InvalidConfiguration {
-                reason: "audit page must be positive and page size between one and 1000",
-            });
-        }
-        self.0.system_status().await?;
-        self.0
-            .connection
-            .get_json_with_query(
-                "read global file audit page",
-                "rest/history/list",
-                &[
-                    ("page", &page.to_string()),
-                    ("perpage", &per_page.to_string()),
-                ],
-            )
-            .await
+    ///
+    /// # Errors
+    ///
+    /// Returns `Transport` or `Timeout` if the request fails, `Http` for an unsuccessful HTTP
+    /// response or `InvalidResponse` if the reply cannot be decoded.
+    pub async fn audit_history(self, page: crate::ListPage) -> Result<AuditHistoryPage> {
+        crate::error::at_entry!("FilesClient::audit_history", async move {
+            let per_page = page.per_page();
+            let page = page.number();
+            self.0.system_status().await?;
+            self.0
+                .connection
+                .get_json_with_query(
+                    "read global file audit page",
+                    "rest/history/list",
+                    &[
+                        ("page", &page.to_string()),
+                        ("perpage", &per_page.to_string()),
+                    ],
+                )
+                .await
+        })
+        .await
     }
 
     /// Request global audit-log reset once. The native GET modifies data and is
@@ -631,130 +774,164 @@ impl crate::files::FilesClient<'_> {
     /// Ok acknowledges the native error-free response. Verify reported totals
     /// separately; resetting an already empty free-instance log does not prove
     /// licensed recording or removal of real history records.
+    ///
+    /// # Errors
+    ///
+    /// Preflight failures and explicit access refusals can return directly. If dispatch leaves the
+    /// outcome uncertain, keep [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// and check the affected state before retrying.
     pub async fn reset_audit_history(self) -> Result<()> {
-        let operation = "reset global file audit history";
-        let _guard = self.0.connection.mutation_lock.lock().await;
-        self.0.system_status().await?;
-        let url = self
-            .0
-            .connection
-            .management_url("rest/history/reset", &[])?;
-        let (status, bytes) = self
-            .0
-            .connection
-            .request_bytes(operation, reqwest::Method::GET, url, None, true)
-            .await?;
-        decode_audit_reset(operation, status, bytes)
+        crate::error::at_entry!("FilesClient::reset_audit_history", async move {
+            let operation = "reset global file audit history";
+            let _guard = self.0.connection.mutation_lock.lock().await;
+            self.0.system_status().await?;
+            let url = self
+                .0
+                .connection
+                .management_url("rest/history/reset", &[])?;
+            let (status, bytes) = self
+                .0
+                .connection
+                .request_bytes(operation, reqwest::Method::GET, url, None, true)
+                .await?;
+            decode_audit_reset(operation, status, bytes)
+        })
+        .await
     }
 
     /// Clear the selected device's global audit history once and check the
     /// current first page. If it already reports zero records, no reset is
     /// submitted. New records after the request can come from later activity.
     /// History recording and licensed data effects are separate observations.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
+    /// original result and subsequent evidence.
+    /// Distinguish preflight failures and explicit refusals from a reported
+    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
     pub async fn reset_audit_history_and_verify(
         self,
         options: OperationOptions,
     ) -> Result<AuditHistoryResetReport> {
-        const RESET: &str = "reset the selected device's audit history";
-        const READ: &str = "check the current file audit history";
-        use AuditHistoryResetOutcome as Outcome;
-        let context = options.start()?;
-        let mut report = AuditHistoryResetReport {
-            outcome: Outcome::NotSubmitted,
-            write: Default::default(),
-            original: None,
-            before: None,
-            observed: None,
-            observation_error: None,
-        };
-        let dispatch = context.dispatch_deadline();
-        let mut guard = None;
-        let attempt = context
-            .wait(dispatch, RESET, async {
-                context.phase(OperationPhase::Checking);
-                guard = Some(self.0.connection.mutation_lock.lock().await);
-                let before = self.0.read_audit_history_for_reset().await?;
-                let empty = before.total == 0;
-                report.before = Some(before);
-                if empty {
-                    return Ok(false);
-                }
-                self.0.system_status().await?;
-                let url = self
-                    .0
-                    .connection
-                    .management_url("rest/history/reset", &[])?;
-                if tokio::time::Instant::now() >= dispatch {
-                    return Err(Error::Timeout { operation: RESET });
-                }
-                let request = self
-                    .0
-                    .connection
-                    .authorized_request(reqwest::Method::GET, url, None);
-                let response = self
-                    .0
-                    .connection
-                    .send_workflow_write(RESET, request, &context, &mut report.write)
-                    .await?;
-                decode_audit_reset(RESET, response.status, response.body)?;
-                Ok(true)
-            })
-            .await;
-        if matches!(attempt, Ok(false)) {
-            report.outcome = Outcome::AlreadyEmpty;
-        } else {
-            report.original = Some(workflow_write_result(
-                RESET,
-                report.write,
-                attempt.map(|_| ()),
-            ));
-            if report.write.response_complete
-                && matches!(
-                    report.original,
-                    Some(Err(Error::Authentication { .. }
-                        | Error::AccessDenied { .. }
-                        | Error::LicenseRequired { .. }))
-                )
-            {
-                report.outcome = Outcome::Rejected;
-            } else if report.write.dispatched {
-                context.phase(OperationPhase::Verifying);
-                match context
-                    .wait(
-                        context.deadline,
-                        READ,
-                        self.0.read_audit_history_for_reset(),
-                    )
-                    .await
-                {
-                    Ok(current) => {
-                        report.outcome = if current.total == 0 {
-                            Outcome::CurrentHistoryEmpty
-                        } else {
-                            Outcome::CurrentHistoryHasRecords
-                        };
-                        report.observed = Some(current);
+        crate::error::at_entry!("FilesClient::reset_audit_history_and_verify", async move {
+            const RESET: &str = "reset the selected device's audit history";
+            const READ: &str = "check the current file audit history";
+            use AuditHistoryResetOutcome as Outcome;
+            let context = options.start()?;
+            let mut report = AuditHistoryResetReport {
+                outcome: Outcome::NotSubmitted,
+                write: Default::default(),
+                original: None,
+                before: None,
+                observed: None,
+                observation_error: None,
+            };
+            let dispatch = context.dispatch_deadline();
+            let mut guard = None;
+            let attempt = context
+                .wait(dispatch, RESET, async {
+                    context.phase(OperationPhase::Checking);
+                    guard = Some(self.0.connection.mutation_lock.lock().await);
+                    let before = self.0.read_audit_history_for_reset().await?;
+                    let empty = before.total == 0;
+                    report.before = Some(before);
+                    if empty {
+                        return Ok(false);
                     }
-                    Err(source) => {
-                        report.outcome = Outcome::Unconfirmed;
-                        report.observation_error = Some(source);
+                    self.0.system_status().await?;
+                    let url = self
+                        .0
+                        .connection
+                        .management_url("rest/history/reset", &[])?;
+                    if tokio::time::Instant::now() >= dispatch {
+                        return Err(Error::Timeout {
+                            operation: RESET,
+                            source: None,
+                            context: crate::error::context!(
+                                "FilesClient::reset_audit_history_and_verify",
+                                Receive
+                            ),
+                        });
+                    }
+                    let request =
+                        self.0
+                            .connection
+                            .authorized_request(reqwest::Method::GET, url, None);
+                    let response = self
+                        .0
+                        .connection
+                        .send_workflow_write(RESET, request, &context, &mut report.write, None)
+                        .await?;
+                    decode_audit_reset(RESET, response.status, response.body)?;
+                    Ok(true)
+                })
+                .await;
+            if matches!(attempt, Ok(false)) {
+                report.outcome = Outcome::AlreadyEmpty;
+            } else {
+                report.original = Some(workflow_write_result(
+                    RESET,
+                    report.write,
+                    attempt.map(|_| ()),
+                ));
+                if report.write.response_complete
+                    && matches!(
+                        report.original,
+                        Some(Err(Error::Authentication { .. }
+                            | Error::AccessDenied { .. }
+                            | Error::LicenseRequired { .. }))
+                    )
+                {
+                    report.outcome = Outcome::Rejected;
+                } else if report.write.dispatched {
+                    context.phase(OperationPhase::Verifying);
+                    match context
+                        .wait(
+                            context.deadline,
+                            READ,
+                            self.0.read_audit_history_for_reset(),
+                        )
+                        .await
+                    {
+                        Ok(current) => {
+                            report.outcome = if current.total == 0 {
+                                Outcome::CurrentHistoryEmpty
+                            } else {
+                                Outcome::CurrentHistoryHasRecords
+                            };
+                            report.observed = Some(current);
+                        }
+                        Err(source) => {
+                            report.outcome = Outcome::Unconfirmed;
+                            report.observation_error = Some(source);
+                        }
                     }
                 }
             }
-        }
-        drop(guard);
-        context.phase(OperationPhase::Finished);
-        Ok(report)
+            drop(guard);
+            context.phase(OperationPhase::Finished);
+            Ok(report)
+        })
+        .await
     }
 
     /// Read the actual versioner policy and archive location. This is not proof
     /// that historical files exist or that a custom backend is usable.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Transport` or `Timeout` if the request fails, `Http` for an unsuccessful HTTP
+    /// response or `InvalidResponse` if the reply cannot be decoded.
     pub async fn folder_versioning(
         self,
         folder: &FolderId,
     ) -> Result<FolderVersioningConfiguration> {
-        self.0.system_status().await?;
-        self.0.read_folder_versioning(folder).await
+        crate::error::at_entry!("FilesClient::folder_versioning", async move {
+            self.0.system_status().await?;
+            self.0.read_folder_versioning(folder).await
+        })
+        .await
     }
 
     /// Change the selected versioner policy or archive location in one request.
@@ -763,6 +940,13 @@ impl crate::files::FilesClient<'_> {
     /// is required. An inventory, when available, is a separate snapshot.
     /// Native retention or external commands can affect future archives. Keep
     /// any earlier archives you need before switching location or policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
+    /// original result and subsequent evidence.
+    /// Distinguish preflight failures and explicit refusals from a reported
+    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
     pub async fn change_versioning_and_verify(
         self,
         target: VersioningTarget<'_>,
@@ -770,139 +954,210 @@ impl crate::files::FilesClient<'_> {
         location: Option<&VersionArchiveLocation>,
         options: OperationOptions,
     ) -> Result<VersioningChangeReport> {
-        const CHANGE: &str = "change the selected versioning configuration";
-        const READ: &str = "verify the selected versioning configuration";
-        if policy.is_none() && location.is_none() {
-            return Err(Error::InvalidConfiguration {
-                reason: "select a versioning policy or archive location",
-            });
-        }
-        if let Some(policy) = policy {
-            policy.validate()?;
-        }
-        let style = self.0.folder_path_style()?;
-        let location = location
-            .map(|location| Ok::<_, Error>((location.protocol(style)?, location.filesystem_type())))
-            .transpose()?;
-        let url = match target {
-            VersioningTarget::Folder(folder) => self.0.connection.folder_url(folder)?,
-            VersioningTarget::FutureFolders => self
-                .0
-                .connection
-                .management_url("rest/config/defaults/folder", &[])?,
-        };
-        let context = options.start()?;
-        let mut guard = None;
-        let mut write = Default::default();
-        let mut selected = None;
-        let mut unchanged = None;
-        let attempted = context
-            .dispatch_write(self.0, &mut guard, CHANGE, async {
-                let generation = self.0.system_status().await?.into_generation().ok_or(
-                    Error::InvalidConfiguration {
-                        reason: "the selected engine did not report its start time",
-                    },
-                )?;
-                let (path, current) = self.0.read_versioning_scope(target).await?;
-                let mut expected = current.clone();
-                if let Some(policy) = policy {
-                    policy.apply(&mut expected)?;
-                }
-                if let Some((archive, backend)) = location {
-                    expected.filesystem_path = archive.to_owned();
-                    expected.filesystem_type = backend.to_owned();
-                }
-                self.0.require_configuration_generation(&generation).await?;
-                let no_change = expected == current;
-                let body = serde_json::json!({"versioning":expected});
-                if no_change {
-                    unchanged = Some(current);
-                    selected = Some((generation, path, expected));
-                    return Ok(None);
-                }
-                if Instant::now() >= context.dispatch_deadline() {
-                    return Err(Error::Timeout { operation: CHANGE });
-                }
-                selected = Some((generation, path, expected));
-                let request = self
-                    .0
-                    .connection
-                    .authorized_request(Method::PATCH, url, Some(&body));
-                let reply = self
-                    .0
-                    .connection
-                    .send_workflow_write(CHANGE, request, &context, &mut write)
-                    .await?;
-                Ok(Some(ResponseDiagnostic::new(reply.status, reply.body)))
-            })
-            .await;
-        let original = workflow_write_result(CHANGE, write, attempted);
-        let refused = write.response_complete
-            && matches!(
-                original,
-                Err(Error::Authentication { .. } | Error::AccessDenied { .. })
-            );
-        let mut report = VersioningChangeReport {
-            write,
-            original,
-            settings_match: unchanged.as_ref().map(|_| true),
-            current: unchanged,
-            observation_error: None,
-            archive: None,
-        };
-        if let Some((generation, path, expected)) = selected.filter(|_| !refused) {
-            context.phase(OperationPhase::Verifying);
-            if write.dispatched {
-                let verified = context
-                    .wait(context.deadline, READ, async {
-                        self.0.require_configuration_generation(&generation).await?;
-                        let (current_path, configuration) =
-                            self.0.read_versioning_scope(target).await?;
-                        if path != current_path {
-                            return Err(Error::ConfigurationChanged);
-                        }
-                        self.0.require_configuration_generation(&generation).await?;
-                        Ok(configuration)
-                    })
-                    .await;
-                match verified {
-                    Ok(configuration) => {
-                        report.settings_match = Some(configuration == expected);
-                        report.current = Some(configuration);
-                    }
-                    Err(error) => report.observation_error = Some(error),
-                }
-            }
+        crate::error::at_entry!("FilesClient::change_versioning_and_verify", async move {
+            const CHANGE: &str = "change the selected versioning configuration";
+            const READ: &str = "verify the selected versioning configuration";
             if let VersioningTarget::Folder(folder) = target {
-                if let Some(current) = report
-                    .current
-                    .as_ref()
-                    .filter(|current| !current.kind.is_empty())
-                {
-                    report.archive = Some(
-                        context
-                            .wait(
-                                context.deadline,
-                                "read the selected archive inventory",
-                                async {
-                                    let archive = self.folder_version_inventory(folder).await?;
-                                    let (current_path, configuration) =
-                                        self.0.read_versioning_scope(target).await?;
-                                    if path != current_path || &configuration != current {
-                                        return Err(Error::ConfigurationChanged);
-                                    }
-                                    self.0.require_configuration_generation(&generation).await?;
-                                    Ok(archive)
-                                },
+                crate::folders::validate_write_id(
+                    folder,
+                    crate::error::context!(
+                        "FilesClient::change_versioning_and_verify",
+                        Validate,
+                        Some("target")
+                    ),
+                )?;
+            }
+            if policy.is_none() && location.is_none() {
+                return Err(Error::InvalidInput {
+                    reason: "select a versioning policy or archive location",
+                    issue: crate::InputIssue::Missing,
+                    context: crate::error::context!(
+                        "FilesClient::change_versioning_and_verify",
+                        Validate,
+                        None
+                    ),
+                });
+            }
+            if let Some(policy) = policy {
+                policy.validate().map_err(|error| {
+                    crate::core::validation_at(
+                        error,
+                        crate::error::context!(
+                            "FilesClient::change_versioning_and_verify",
+                            Validate,
+                            Some("policy")
+                        ),
+                    )
+                })?;
+            }
+            let style = self.0.folder_path_style()?;
+            let location = location
+                .map(|location| {
+                    Ok::<_, Error>((
+                        location.protocol(style).map_err(|error| {
+                            crate::core::validation_at(
+                                error,
+                                crate::error::context!(
+                                    "FilesClient::change_versioning_and_verify",
+                                    Validate,
+                                    Some("location")
+                                ),
                             )
-                            .await,
-                    );
+                        })?,
+                        location.filesystem_type(),
+                    ))
+                })
+                .transpose()?;
+            let url = match target {
+                VersioningTarget::Folder(folder) => self.0.connection.folder_url(folder)?,
+                VersioningTarget::FutureFolders => self
+                    .0
+                    .connection
+                    .management_url("rest/config/defaults/folder", &[])?,
+            };
+            let context = options.start()?;
+            let mut guard = None;
+            let mut write = Default::default();
+            let mut selected = None;
+            let mut unchanged = None;
+            let attempted = context
+                .dispatch_write(self.0, &mut guard, CHANGE, async {
+                    let generation = self.0.system_status().await?.into_generation().ok_or(
+                        Error::InvalidResponse {
+                            issue: crate::ResponseIssue::MissingGeneration,
+                            response: None,
+                            source: None,
+                            operation: "read engine generation",
+                            context: crate::error::context!(
+                                "FilesClient::change_versioning_and_verify",
+                                Receive
+                            ),
+                        },
+                    )?;
+                    let (path, current) = self.0.read_versioning_scope(target).await?;
+                    let mut expected = current.clone();
+                    if let Some(policy) = policy {
+                        policy.apply(&mut expected)?;
+                    }
+                    if let Some((archive, backend)) = location {
+                        expected.filesystem_path = archive.to_owned();
+                        expected.filesystem_type = backend.to_owned();
+                    }
+                    self.0.require_configuration_generation(&generation).await?;
+                    expected.validate_for_target(style)?;
+                    let no_change = expected == current;
+                    let body = serde_json::json!({"versioning":expected});
+                    if no_change {
+                        unchanged = Some(current);
+                        selected = Some((generation, path, expected));
+                        return Ok(None);
+                    }
+                    if Instant::now() >= context.dispatch_deadline() {
+                        return Err(Error::Timeout {
+                            operation: CHANGE,
+                            source: None,
+                            context: crate::error::context!(
+                                "FilesClient::change_versioning_and_verify",
+                                Receive
+                            ),
+                        });
+                    }
+                    selected = Some((generation, path, expected));
+                    let request =
+                        self.0
+                            .connection
+                            .authorized_request(Method::PATCH, url, Some(&body));
+                    let reply = self
+                        .0
+                        .connection
+                        .send_workflow_write(CHANGE, request, &context, &mut write, Some(&body))
+                        .await?;
+                    Ok(Some(crate::ResponseReceipt::new(reply.status, reply.body)))
+                })
+                .await;
+            let original = workflow_write_result(CHANGE, write, attempted);
+            let refused = write.response_complete
+                && matches!(
+                    original,
+                    Err(Error::Authentication { .. } | Error::AccessDenied { .. })
+                );
+            let mut report = VersioningChangeReport {
+                write,
+                original,
+                settings_match: unchanged.as_ref().map(|_| true),
+                current: unchanged,
+                observation_error: None,
+                archive: None,
+            };
+            if let Some((generation, path, expected)) = selected.filter(|_| !refused) {
+                context.phase(OperationPhase::Verifying);
+                if write.dispatched {
+                    let verified = context
+                        .wait(context.deadline, READ, async {
+                            self.0.require_configuration_generation(&generation).await?;
+                            let (current_path, configuration) =
+                                self.0.read_versioning_scope(target).await?;
+                            if path != current_path {
+                                return Err(Error::StateChanged {
+                                    kind: crate::ChangeKind::Configuration,
+                                    context: crate::error::context!(
+                                        "FilesClient::change_versioning_and_verify",
+                                        Observe
+                                    ),
+                                });
+                            }
+                            self.0.require_configuration_generation(&generation).await?;
+                            Ok(configuration)
+                        })
+                        .await;
+                    match verified {
+                        Ok(configuration) => {
+                            report.settings_match = Some(configuration == expected);
+                            report.current = Some(configuration);
+                        }
+                        Err(error) => report.observation_error = Some(error),
+                    }
+                }
+                if let VersioningTarget::Folder(folder) = target {
+                    if let Some(current) = report
+                        .current
+                        .as_ref()
+                        .filter(|current| !current.kind.is_empty())
+                    {
+                        report.archive = Some(
+                            context
+                                .wait(
+                                    context.deadline,
+                                    "read the selected archive inventory",
+                                    async {
+                                        let archive = self.folder_version_inventory(folder).await?;
+                                        let (current_path, configuration) =
+                                            self.0.read_versioning_scope(target).await?;
+                                        if path != current_path || &configuration != current {
+                                            return Err(Error::StateChanged {
+                                                kind: crate::ChangeKind::Configuration,
+                                                context: crate::error::context!(
+                                                    "FilesClient::change_versioning_and_verify",
+                                                    Observe
+                                                ),
+                                            });
+                                        }
+                                        self.0
+                                            .require_configuration_generation(&generation)
+                                            .await?;
+                                        Ok(archive)
+                                    },
+                                )
+                                .await,
+                        );
+                    }
                 }
             }
-        }
-        drop(guard);
-        context.phase(OperationPhase::Finished);
-        Ok(report)
+            drop(guard);
+            context.phase(OperationPhase::Finished);
+            Ok(report)
+        })
+        .await
     }
 
     /// Change only the native policy, preserving the actual archive location
@@ -913,20 +1168,46 @@ impl crate::files::FilesClient<'_> {
     /// actual archival/retention effects.
     /// External explicitly selects a caller-supplied command for execution by
     /// the target core when archiving; it is not run by the controller SDK.
+    ///
+    /// # Errors
+    ///
+    /// Preflight failures and explicit access refusals can return directly. If dispatch leaves the
+    /// outcome uncertain, keep [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// and check the affected state before retrying.
     pub async fn set_folder_versioning(
         self,
         folder: &FolderId,
         policy: FolderVersioningPolicy,
     ) -> Result<FolderVersioningUpdate> {
-        policy.validate()?;
-        let _guard = self.0.connection.mutation_lock.lock().await;
-        self.0.system_status().await?;
-        let mut expected = self.0.read_folder_versioning(folder).await?;
-        policy.apply(&mut expected)?;
-        let operation = "set folder versioning policy";
-        self.0
-            .write_folder_versioning(folder, expected, operation)
-            .await
+        crate::error::at_entry!("FilesClient::set_folder_versioning", async move {
+            crate::folders::validate_write_id(
+                folder,
+                crate::error::context!(
+                    "FilesClient::set_folder_versioning",
+                    Validate,
+                    Some("folder")
+                ),
+            )?;
+            policy.validate().map_err(|error| {
+                crate::core::validation_at(
+                    error,
+                    crate::error::context!(
+                        "FilesClient::set_folder_versioning",
+                        Validate,
+                        Some("policy")
+                    ),
+                )
+            })?;
+            let _guard = self.0.connection.mutation_lock.lock().await;
+            self.0.system_status().await?;
+            let mut expected = self.0.read_folder_versioning(folder).await?;
+            policy.apply(&mut expected)?;
+            let operation = "set folder versioning policy";
+            self.0
+                .write_folder_versioning(folder, expected, operation)
+                .await
+        })
+        .await
     }
 
     /// Select the native archive directory without SDK migration of existing
@@ -948,20 +1229,48 @@ impl crate::files::FilesClient<'_> {
     /// assert!(update.requested_fields_match);
     /// # Ok(()) }
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// Preflight failures and explicit access refusals can return directly. If dispatch leaves the
+    /// outcome uncertain, keep [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// and check the affected state before retrying.
     pub async fn set_version_archive_location(
         self,
         folder: &FolderId,
         location: &VersionArchiveLocation,
     ) -> Result<FolderVersioningUpdate> {
-        let path = location.protocol(self.0.folder_path_style()?)?;
-        let _guard = self.0.connection.mutation_lock.lock().await;
-        self.0.system_status().await?;
-        let mut expected = self.0.read_folder_versioning(folder).await?;
-        expected.filesystem_path = path.to_owned();
-        expected.filesystem_type = location.filesystem_type().to_owned();
-        self.0
-            .write_folder_versioning(folder, expected, "set native version archive location")
-            .await
+        crate::error::at_entry!("FilesClient::set_version_archive_location", async move {
+            crate::folders::validate_write_id(
+                folder,
+                crate::error::context!(
+                    "FilesClient::set_version_archive_location",
+                    Validate,
+                    Some("folder")
+                ),
+            )?;
+            let path = location
+                .protocol(self.0.folder_path_style()?)
+                .map_err(|error| {
+                    crate::core::validation_at(
+                        error,
+                        crate::error::context!(
+                            "FilesClient::set_version_archive_location",
+                            Validate,
+                            Some("location")
+                        ),
+                    )
+                })?;
+            let _guard = self.0.connection.mutation_lock.lock().await;
+            self.0.system_status().await?;
+            let mut expected = self.0.read_folder_versioning(folder).await?;
+            expected.filesystem_path = path.to_owned();
+            expected.filesystem_type = location.filesystem_type().to_owned();
+            self.0
+                .write_folder_versioning(folder, expected, "set native version archive location")
+                .await
+        })
+        .await
     }
 
     /// Browse archived versions at the root (None) or one explicit relative
@@ -969,28 +1278,49 @@ impl crate::files::FilesClient<'_> {
     /// no automatic recursive traversal or controller filesystem access. A
     /// native null denotes an observed empty prefix listing. Prefix browsing
     /// lists descendants; a file used as prefix can therefore return no entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Transport` or `Timeout` if the request fails, `Http` for an unsuccessful HTTP
+    /// response or `InvalidResponse` if the reply cannot be decoded.
     pub async fn folder_versions(
         self,
         folder: &FolderId,
-        prefix: Option<&TargetPath>,
+        prefix: Option<&crate::RelativeSubpath>,
     ) -> Result<FolderVersionHistory> {
-        let prefix = prefix
-            .map(|p| crate::scans::validate_subpath(p, self.0.folder_path_style()?))
-            .transpose()?;
-        self.0.system_status().await?;
-        self.0.folders().get(folder).await?;
-        let mut query = vec![("folder", folder.as_str())];
-        if let Some(prefix) = prefix {
-            query.push(("prefix", prefix));
-        }
-        self.0
-            .connection
-            .get_json_with_query(
-                "browse folder versions",
-                "rest/folder/versions/browse",
-                &query,
-            )
-            .await
+        crate::error::at_entry!("FilesClient::folder_versions", async move {
+            let prefix = prefix
+                .map(|p| {
+                    crate::selective::logical_target_path(p, self.0.folder_path_style()?).map_err(
+                        |error| {
+                            crate::core::validation_at(
+                                error,
+                                crate::error::context!(
+                                    "FilesClient::folder_versions",
+                                    Validate,
+                                    Some("prefix")
+                                ),
+                            )
+                        },
+                    )
+                })
+                .transpose()?;
+            self.0.system_status().await?;
+            self.0.folders().get(folder).await?;
+            let mut query = vec![("folder", folder.as_str())];
+            if let Some(prefix) = prefix {
+                query.push(("prefix", prefix));
+            }
+            self.0
+                .connection
+                .get_json_with_query(
+                    "browse folder versions",
+                    "rest/folder/versions/browse",
+                    &query,
+                )
+                .await
+        })
+        .await
     }
 
     /// Restore 1..=1024 exact file versions through the verified native map
@@ -1006,91 +1336,152 @@ impl crate::files::FilesClient<'_> {
     /// copies and coordinate archive generations before destructive restoration.
     /// Selected RFC3339 timestamps must precede the target's fresh reported
     /// whole second. Missing/unknown clocks and same-second/future selections
-    /// return ArchiveRestorePrecondition before POST, without an implicit wait.
+    /// return `PreconditionFailed` before POST, without an implicit wait.
+    ///
+    /// # Errors
+    ///
+    /// Returns `FolderPaused` for a paused folder or `PreconditionFailed` for an unsafe restore.
+    /// Preflight failures and explicit access refusals can return directly. If dispatch leaves the
+    /// outcome uncertain, keep [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// and check the affected state before retrying.
     pub async fn restore_file_versions(
         self,
         folder: &FolderId,
         items: &[FileVersionRestore],
     ) -> Result<FileVersionRestoreReport> {
-        let (body, latest) = file_restore_body(self.0.folder_path_style()?, items)?;
-        let operation = "restore explicit file versions";
-        let _guard = self.0.connection.mutation_lock.lock().await;
-        self.0.system_status().await?;
-        let config = self.0.folders().get(folder).await?;
-        if config.paused {
-            return Err(Error::FolderPaused { id: folder.clone() });
-        }
-        self.0.require_past_archive_second(latest, None).await?;
-        let url = self
-            .0
-            .connection
-            .management_url("rest/folder/versions", &[("folder", folder.as_str())])?;
-        let (status, bytes) = self
-            .0
-            .connection
-            .request_bytes(operation, reqwest::Method::POST, url, Some(&body), true)
-            .await?;
-        decode_restore_reply(operation, status, bytes)
+        crate::error::at_entry!("FilesClient::restore_file_versions", async move {
+            crate::folders::validate_write_id(
+                folder,
+                crate::error::context!(
+                    "FilesClient::restore_file_versions",
+                    Validate,
+                    Some("folder")
+                ),
+            )?;
+            let (body, latest) = file_restore_body(self.0.folder_path_style()?, items)?;
+            let operation = "restore explicit file versions";
+            let _guard = self.0.connection.mutation_lock.lock().await;
+            self.0.system_status().await?;
+            let config = self.0.folders().get(folder).await?;
+            if config.paused {
+                return Err(Error::FolderPaused {
+                    id: folder.clone(),
+                    context: crate::error::context!(
+                        "FilesClient::restore_file_versions",
+                        Preflight
+                    ),
+                });
+            }
+            self.0.require_past_archive_second(latest, None).await?;
+            let url = self
+                .0
+                .connection
+                .management_url("rest/folder/versions", &[("folder", folder.as_str())])?;
+            let (status, bytes) = self
+                .0
+                .connection
+                .request_bytes(operation, reqwest::Method::POST, url, Some(&body), true)
+                .await?;
+            decode_restore_reply(operation, status, bytes)
+        })
+        .await
     }
 }
 
 fn versioner_from_folder(config: &crate::FolderConfig) -> Result<FolderVersioningConfiguration> {
+    let invalid = |source| Error::InvalidResponse {
+        operation: "decode folder versioning configuration",
+        response: None,
+        issue: crate::ResponseIssue::Decode,
+        source,
+        context: crate::ErrorContext::request("read folder versioning", crate::ErrorStage::Receive),
+    };
     let value = config
         .extra
         .get("versioning")
-        .cloned()
-        .ok_or(Error::InvalidConfiguration {
-            reason: "native folder versioning configuration is absent",
-        })?;
-    serde_json::from_value(value).map_err(|_| Error::InvalidConfiguration {
-        reason: "native folder versioning configuration has an unknown schema",
+        .ok_or_else(|| invalid(None))?;
+    FolderVersioningConfiguration::deserialize(value).map_err(|source| {
+        invalid(Some(crate::OpaqueError::new(
+            source,
+            crate::ErrorCategory::Transport,
+        )))
     })
+}
+
+fn check_restore_count(count: usize, context: crate::ErrorContext) -> Result<()> {
+    if count > 1024 {
+        return Err(Error::LimitExceeded {
+            resource: crate::LimitResource::InputItems,
+            limit: 1024,
+            context,
+        });
+    }
+    if count == 0 {
+        return Err(Error::invalid_input(
+            "restore requires at least one file",
+            context,
+        ));
+    }
+    Ok(())
+}
+
+fn check_restore_bytes(bytes: usize, context: crate::ErrorContext) -> Result<()> {
+    if bytes > 65536 {
+        return Err(Error::LimitExceeded {
+            resource: crate::LimitResource::InputBytes,
+            limit: 65536,
+            context,
+        });
+    }
+    Ok(())
 }
 
 fn file_restore_body(
     style: crate::PathStyle,
     items: &[FileVersionRestore],
 ) -> Result<(serde_json::Value, i64)> {
-    if !(1..=1024).contains(&items.len()) {
-        return Err(Error::InvalidConfiguration {
-            reason: "restore requires between one and 1024 explicit file versions",
-        });
-    }
+    let at_items = || {
+        crate::error::context!(
+            "FilesClient::restore_file_versions",
+            Validate,
+            Some("items")
+        )
+    };
+    check_restore_count(items.len(), at_items())?;
     let mut selected = BTreeMap::new();
     let mut latest = i64::MIN;
     let mut bytes = 0usize;
     for item in items {
-        latest = latest.max(archive_second(&item.version_time)?);
-        let path = crate::scans::validate_subpath(&item.path, style)?;
+        latest = latest.max(archive_second(&item.version_time).map_err(|_| {
+            Error::invalid_input("archive timestamp is not supported RFC3339", at_items())
+        })?);
+        let path = crate::selective::logical_target_path(&item.path, style)
+            .map_err(|error| crate::core::validation_at(error, at_items()))?;
         bytes = bytes
             .saturating_add(path.len())
             .saturating_add(item.version_time.len());
-        if selected.insert(path, item.version_time.as_str()).is_some() || bytes > 65536 {
-            return Err(Error::InvalidConfiguration {
-                reason: "restore paths must be unique within a 64 KiB logical selection bound",
-            });
+        check_restore_bytes(bytes, at_items())?;
+        if selected.insert(path, item.version_time.as_str()).is_some() {
+            return Err(Error::invalid_input(
+                "restore paths must be unique",
+                at_items(),
+            ));
         }
     }
-    let body = serde_json::to_value(selected).map_err(|_| Error::InvalidConfiguration {
-        reason: "restore selection cannot be encoded",
+    let body = serde_json::to_value(selected).map_err(|source| crate::Error::EncodingFailed {
+        source: crate::OpaqueError::new(source, crate::ErrorCategory::LocalSystem),
+        context: at_items(),
     })?;
     Ok((body, latest))
 }
 
 fn directory_restore_body(
     style: crate::PathStyle,
-    scope: &VersionedDirectory,
+    scope: &FolderScope,
     order: DirectoryVersionOrder,
 ) -> Result<serde_json::Value> {
-    let path = match scope {
-        VersionedDirectory::FolderRoot => ".",
-        VersionedDirectory::Path(path) => crate::scans::validate_subpath(path, style)?,
-    };
-    if path.len() > 65536 {
-        return Err(Error::InvalidConfiguration {
-            reason: "directory version selection exceeds 64 KiB",
-        });
-    }
+    scope.protocol(style)?;
+    let path = scope.version_directory();
     let action = match order {
         DirectoryVersionOrder::Newest => "latest",
         DirectoryVersionOrder::Oldest => "oldest",
@@ -1109,7 +1500,10 @@ fn decode_restore_reply(
             true,
             Error::InvalidResponse {
                 operation,
-                response: ResponseDiagnostic::new(status, bytes),
+                response: Some(ResponseDiagnostic::new(status, bytes)),
+                issue: crate::ResponseIssue::Decode,
+                source: None,
+                context: crate::error::context!("FilesClient::restore_file_versions", Receive),
             },
         )
     })
@@ -1134,4 +1528,29 @@ mod timestamp_contracts {
             assert!(archive_second(value).is_err());
         }
     }
+}
+
+#[test]
+fn directory_restore_uses_dot_root_and_exact_logical_names() -> Result<()> {
+    let order = DirectoryVersionOrder::Newest;
+    let style = crate::PathStyle::Unix;
+    let root = FolderScope::Root;
+    assert_eq!(root.protocol(style)?, "");
+    assert!(root.exact().is_err());
+    assert_eq!(
+        directory_restore_body(style, &root, order)?["items"][0]["path"],
+        "."
+    );
+    let path = crate::RelativeSubpath::parse(r"dir/a\b")?;
+    let expected = crate::RestoreFileExpectation::new(path.clone(), 0, [3; 32]);
+    assert_eq!(expected.path, path);
+    assert_eq!(expected.bytes, 0);
+    assert_eq!(expected.sha256, [3; 32]);
+    let selected = FolderScope::Subpath(path);
+    assert_eq!(
+        directory_restore_body(style, &selected, order)?["items"][0]["path"],
+        r"dir/a\b"
+    );
+    assert!(directory_restore_body(crate::PathStyle::Windows, &selected, order).is_err());
+    Ok(())
 }

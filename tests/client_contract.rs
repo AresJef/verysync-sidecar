@@ -84,7 +84,7 @@ fn connection_without_a_tokio_runtime_returns_an_error() -> Result<(), Box<dyn s
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(matches!(
         std::future::Future::poll(future.as_mut(), &mut context),
-        std::task::Poll::Ready(Err(Error::InvalidConfiguration { .. }))
+        std::task::Poll::Ready(Err(Error::RuntimeUnavailable { .. }))
     ));
     Ok(())
 }
@@ -98,9 +98,9 @@ fn raw_request_requires_structured_paths_and_protects_connection_headers(
         ["rest", "system", "version"],
         RequestEffect::ReadOnly,
     )?
-    .query("folder", "synthetic /?#%")
+    .query("folder", "synthetic /?#%")?
     .header("Accept", "application/json")?
-    .body(b"synthetic-raw-secret".to_vec());
+    .body(b"synthetic-raw-secret".to_vec())?;
     assert!(!format!("{request:?}").contains("synthetic-raw-secret"));
     for component in ["", ".", "..", "bad\0segment", "bad\nsegment"] {
         assert!(RawRequest::new(RawMethod::Get, [component], RequestEffect::ReadOnly).is_err());
@@ -146,16 +146,13 @@ fn credential_debug_and_invalid_input_errors_do_not_echo_secrets() {
     assert!(!format!("{key:?} {options:?}").contains(secret));
     for invalid in ["", "synthetic-api-key\nvalue", "合成密钥"] {
         let error = ApiKey::new(invalid).unwrap_err();
-        assert!(matches!(error, Error::InvalidCredential { .. }));
+        assert!(matches!(error, Error::InvalidInput { .. }));
         if !invalid.is_empty() {
             assert!(!format!("{error:?} {error}").contains(invalid));
         }
     }
-    assert!(options
-        .clone()
-        .request_timeout(std::time::Duration::ZERO)
-        .is_err());
-    assert!(options.response_limit(0).is_err());
+    assert!(verysync_sidecar::NonZeroTimeout::new(std::time::Duration::ZERO).is_err());
+    assert!(verysync_sidecar::ResponseLimit::new(0).is_err());
     assert!(DeviceId::parse("not-an-identity").is_err());
 }
 
@@ -177,7 +174,7 @@ fn endpoint_classifies_explicit_loopback_and_remote_http_without_discovery() {
     ] {
         let endpoint = ManagementEndpoint::http(value).unwrap();
         assert_eq!(endpoint.kind(), EndpointKind::RemoteHttp);
-        assert!(endpoint.http_url().unwrap().path().ends_with('/'));
+        assert_eq!(endpoint.http_address(), Some(value));
         assert_eq!(endpoint.socket_path(), None);
     }
     assert_eq!(
@@ -186,7 +183,7 @@ fn endpoint_classifies_explicit_loopback_and_remote_http_without_discovery() {
             .http_url()
             .unwrap()
             .as_str(),
-        "https://synthetic.invalid/prefix/"
+        "https://synthetic.invalid/prefix"
     );
 }
 
@@ -202,7 +199,7 @@ fn endpoint_rejects_credentials_and_ambiguous_url_components_without_echoing_the
         "http://synthetic.invalid/\nother",
     ] {
         let error = ManagementEndpoint::http(value).unwrap_err();
-        assert!(matches!(error, Error::InvalidEndpoint { .. }));
+        assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(!format!("{error:?} {error}").contains("synthetic-secret"));
     }
 }
@@ -213,22 +210,25 @@ fn endpoint_socket_uses_an_explicit_absolute_native_path() -> Result<(), Box<dyn
     let native = std::env::current_dir()?
         .join("synthetic-state")
         .join("control.sock");
-    let endpoint = ManagementEndpoint::unix_socket(&native)?;
+    let endpoint = ManagementEndpoint::unix_socket(
+        verysync_sidecar::LocalAbsolutePath::parse(&native).unwrap(),
+    )?;
     assert_eq!(endpoint.kind(), EndpointKind::UnixSocket);
     assert_eq!(endpoint.socket_path(), Some(native.as_path()));
     assert_eq!(endpoint.http_url(), None);
-    assert!(ManagementEndpoint::unix_socket("relative.sock").is_err());
-    assert!(ManagementEndpoint::unix_socket(native.join("bad\0socket")).is_err());
+    assert!(verysync_sidecar::LocalAbsolutePath::parse("relative.sock").is_err());
+    assert!(verysync_sidecar::LocalAbsolutePath::parse(native.join("bad\0socket")).is_err());
     Ok(())
 }
 
 #[test]
 fn path_preserves_native_unicode_without_normalizing_filesystem_meaning() {
-    let native = std::path::PathBuf::from("synthetic")
+    let native = std::env::temp_dir()
+        .join("synthetic")
         .join("中文 空格")
-        .join("..")
         .join("file.txt");
-    let path = TargetPath::local(&native);
+    assert!(verysync_sidecar::LocalAbsolutePath::parse(native.join("..")).is_err());
+    let path = TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&native).unwrap());
     assert_eq!(path.local_path(), Some(native.as_path()));
     assert_eq!(path.to_protocol().unwrap(), native.to_str().unwrap());
 }
@@ -250,11 +250,11 @@ fn path_rejects_empty_or_nul_values_at_the_protocol_boundary() {
     for text in ["", "synthetic\0other"] {
         assert!(matches!(
             TargetPath::remote(PathStyle::Unix, text),
-            Err(Error::InvalidPath { .. })
+            Err(Error::InvalidInput { .. })
         ));
         assert!(matches!(
-            TargetPath::local(text).to_protocol(),
-            Err(Error::InvalidPath { .. })
+            verysync_sidecar::LocalAbsolutePath::parse(text),
+            Err(Error::InvalidInput { .. })
         ));
     }
 }
@@ -263,10 +263,16 @@ fn path_rejects_empty_or_nul_values_at_the_protocol_boundary() {
 #[test]
 fn path_retains_non_utf8_native_encoding_but_rejects_lossy_protocol_conversion() {
     use std::os::unix::ffi::OsStringExt;
-    let native = std::path::PathBuf::from(std::ffi::OsString::from_vec(vec![b'f', 0xff]));
-    let path = TargetPath::local(&native);
+    let native = std::env::temp_dir().join(std::ffi::OsString::from_vec(vec![b'f', 0xff]));
+    let path = TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&native).unwrap());
     assert_eq!(path.local_path(), Some(native.as_path()));
-    assert!(matches!(path.to_protocol(), Err(Error::PathEncoding)));
+    assert!(matches!(
+        path.to_protocol(),
+        Err(Error::InvalidInput {
+            issue: verysync_sidecar::operation::InputIssue::Encoding,
+            ..
+        })
+    ));
 }
 
 #[cfg(windows)]
@@ -274,8 +280,16 @@ fn path_retains_non_utf8_native_encoding_but_rejects_lossy_protocol_conversion()
 fn path_rejects_unpaired_native_surrogates_without_replacement() {
     use std::os::windows::ffi::OsStringExt;
     let native = std::ffi::OsString::from_wide(&[b'f' as u16, 0xd800]);
-    let path = TargetPath::local(std::path::PathBuf::from(native));
-    assert!(matches!(path.to_protocol(), Err(Error::PathEncoding)));
+    let path = TargetPath::local(
+        verysync_sidecar::LocalAbsolutePath::parse(std::env::temp_dir().join(native)).unwrap(),
+    );
+    assert!(matches!(
+        path.to_protocol(),
+        Err(Error::InvalidInput {
+            issue: verysync_sidecar::operation::InputIssue::Encoding,
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -283,23 +297,18 @@ fn resource_paths_use_explicit_target_syntax_without_native_or_url_traversal() {
     use verysync_sidecar::{files::ResourcePath, files::ResourceVolumeId};
     let id = ResourceVolumeId::parse("synthetic-volume").unwrap();
     for value in ["../x", "x/../y", "x/./y", "/rooted", "x//y", "x/"] {
-        assert!(ResourcePath::relative(
-            id.clone(),
-            &TargetPath::remote(PathStyle::Unix, value).unwrap()
-        )
-        .is_err());
+        assert!(verysync_sidecar::RelativeSubpath::parse(value).is_err());
     }
     assert!(ResourcePath::relative(
         id.clone(),
-        &TargetPath::remote(PathStyle::Unix, "literal\\file ?% 二").unwrap()
+        PathStyle::Unix,
+        &verysync_sidecar::RelativeSubpath::parse("literal\\file ?% 二").unwrap()
     )
     .is_ok());
     assert!(ResourcePath::root(id.clone(), PathStyle::Unix)
-        .child("line\nbreak")
+        .child(&verysync_sidecar::files::PathSegment::parse("line\nbreak").unwrap())
         .is_ok());
-    assert!(ResourcePath::root(id.clone(), PathStyle::Unix)
-        .child("x\0y")
-        .is_err());
+    assert!(verysync_sidecar::files::PathSegment::parse("x\0y").is_err());
     for name in [
         "..",
         "a/b",
@@ -314,13 +323,14 @@ fn resource_paths_use_explicit_target_syntax_without_native_or_url_traversal() {
         "trail ",
         "line\nbreak",
     ] {
-        assert!(ResourcePath::root(id.clone(), PathStyle::Windows)
-            .child(name)
+        assert!(verysync_sidecar::files::PathSegment::parse(name)
+            .and_then(|segment| ResourcePath::root(id.clone(), PathStyle::Windows).child(&segment))
             .is_err());
     }
     let remote = ResourcePath::relative(
         id,
-        &TargetPath::remote(PathStyle::Windows, r"nested\二 空格 %.txt").unwrap(),
+        PathStyle::Windows,
+        &verysync_sidecar::RelativeSubpath::parse("nested/二 空格 %.txt").unwrap(),
     )
     .unwrap();
     assert_eq!(remote.style(), PathStyle::Windows);

@@ -20,23 +20,30 @@ impl Client {
         {
             return Err(Error::DeviceAlreadyExists {
                 id: options.id.clone(),
+                context: crate::error::context!("DevicesClient::list", Preflight),
             });
         }
         let defaults = self.devices().defaults().await?;
-        let mut body = serde_json::to_value(defaults).map_err(|_| Error::InvalidConfiguration {
-            reason: "device defaults cannot be encoded",
-        })?;
+        let mut body =
+            serde_json::to_value(defaults).map_err(|source| crate::Error::EncodingFailed {
+                source: crate::OpaqueError::new(source, crate::ErrorCategory::LocalSystem),
+                context: crate::error::context!("DevicesClient::list", Validate),
+            })?;
         body["deviceID"] = serde_json::json!(options.id.as_str());
         let patch = patch_json(&options.patch)?;
         body.as_object_mut()
-            .ok_or(Error::InvalidConfiguration {
+            .ok_or(Error::InvalidInput {
                 reason: "device defaults must be an object",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!("DevicesClient::list", Validate),
             })?
             .extend(
                 patch
                     .as_object()
-                    .ok_or(Error::InvalidConfiguration {
+                    .ok_or(Error::InvalidInput {
                         reason: "device settings must be an object",
+                        issue: crate::InputIssue::Format,
+                        context: crate::error::context!("DevicesClient::list", Validate),
                     })?
                     .clone(),
             );
@@ -126,7 +133,9 @@ impl Client {
 
     pub(super) fn require_remote_device(&self, id: &DeviceId) -> Result<()> {
         if *id == self.instance.device_id {
-            Err(Error::LocalDeviceProtected)
+            Err(Error::LocalDeviceProtected {
+                context: crate::error::context!("DevicesClient::list", Preflight),
+            })
         } else {
             Ok(())
         }
@@ -136,8 +145,10 @@ impl Client {
             .connection
             .management_url("rest/config/devices/", &[])?;
         url.path_segments_mut()
-            .map_err(|_| Error::InvalidEndpoint {
+            .map_err(|_| Error::InvalidInput {
                 reason: "management URL cannot contain device segments",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!("DevicesClient::list", Validate),
             })?
             .pop_if_empty()
             .push(id.as_str());
@@ -147,34 +158,61 @@ impl Client {
 impl crate::devices::DevicesClient<'_> {
     /// Read configured devices, including this instance's own identity.
     /// Configuration does not establish that any device is connected.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Transport` or `Timeout` if the request fails, `Http` for an unsuccessful HTTP
+    /// response or `InvalidResponse` if the reply cannot be decoded.
     pub async fn list(self) -> Result<Vec<DeviceConfig>> {
-        #[derive(Deserialize)]
-        struct Index {
-            devices: Vec<DeviceConfig>,
-        }
-        let index: Index = self
-            .0
-            .connection
-            .get_json("read configured devices", "rest/config")
-            .await?;
-        Ok(index.devices)
+        crate::error::at_entry!("DevicesClient::list", async move {
+            #[derive(Deserialize)]
+            struct Index {
+                devices: Vec<DeviceConfig>,
+            }
+            let index: Index = self
+                .0
+                .connection
+                .get_json("read configured devices", "rest/config")
+                .await?;
+            Ok(index.devices)
+        })
+        .await
     }
 
     /// Find one exact configured identity, without discovery or peer probing.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DeviceNotFound` if the selected device is absent or propagates a request error if
+    /// registrations cannot be read.
     pub async fn get(self, id: &DeviceId) -> Result<DeviceConfig> {
-        self.list()
-            .await?
-            .into_iter()
-            .find(|device| device.device_id == *id)
-            .ok_or_else(|| Error::DeviceNotFound { id: id.clone() })
+        crate::error::at_entry!("DevicesClient::get", async move {
+            self.list()
+                .await?
+                .into_iter()
+                .find(|device| device.device_id == *id)
+                .ok_or_else(|| Error::DeviceNotFound {
+                    id: id.clone(),
+                    context: crate::error::context!("DevicesClient::get", Preflight),
+                })
+        })
+        .await
     }
 
     /// Read the current upstream creation defaults without changing them.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Transport` or `Timeout` if the request fails, `Http` for an unsuccessful HTTP
+    /// response or `InvalidResponse` if the reply cannot be decoded.
     pub async fn defaults(self) -> Result<DeviceDefaults> {
-        self.0
-            .connection
-            .get_json("read device defaults", "rest/config/defaults/device")
-            .await
+        crate::error::at_entry!("DevicesClient::defaults", async move {
+            self.0
+                .connection
+                .get_json("read device defaults", "rest/config/defaults/device")
+                .await
+        })
+        .await
     }
 
     /// Register a new remote identity from actual defaults and explicit settings.
@@ -184,28 +222,43 @@ impl crate::devices::DevicesClient<'_> {
     /// creation is an upsert, so independent writers must still coordinate.
     /// No write is retried; reconcile the exact ID after cancellation or an
     /// unknown outcome. Success/readback does not prove a peer connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for incompatible settings.
+    /// Preflight failures and explicit access refusals can return directly. If dispatch leaves the
+    /// outcome uncertain, keep [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// and check the affected state before retrying.
     pub async fn create(self, options: &CreateDeviceOptions) -> Result<DeviceUpdate> {
-        options.patch.validate(false)?;
-        self.0.require_remote_device(&options.id)?;
-        let _guard = self.0.connection.mutation_lock.lock().await;
-        self.0.system_status().await?;
-        let body = self.0.prepare_device_creation(options).await?;
-        self.0
-            .connection
-            .post_json("create device", "rest/config/devices", &body)
-            .await?;
-        let configuration = self
-            .get(&options.id)
-            .await
-            .map_err(|source| uncertain("read back created device", source))?;
-        options
-            .patch
-            .validate_advanced_readback(&configuration.extra)
-            .map_err(|source| uncertain("read back created device", source))?;
-        Ok(DeviceUpdate {
-            requested_fields_match: options.patch.matches(&configuration),
-            configuration,
+        crate::error::at_entry!("DevicesClient::create", async move {
+            options.patch.validate_selection(false).map_err(|error| {
+                crate::core::validation_at(
+                    error,
+                    crate::error::context!("DevicesClient::create", Validate, Some("options")),
+                )
+            })?;
+            self.0.require_remote_device(&options.id)?;
+            let _guard = self.0.connection.mutation_lock.lock().await;
+            self.0.system_status().await?;
+            let body = self.0.prepare_device_creation(options).await?;
+            self.0
+                .connection
+                .post_json("create device", "rest/config/devices", &body)
+                .await?;
+            let configuration = self
+                .get(&options.id)
+                .await
+                .map_err(|source| uncertain("read back created device", source))?;
+            options
+                .patch
+                .validate_advanced_readback(&configuration.extra)
+                .map_err(|source| uncertain("read back created device", source))?;
+            Ok(DeviceUpdate {
+                requested_fields_match: options.patch.matches(&configuration),
+                configuration,
+            })
         })
+        .await
     }
 
     /// Patch only explicit remote-device fields and return actual configuration.
@@ -213,41 +266,66 @@ impl crate::devices::DevicesClient<'_> {
     /// This method rejects the local identity, an absent ID, an empty patch and
     /// unknown compression inputs. Runtime disconnect or reconnection follows
     /// configuration asynchronously and requires independent observation.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for incompatible settings.
+    /// Preflight failures and explicit access refusals can return directly. If dispatch leaves the
+    /// outcome uncertain, keep [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// and check the affected state before retrying.
     pub async fn update(self, id: &DeviceId, patch: &DevicePatch) -> Result<DeviceUpdate> {
-        patch.validate(true)?;
-        self.0.require_remote_device(id)?;
-        let body = patch_json(patch)?;
-        let url = self.0.device_url(id)?;
-        let _guard = self.0.connection.mutation_lock.lock().await;
-        self.0.system_status().await?;
-        self.get(id).await?;
-        self.0
-            .connection
-            .request_bytes(
-                "update device",
-                reqwest::Method::PATCH,
-                url,
-                Some(&body),
-                true,
-            )
-            .await?;
-        let configuration = self
-            .get(id)
-            .await
-            .map_err(|source| uncertain("read back updated device", source))?;
-        patch
-            .validate_advanced_readback(&configuration.extra)
-            .map_err(|source| uncertain("read back updated device", source))?;
-        Ok(DeviceUpdate {
-            requested_fields_match: patch.matches(&configuration),
-            configuration,
+        crate::error::at_entry!("DevicesClient::update", async move {
+            patch.validate().map_err(|error| {
+                crate::core::validation_at(
+                    error,
+                    crate::error::context!("DevicesClient::update", Validate, Some("patch")),
+                )
+            })?;
+            self.0.require_remote_device(id)?;
+            let body = patch_json(patch)?;
+            let url = self.0.device_url(id)?;
+            let _guard = self.0.connection.mutation_lock.lock().await;
+            self.0.system_status().await?;
+            self.get(id).await?;
+            self.0
+                .connection
+                .request_bytes(
+                    "update device",
+                    reqwest::Method::PATCH,
+                    url,
+                    Some(&body),
+                    true,
+                )
+                .await?;
+            let configuration = self
+                .get(id)
+                .await
+                .map_err(|source| uncertain("read back updated device", source))?;
+            patch
+                .validate_advanced_readback(&configuration.extra)
+                .map_err(|source| uncertain("read back updated device", source))?;
+            Ok(DeviceUpdate {
+                requested_fields_match: patch.matches(&configuration),
+                configuration,
+            })
         })
+        .await
     }
 
     /// Set this remote device's pause layer; inspect live connections separately.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for incompatible settings.
+    /// Preflight failures and explicit access refusals can return directly. If dispatch leaves the
+    /// outcome uncertain, keep [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// and check the affected state before retrying.
     pub async fn set_paused(self, id: &DeviceId, paused: bool) -> Result<DeviceUpdate> {
-        self.update(id, &DevicePatch::default().paused(paused))
-            .await
+        crate::error::at_entry!("DevicesClient::set_paused", async move {
+            self.update(id, &DevicePatch::default().paused(paused))
+                .await
+        })
+        .await
     }
 }
 
@@ -267,13 +345,15 @@ impl DeviceRegistrationState {
 }
 
 pub(super) fn patch_json(patch: &DevicePatch) -> Result<serde_json::Value> {
-    serde_json::to_value(patch).map_err(|_| Error::InvalidConfiguration {
-        reason: "device settings cannot be encoded",
+    serde_json::to_value(patch).map_err(|source| crate::Error::EncodingFailed {
+        source: crate::OpaqueError::new(source, crate::ErrorCategory::LocalSystem),
+        context: crate::error::context!("DevicesClient::update", Validate),
     })
 }
 pub(super) fn uncertain(operation: &'static str, source: Error) -> Error {
     Error::MutationOutcomeUnknown {
         operation,
         source: Box::new(source),
+        context: crate::error::context!("DevicesClient::set_paused", Dispatch),
     }
 }

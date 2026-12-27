@@ -99,7 +99,7 @@ pub(super) fn hold_writer(root: &Path) -> TestResult {
     let mut receipt = [0xab; 49];
     receipt[0] = 2;
     let id = "ab".repeat(16);
-    let dir = root.join(format!(".verysync-download-{id}"));
+    let dir = root.join(format!(".verysync-download-{}", id.as_str()));
     fs::DirBuilder::new().mode(0o700).create(&dir)?;
     let marker = dir.join("registration");
     let mut lease = private_file(&marker)?;
@@ -164,7 +164,7 @@ struct Image {
 }
 
 impl Image {
-    fn crash(phase: &str) -> TestResult<Self> {
+    async fn crash(phase: &str) -> TestResult<Self> {
         let root = tempfile::tempdir()?;
         fs::write(root.path().join("checkpoint-phase"), phase)?;
         let mut writer = OwnedChild(
@@ -177,16 +177,21 @@ impl Image {
         );
         wait_for_writer(&mut writer, &root.path().join("writer-ready"))?;
         let receipt = DownloadCheckpoint::from_bytes(&fs::read(root.path().join("writer-ready"))?)?;
-        let dir = root
-            .path()
-            .join(format!(".verysync-download-{}", receipt.staging_id()));
+        let dir = root.path().join(format!(
+            ".verysync-download-{}",
+            (receipt.staging_id().as_str())
+        ));
         let output = root.path().join("output");
         let before = snapshot(root.path())?;
-        let active = one_entry(root.path())?;
+        let active = one_entry(root.path()).await?;
         assert_eq!(active.id, receipt.staging_id());
         assert_eq!(active.state, State::Active);
         assert_eq!(
-            discard_download_checkpoint(&output, &receipt)?,
+            discard_download_checkpoint(
+                verysync_sidecar::LocalAbsolutePath::parse(&output).unwrap(),
+                &receipt
+            )
+            .await?,
             Reclaim::Preserved(State::Active)
         );
         assert_eq!(snapshot(root.path())?, before);
@@ -195,7 +200,7 @@ impl Image {
         let lease = File::open(dir.join("registration"))?;
         lease.try_lock()?;
         drop(lease);
-        let entry = one_entry(root.path())?;
+        let entry = one_entry(root.path()).await?;
         assert_eq!(entry.id, active.id);
         assert_eq!(entry.state, State::Checkpointed);
         assert_eq!(entry.bytes, Some(DATA.len() as u64));
@@ -207,22 +212,30 @@ impl Image {
         })
     }
 
-    fn preserve(&self, state: State) -> TestResult {
+    async fn preserve(&self, state: State) -> TestResult {
         let before = snapshot(self.root.path())?;
-        assert_eq!(one_entry(self.root.path())?.state, state);
+        assert_eq!(one_entry(self.root.path()).await?.state, state);
         assert_eq!(
-            reclaim_download_staging(self.root.path(), &self.receipt.staging_id())?,
+            reclaim_download_staging(
+                verysync_sidecar::LocalAbsolutePath::parse(self.root.path()).unwrap(),
+                &self.receipt.staging_id()
+            )
+            .await?,
             Reclaim::Preserved(state)
         );
         assert_eq!(snapshot(self.root.path())?, before);
         Ok(())
     }
 
-    fn discard(self) -> TestResult {
+    async fn discard(self) -> TestResult {
         let mut expected = snapshot(self.root.path())?;
         expected.retain(|path, _| !path.starts_with(&self.dir));
         assert_eq!(
-            discard_download_checkpoint(&self.output, &self.receipt)?,
+            discard_download_checkpoint(
+                verysync_sidecar::LocalAbsolutePath::parse(&self.output).unwrap(),
+                &self.receipt
+            )
+            .await?,
             Reclaim::Reclaimed
         );
         assert_eq!(snapshot(self.root.path())?, expected);
@@ -252,22 +265,22 @@ fn snapshot(root: &Path) -> io::Result<Snapshot> {
     Ok(entries)
 }
 
-#[test]
-fn killed_writer_leaves_an_idle_checkpoint_only_its_receipt_can_discard() -> TestResult {
-    let image = Image::crash("Transferring")?;
-    image.preserve(State::Checkpointed)?;
-    image.discard()?;
-    let image = Image::crash("Transferring")?;
+#[tokio::test]
+async fn killed_writer_leaves_an_idle_checkpoint_only_its_receipt_can_discard() -> TestResult {
+    let image = Image::crash("Transferring").await?;
+    image.preserve(State::Checkpointed).await?;
+    image.discard().await?;
+    let image = Image::crash("Transferring").await?;
     // Inventory reports the byte extent even if the committed prefix no longer hashes correctly.
     let mut changed = DATA.to_vec();
     changed[0] ^= 1;
     fs::write(image.dir.join("download.part"), changed)?;
-    image.preserve(State::Checkpointed)?;
-    image.discard()
+    image.preserve(State::Checkpointed).await?;
+    image.discard().await
 }
 
-#[test]
-fn damaged_progress_preserves_legacy_reclaim_and_allows_private_discard() -> TestResult {
+#[tokio::test]
+async fn damaged_progress_preserves_legacy_reclaim_and_allows_private_discard() -> TestResult {
     for damage in [
         "torn",
         "truncated",
@@ -276,7 +289,7 @@ fn damaged_progress_preserves_legacy_reclaim_and_allows_private_discard() -> Tes
         "contradiction",
     ] {
         for missing_pending in [false, true] {
-            let image = Image::crash("Transferring")?;
+            let image = Image::crash("Transferring").await?;
             let marker = image.dir.join("registration");
             let mut raw = fs::read(&marker)?;
             let (first, second) = raw[HEADER..].split_at_mut(SLOT);
@@ -301,29 +314,29 @@ fn damaged_progress_preserves_legacy_reclaim_and_allows_private_discard() -> Tes
             if missing_pending {
                 fs::remove_file(image.dir.join("pending.batch"))?;
             }
-            image.preserve(State::Unverified)?;
-            image.discard()?;
+            image.preserve(State::Unverified).await?;
+            image.discard().await?;
         }
     }
     Ok(())
 }
 
-#[test]
-fn published_third_link_survives_discard_with_its_original_inode_and_bytes() -> TestResult {
-    let image = Image::crash("PublicationPending")?;
+#[tokio::test]
+async fn published_third_link_survives_discard_with_its_original_inode_and_bytes() -> TestResult {
+    let image = Image::crash("PublicationPending").await?;
     assert_eq!(fs::metadata(&image.output)?.nlink(), 3);
     assert_eq!(fs::read(&image.output)?, DATA);
     for name in ["download.part", "payload.anchor"] {
         assert_eq!(identity(&image.dir.join(name))?, identity(&image.output)?);
     }
-    image.discard()
+    image.discard().await
 }
 
-#[test]
-fn cleanup_accepts_every_incomplete_leaf_set_after_output_changes() -> TestResult {
+#[tokio::test]
+async fn cleanup_accepts_every_incomplete_leaf_set_after_output_changes() -> TestResult {
     for mask in 0..7 {
         for replace in [false, true] {
-            let image = Image::crash("CleanupPending")?;
+            let image = Image::crash("CleanupPending").await?;
             for (index, name) in LEAVES.iter().enumerate() {
                 if mask & (1 << index) == 0 {
                     fs::remove_file(image.dir.join(name))?;
@@ -338,14 +351,14 @@ fn cleanup_accepts_every_incomplete_leaf_set_after_output_changes() -> TestResul
             } else {
                 fs::remove_file(&image.output)?;
             }
-            image.discard()?;
+            image.discard().await?;
         }
     }
     Ok(())
 }
 
-#[test]
-fn discard_rejects_unbound_or_shared_entries_before_removing_any_leaf() -> TestResult {
+#[tokio::test]
+async fn discard_rejects_unbound_or_shared_entries_before_removing_any_leaf() -> TestResult {
     for change in [
         "receipt",
         "unknown",
@@ -359,7 +372,7 @@ fn discard_rejects_unbound_or_shared_entries_before_removing_any_leaf() -> TestR
         } else {
             "Transferring"
         };
-        let mut image = Image::crash(phase)?;
+        let mut image = Image::crash(phase).await?;
         let outside = image.root.path().join("outside");
         let marker = image.dir.join("registration");
         match change {
@@ -391,7 +404,12 @@ fn discard_rejects_unbound_or_shared_entries_before_removing_any_leaf() -> TestR
         }
         let before = snapshot(image.root.path())?;
         assert!(
-            discard_download_checkpoint(&image.output, &image.receipt).is_err(),
+            discard_download_checkpoint(
+                verysync_sidecar::LocalAbsolutePath::parse(&image.output).unwrap(),
+                &image.receipt
+            )
+            .await
+            .is_err(),
             "{change}"
         );
         assert_eq!(snapshot(image.root.path())?, before, "{change}");

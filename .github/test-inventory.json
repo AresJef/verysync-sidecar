@@ -97,6 +97,10 @@
       "packaged": false,
       "driver": "native-shards.json:lifetime_probe"
     },
+    "input_validation_contract": {
+      "layer": "cross-os-offline",
+      "packaged": false
+    },
     "local_api_contract": {
       "layer": "cross-os-offline",
       "packaged": true

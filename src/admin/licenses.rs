@@ -1,7 +1,5 @@
 //! Native license observations and explicitly selected license requests.
-use crate::{
-    Error, ManagementWriteEvidence, OperationCompletion, ResponseDiagnostic, Result as SdkResult,
-};
+use crate::{Error, ManagementWriteEvidence, OperationCompletion, Result as SdkResult};
 use serde::Deserialize;
 use std::{collections::BTreeMap, fmt};
 
@@ -106,20 +104,23 @@ impl fmt::Debug for LicenseEntries {
 }
 
 /// Fresh native `myLicense` data, independent of account state and Pro controls.
-#[derive(Clone, Deserialize)]
-#[serde(try_from = "BTreeMap<String, serde_json::Value>")]
+#[derive(Clone)]
 pub struct LicenseStatus {
     licenses: Option<LicenseEntries>,
     extra: BTreeMap<String, serde_json::Value>,
 }
 impl TryFrom<BTreeMap<String, serde_json::Value>> for LicenseStatus {
-    type Error = &'static str;
+    type Error = crate::Error;
     fn try_from(mut value: BTreeMap<String, serde_json::Value>) -> Result<Self, Self::Error> {
         let licenses = value
             .remove("licenses")
             .map(serde_json::from_value)
             .transpose()
-            .map_err(|_| "VerySync returned license entries in an unexpected format.")?;
+            .map_err(|_| crate::Error::InvalidInput {
+                issue: crate::InputIssue::Format,
+                reason: "VerySync returned license entries in an unexpected format.",
+                context: crate::error::context!("LicenseStatus::try_from", Validate, Some("value")),
+            })?;
         Ok(Self {
             licenses,
             extra: value,
@@ -228,7 +229,7 @@ pub struct LicenseWorkflowReport {
     /// Dispatch, status and response completeness for this one request.
     pub write: ManagementWriteEvidence,
     /// Original acknowledgement or preflight/dispatch failure.
-    pub original: SdkResult<ResponseDiagnostic>,
+    pub original: SdkResult<crate::ResponseReceipt>,
     /// License data before dispatch, when available.
     pub before: Option<LicenseStatus>,
     /// Current license data read after the original request.
@@ -293,5 +294,67 @@ pub struct LicenseChange {
     /// Actual identity-checked post-request metadata.
     pub status: LicenseStatus,
     /// Bounded private acknowledgement bytes, omitted by ordinary formatting.
-    pub acknowledgement: ResponseDiagnostic,
+    pub acknowledgement: crate::ResponseReceipt,
+}
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct WireLicenseStatus(BTreeMap<String, serde_json::Value>);
+impl<'de> Deserialize<'de> for LicenseStatus {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let wire = WireLicenseStatus::deserialize(deserializer)?;
+        Self::try_from(wire.0).map_err(serde::de::Error::custom)
+    }
+}
+impl LicenseStatus {
+    /// Parse an object returned by the engine.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the supplied status document cannot be decoded.
+    pub fn parse_status(text: &str) -> crate::Result<Self> {
+        serde_json::from_str(text).map_err(|_| crate::Error::InvalidInput {
+            reason: "invalid native status object",
+            issue: crate::InputIssue::Format,
+            context: crate::error::context!("LicenseStatus::parse_status", Validate, Some("text")),
+        })
+    }
+}
+#[test]
+fn status_parser_requires_an_object() {
+    assert!(LicenseStatus::parse_status("{}").is_ok());
+    for (error, entry) in [
+        (
+            LicenseStatus::parse_status("[]").unwrap_err(),
+            "LicenseStatus::parse_status",
+        ),
+        (
+            "[]".parse::<LicenseStatus>().unwrap_err(),
+            "LicenseStatus::from_str",
+        ),
+    ] {
+        assert!(matches!(
+            error,
+            crate::Error::InvalidInput {
+                issue: crate::InputIssue::Format,
+                ..
+            }
+        ));
+        assert_eq!(error.location().entry(), entry);
+        assert_eq!(error.location().parameter(), Some("text"));
+    }
+}
+
+impl std::str::FromStr for LicenseStatus {
+    type Err = crate::Error;
+    fn from_str(text: &str) -> crate::Result<Self> {
+        Self::parse_status(text).map_err(|error| {
+            crate::core::validation_at(
+                error,
+                crate::error::context!("LicenseStatus::from_str", Validate, Some("text")),
+            )
+        })
+    }
 }

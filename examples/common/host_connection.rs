@@ -5,13 +5,17 @@ use std::future::Future;
 use std::io::{self, BufRead, Read, Write};
 use std::process::ExitCode;
 use tokio::sync::oneshot;
-use verysync_sidecar::sync::{EventCursor, EventOptions, EventSource};
+use verysync_sidecar::sync::{EventCursor, EventSource, EventStreamPolicy};
 use verysync_sidecar::{ApiKey, ConnectOptions, DeviceId, Error, FolderId, ManagementEndpoint};
 
 /// Host outcomes contain only public diagnostics.
 pub type HostResult<T = ()> = Result<T, &'static str>;
 
 /// Write and flush one public status message.
+///
+/// # Errors
+///
+/// Returns an error if writing or flushing standard output fails.
 pub fn status(line: &str) -> HostResult {
     let mut output = io::stdout().lock();
     writeln!(output, "{line}")
@@ -51,6 +55,10 @@ pub const INPUT_FAILED: &str = "Stop input failed.";
 
 // A blocked reader must never hold the engine or delay runtime exit.
 /// Listen for stop or EOF independently of the Tokio runtime.
+///
+/// # Errors
+///
+/// Returns an error if the input thread cannot start.
 pub fn stop_listener() -> HostResult<oneshot::Receiver<io::Result<()>>> {
     let (sender, receiver) = oneshot::channel();
     std::thread::Builder::new()
@@ -165,23 +173,33 @@ pub fn diagnosis() -> Option<(ConnectOptions, Option<FolderId>)> {
 }
 
 /// Read one subscription request and leave stdin open for stop.
-pub fn events() -> Option<(ConnectOptions, EventOptions)> {
+pub fn events() -> Option<(
+    ConnectOptions,
+    (
+        verysync_sidecar::sync::ManagementEventSource,
+        EventStreamPolicy,
+    ),
+)> {
     let (options, device_id, fields) = connection(false)?;
     if fields.folder_id.is_some() {
         return None;
     }
-    let mut events = EventOptions::default().reconnect_attempts(1).ok()?;
-    if let Some(saved) = fields.resume_after {
-        events = events
-            .resume_from(EventCursor {
-                source: EventSource::Standard,
+    let policy = EventStreamPolicy::default().reconnect_attempts(1).ok()?;
+    let cursor = fields
+        .resume_after
+        .map(|saved| {
+            EventCursor::new(
+                EventSource::Standard,
                 device_id,
-                engine_started_at: Some(saved.engine_started_at),
-                last_id: saved.last_id,
-            })
-            .ok()?;
-    }
-    Some((options, events))
+                Some(saved.engine_started_at),
+                saved.last_id,
+            )
+        })
+        .transpose()
+        .ok()?;
+    let source =
+        verysync_sidecar::sync::ManagementEventSource::new(EventSource::Standard, cursor).ok()?;
+    Some((options, (source, policy)))
 }
 
 /// Handle command-line usage and exit codes for a borrowed connection.

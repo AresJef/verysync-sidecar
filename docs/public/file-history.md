@@ -15,7 +15,7 @@ operation. Existing data can be overwritten by a restore.
 ```rust,no_run
 # async fn restore(client: &verysync_sidecar::Client,
 # folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::{files::FileVersionRestore, files::FolderVersioningPolicy, TargetPath};
+use verysync_sidecar::{files::FileVersionRestore, files::FolderVersioningPolicy};
 let update = client.files().set_folder_versioning(folder, FolderVersioningPolicy::Simple {
     keep: 2, cleanout_days: 0, cleanup_interval_seconds: 3600,
 }).await?;
@@ -26,7 +26,7 @@ let history = client.files().folder_versions(folder, None).await?;
 if let Some(versions) = history.0.get("report.txt") {
     if let Some(version) = versions.first() {
         let selection = FileVersionRestore::new(
-            TargetPath::local(std::path::Path::new("report.txt")),
+            verysync_sidecar::RelativeSubpath::parse("report.txt")?,
             version.version_time.clone(),
         )?;
         let report = client.files().restore_file_versions(folder, &[selection]).await?;
@@ -204,7 +204,7 @@ The SDK does not silently sleep, retry, patch the official program or claim to
 fix this engine defect. Functional test fixtures explicitly separate archive
 generations; same-second recovery remains a distinct unresolved condition.
 
-Typed restore calls now refuse a request with `ArchiveRestorePrecondition`
+Typed restore calls now refuse a request with `PreconditionFailed`
 unless the selected archive timestamps precede a fresh `nowTime` reported by
 the target. RFC3339 offsets are compared as instants; the original native token
 is sent unchanged. The controller's wall clock and timezone are not consulted.
@@ -242,8 +242,8 @@ again.
 
 `files().restore_directory_versions(folder, scope, order)` requests the native
 items-based directory planner with `DirectoryVersionOrder::Newest` or `Oldest`.
-Select one explicit `VersionedDirectory::Path(TargetPath)` or
-`VersionedDirectory::FolderRoot`. The latter uses the observed dot-root spelling;
+Select one explicit `FolderScope::Subpath(relative_path)` or
+`FolderScope::Root`. The latter uses the observed dot-root spelling;
 an arbitrary dot or parent input path remains invalid. The fixed GUI's empty-root
 spelling did not reliably restore the isolated samples. The SDK does not retry
 it or translate an empty acknowledgement into successful data recovery.
@@ -280,7 +280,7 @@ the configuration. Verify actual recording and expiry separately.
 `files().set_audit_history_settings` submits only the enabled flag and retention ceiling,
 then reports actual readback. Zero retention explicitly requests unlimited native
 history. An attempted enable can remain false on a free instance; a successful
-HTTP response does not establish entitlement. `files().audit_history(page, per_page)`
+HTTP response does not establish entitlement. `files().audit_history(page)` with a `ListPage`
 reads one positive numbered page of 1–1000 requested records. Native null, empty
 arrays, reported totals and errors remain distinguishable. Record contents stay
 opaque until their separate licensed schema/effects have been verified. The raw

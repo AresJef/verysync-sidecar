@@ -4,7 +4,9 @@ The first stable series, 0.1.x, began with 0.1.0. Within each stable minor
 series, compatible updates keep existing public Rust APIs usable. Intentional
 breaking changes require a SemVer-incompatible version and a complete migration
 guide. See the [0.1 to 0.2 migration guide](migration-0.1-to-0.2.md).
-Updates within 0.2.x will maintain SemVer compatibility.
+For 0.3.0 follow the [0.2 to 0.3 migration guide](migration-0.2-to-0.3.md)
+and [error handling guide](error-handling.md). Updates within 0.3.x maintain
+SemVer compatibility.
 
 In application code, match public error variants and inspect typed status and
 outcome fields. Log messages and dialog text can change to explain the same
@@ -38,26 +40,21 @@ Keep the 0.1.x pins for historical comparisons and migration review.
 | `v0.1.1` | `1918028860f710f67e5e1ae5266eefe408ff6519` | `3b72ddcd6f28dbdfee7fd3153c318321a645efdb5aa76cd4957c5765834638bb` |
 | `v0.2.0` | `3a1fd4839493f288dc3879f29f74cc367b59bb92` | `8592db909a7685bf4f02f7db8c6b4d9906d8b6b5c7f4d0e17fa0653cd4c92037` |
 
-For 0.2.0 itself and every stable 0.2.x patch, `package-compatibility.yml`
-downloads and verifies `verysync-sidecar-0.2.0.crate`. It runs
-`.github/scripts/check-control-candidate-compatibility.py` with the frozen
-`--candidate` and `--identity`, plus
-`--baseline <path-to-0.2.0.crate> --baseline-identity 0.2.0 --release-type patch`.
-Each profile must execute at least one rule and exit successfully. Check
-`minimal` (`--only-explicit-features` with none selected), `default` and `all`
-(`--all-features`). Record the source, package and feature coverage for each
-supported target. Also review APIs added by later stable releases in the series.
+For 0.3.0, run `.github/scripts/check-control-candidate-compatibility.py`
+with the frozen `--candidate` and `--identity` and the verified external
+`--baseline <path-to-0.2.0.crate> --baseline-identity 0.2.0 --release-type minor`.
+The driver uses patch diagnostics to enumerate breaks in each profile.
+It reconciles those diagnostics and rustdoc signatures, fields, payloads
+and trait implementations against the 0.3.0 migration appendix. A missing,
+extra or stale mapping fails the comparison. Require successful reconciliation
+for `minimal` (no features), `default` and `all`. Preserve the archive and
+checker hashes, feature flags, counts and logs for each profile.
 
-For 0.2.1 and subsequent 0.2.x patches, the checker rejects `--self-check`,
-a different baseline and release types `minor` or `major`. Bump the version in
-`Cargo.toml` before introducing changes that require a minor or major release.
-Reserve patch self-checks for offline testing of 0.2.0.
-
-Separately, pass the frozen package metadata to
-`.github/scripts/check-migration-reconciliation.py` with `--identity`. It
-verifies the candidate archive, version and source, then reconciles the
-`v0.1.1 -> v{candidate_version}` findings against the migration guide.
-The development snapshot used for reconciliation cannot serve as a patch baseline.
+For 0.3.x patches, first pin the published 0.3.0 archive, source commit and
+lockfile checksum. Compare against that external baseline with
+`--baseline-identity 0.3.0 --release-type patch` and require zero breaks
+in all three profiles. A self-comparison cannot qualify a release. Keep the
+historical 0.1.1 to 0.2.0 reconciliation separate.
 
 Version and migration review must handle intentional incompatible changes before
 publishing them. Do not suppress a failed check or change its baseline just to

@@ -5,7 +5,7 @@ See [the owned service example](host-integration.md#h3-owned-service) for startu
 Use `ManagedInstance` when your application should start and stop a dedicated
 VerySync program. Choose a private state directory and matching official binary.
 A normal shutdown confirms the owned program has exited. Inspect the state and
-files before explicitly clearing anything. Use `Client::connect()` when another
+files before explicitly clearing anything. Use `Client::connect` when another
 application or operator controls the running instance.
 
 Fresh library-owned instances also select an independent loopback auxiliary
@@ -22,23 +22,23 @@ ownership. Construction and compilation never download or start VerySync.
 
 ```rust
 use std::path::PathBuf;
-use verysync_sidecar::{LocalProgram, ManagedInstance, ManagedOptions, ManagementEndpoint};
+use verysync_sidecar::{LocalProgram, ManagedInstance, ManagedOptions, managed::ManagedBindTarget};
 
 async fn open_dedicated(
     executable: PathBuf,
     new_or_owned_state: PathBuf,
-    explicit_address: ManagementEndpoint,
+    explicit_address: ManagedBindTarget,
 ) -> verysync_sidecar::Result<ManagedInstance> {
-    let program = LocalProgram::new(executable)?;
+    let program = LocalProgram::new(verysync_sidecar::LocalAbsolutePath::new(executable)?);
     // Use program.expected_sha256(digest) when a trusted executable digest is available.
-    let options = ManagedOptions::new(program, new_or_owned_state, explicit_address)?;
+    let options = ManagedOptions::new(program, verysync_sidecar::LocalAbsolutePath::new(new_or_owned_state)?, explicit_address)?;
     ManagedInstance::start(options).await.map_err(verysync_sidecar::Error::from)
 }
 ```
 
 The caller supplies a Tokio runtime with I/O/timers, an absolute executable path,
 an absolute state path whose parent already exists, and an explicit endpoint.
-On Unix use `state.join("gui.sock")`; the portable socket path limit is checked.
+On Unix, `ManagedBindTarget::UnixSocket` selects `state.join("gui.sock")`; the portable socket path limit is checked.
 HTTP(S) uses a literal loopback IP and an explicit nondefault port, without a path
 prefix. HTTPS requires the `tls` feature and trusted server certificates. Startup does not discover a running instance or choose a default
 management address. State must be representable losslessly by the program's
@@ -132,17 +132,13 @@ while the remaining lifecycle and platform gates are under development.
 
 Management requests default to a separate 10-second deadline, configurable with
 `management_request_timeout`; the total startup deadline remains independent.
-For a caller-owned instance, `ManagedInstance::log_health()` shows the
-number of successful and failed capture resets, the most recent system error,
-and whether the latest reset succeeded. Read this summary if capture may be
-growing despite resets. The summary contains no capture text or file paths.
-The 64 KiB threshold determines when the supervisor attempts a reset. You can
-apply a separate storage limit if you need a hard quota. Persistent instances
-keep their existing output handling.
-
-Private program diagnostics are read with a 64 KiB bound. The owner periodically
-resets its private core capture; output is never forwarded to a caller-global
-logger. Diagnostic bytes require explicit inspection/redaction.
+A `CallerOwned` process writes core output into a pipe. The supervisor drains
+it into private capture and keeps a bounded tail. `ManagedInstance::log_health()`
+reports successful tail replacements, failed writes or replacements and the
+latest system failure. The 64 KiB check threshold is independent of disk quota.
+Inspect `ManagedExit::diagnostic` and `diagnostic_error` separately. An inherited
+writer can leave the final stream length unknown. The SDK never forwards
+private output to a global logger.
 
 ## Startup cancellation and partial state
 
@@ -241,11 +237,11 @@ async fn explicitly_persistent(settings: ManagedOptions) -> Result<()> {
 }
 ```
 
-While the caller remains alive, its existing owner thread retains the exact child
-and state lease even after a persistent owner is dropped. It observes/reaps the
-core when it exits. No service or helper daemon is installed. Core stdout/stderr
-are discarded in persistent mode because the caller's bounded capture/trimming
-thread cannot outlive the caller. Metadata-helper diagnostics remain bounded.
+Dropping a ready persistent owner retires shutdown admission, releases the
+SDK state lease and detaches the process. On Unix a shared reaper tracks
+detached children. Startup reserves one of 256 slots before launch.
+The engine can still hold its own locks. Persistent mode discards core
+stdout and stderr. Metadata-helper diagnostics remain bounded.
 
 Failed/cancelled startup requests exact cleanup until authenticated readiness is
 committed, including when a Tokio runtime drops the startup task. Abrupt caller
@@ -352,11 +348,10 @@ finish. A successful HTTP response is only acknowledgement. Inspect the confirme
 returned without a second request.
 
 ```rust
-use std::time::Duration;
 use verysync_sidecar::{managed::ManagedExit, ManagedInstance};
 
 async fn close_dedicated(instance: &mut ManagedInstance) -> verysync_sidecar::Result<ManagedExit> {
-    instance.shutdown(verysync_sidecar::OperationOptions::new(Duration::from_secs(10))).await.and_then(|report| report.original)
+    instance.shutdown(verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(10)?)).await.and_then(|report| report.original)
 }
 ```
 
@@ -397,16 +392,15 @@ startup timeout still bounds the new start. Restart rechecks the selected progra
 and any expected SHA-256 before execution.
 
 ```rust
-use std::time::Duration;
 use verysync_sidecar::ManagedInstance;
 
 async fn restart_dedicated(instance: &mut ManagedInstance) -> Result<(), Box<dyn std::error::Error>> {
-    let report = instance.restart(None, verysync_sidecar::OperationOptions::new(Duration::from_secs(30))).await?;
+    let report = instance.restart(None, verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(30)?)).await?;
     if report.transition.is_none() {
         return Err(report.to_string().into());
     }
     let fresh = instance.client().system_status().await?;
-    println!("Restarted device: {}", fresh.device_id);
+    println!("Restarted device: {}", fresh.device_id.as_str());
     Ok(())
 }
 ```
@@ -448,14 +442,14 @@ rejects an additional/unverified owned console or a newly visible console window
 while preserving the raw association/member observations. It does not detach or
 hide the caller's existing console.
 
-`Error::ManagedStateInUse { lock }` distinguishes `ManagedStateLock::LibraryLease`
+`Error::ManagedStateInUse { lock, .. }` distinguishes `ManagedStateLock::LibraryLease`
 from `ManagedStateLock::EngineLock`. These report which admission lock was busy,
 without exposing private paths or authorizing deletion, takeover or termination.
 The error does not imply that the native engine lock has a library owner.
 
 ## Explicit owned HTTPS and endpoint adoption
 
-`ManagedOptions` accepts an explicit HTTP or HTTPS URL with a literal loopback
+`ManagedBindTarget::LoopbackHttp` uses a `LoopbackEndpoint` with a literal loopback
 IP, a nondefault port and no prefix. HTTPS requires the `tls` feature. Supply
 client trust and an explicit proxy through `management_transport()`; normal
 certificate and hostname verification stays enabled. The fixed native GUI TLS

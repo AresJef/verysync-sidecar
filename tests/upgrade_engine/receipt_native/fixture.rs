@@ -29,16 +29,27 @@ pub(super) async fn owned_old_with_app_settings(
     } else {
         base.management_endpoint().clone()
     };
-    let mut config = ManagedOptions::new(
-        LocalProgram::new(&program)?.expected_sha256(previous),
-        base.state_directory(),
-        endpoint,
+    let config = ManagedOptions::new(
+        LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(&program)?)
+            .expected_sha256(previous),
+        verysync_sidecar::LocalAbsolutePath::parse(base.state_directory()).unwrap(),
+        if endpoint.socket_path().is_some() {
+            verysync_sidecar::managed::ManagedBindTarget::UnixSocket {
+                local_api: verysync_sidecar::managed::UnixLocalApiPolicy::Preserve,
+            }
+        } else {
+            verysync_sidecar::managed::ManagedBindTarget::LoopbackHttp {
+                endpoint: verysync_sidecar::managed::LoopbackEndpoint::new(endpoint.clone())?,
+                local_api: if app_settings {
+                    verysync_sidecar::managed::HttpLocalApiPolicy::Disable
+                } else {
+                    verysync_sidecar::managed::HttpLocalApiPolicy::Preserve
+                },
+            }
+        },
     )?
     .version_policy(VersionPolicy::AllowUnverified)
     .with_transient_read_retries();
-    if app_settings {
-        config = config.local_api_enabled(false)?;
-    }
     let core = ManagedInstance::start(config.clone()).await?;
     assert_eq!(core.program_info().version, "v2.33.1");
     Ok((core, config, program))
@@ -250,7 +261,10 @@ pub(super) async fn verify_comparison(
         }),
     )?;
     let result = core
-        .observe_upgrade_program(receipt, Duration::from_secs(8))
+        .observe_upgrade_program(
+            receipt,
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(8)).unwrap(),
+        )
         .await?;
     receipt_event(
         name,

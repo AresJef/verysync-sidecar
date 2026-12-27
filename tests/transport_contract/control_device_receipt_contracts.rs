@@ -166,11 +166,9 @@ async fn a_lost_delete_reply_survives_reopen_and_does_not_send_another_delete() 
         lost,
     ])
     .await?;
-    let client = Client::connect(
-        submission
-            .options()?
-            .request_timeout(Duration::from_millis(250))?,
-    )
+    let client = Client::connect(submission.options()?.request_timeout(
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_millis(250)).unwrap(),
+    ))
     .await?;
     let prepared = client
         .devices()
@@ -180,12 +178,14 @@ async fn a_lost_delete_reply_survives_reopen_and_does_not_send_another_delete() 
         .devices()
         .execute_removal(
             prepared,
-            Some(&mut |receipt| {
-                Box::pin({
-                    written.push(receipt);
-                    std::future::ready(Ok(()))
-                })
-            }),
+            Some(verysync_sidecar::operation::CheckpointSink::new(
+                |receipt| {
+                    Box::pin({
+                        written.push(receipt);
+                        std::future::ready(Ok::<_, std::io::Error>(()))
+                    })
+                },
+            )),
         )
         .await;
     assert_eq!(
@@ -326,12 +326,14 @@ async fn explicit_removal_checkpoints_pause_then_connection_then_delete() -> Tes
         .devices()
         .execute_removal(
             prepared,
-            Some(&mut |receipt| {
-                Box::pin({
-                    checkpoints.push(receipt);
-                    std::future::ready(Ok(()))
-                })
-            }),
+            Some(verysync_sidecar::operation::CheckpointSink::new(
+                |receipt| {
+                    Box::pin({
+                        checkpoints.push(receipt);
+                        std::future::ready(Ok::<_, std::io::Error>(()))
+                    })
+                },
+            )),
         )
         .await;
     assert_eq!(checkpoints.len(), 3);
@@ -440,25 +442,27 @@ async fn rejected_storage_checkpoint_and_target_change_prevent_delete() -> TestR
             .devices()
             .execute_removal(
                 prepared,
-                Some(&mut |receipt| {
-                    Box::pin({
-                        std::future::ready(
-                            if !changed && receipt.submission() != ControlSubmission::Prepared {
-                                Err(std::io::Error::other(
-                                    "private synthetic storage unavailable",
-                                ))
-                            } else {
-                                Ok(())
-                            },
-                        )
-                    })
-                }),
+                Some(verysync_sidecar::operation::CheckpointSink::new(
+                    |receipt| {
+                        Box::pin({
+                            std::future::ready(
+                                if !changed && receipt.submission() != ControlSubmission::Prepared {
+                                    Err(std::io::Error::other(
+                                        "private synthetic storage unavailable",
+                                    ))
+                                } else {
+                                    Ok(())
+                                },
+                            )
+                        })
+                    },
+                )),
             )
             .await;
         assert_eq!(report.receipt.submission(), ControlSubmission::NotSubmitted);
         match report.result {
             Err(Error::IdentityMismatch { .. }) if changed => {}
-            Err(Error::LocalIo { .. }) if !changed => {}
+            Err(Error::CallbackFailed { .. }) if !changed => {}
             result => panic!("unexpected replacement or checkpoint outcome {result:?}"),
         }
         assert!(server.finish().await?.iter().all(|r| r.starts_with("GET ")));
@@ -494,7 +498,12 @@ async fn completed_delete_rejection_keeps_the_legacy_error_and_actual_status() -
                     .remove(
                         &peer,
                         verysync_sidecar::devices::DeviceRemovalMode::Direct,
-                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                        verysync_sidecar::OperationOptions::new(
+                            verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(
+                                30,
+                            ))
+                            .unwrap(),
+                        ),
                     )
                     .await
                     .unwrap_err()
@@ -540,7 +549,10 @@ async fn total_deadline_preserves_received_headers_when_delete_body_is_incomplet
     )
     .await?;
     let client =
-        Client::connect(server.options()?.request_timeout(Duration::from_secs(5))?).await?;
+        Client::connect(server.options()?.request_timeout(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(5)).unwrap(),
+        ))
+        .await?;
     let operation = client.devices().prepare_removal(
         &peer,
         verysync_sidecar::devices::DeviceRemovalMode::DisconnectFirst {
@@ -602,7 +614,13 @@ async fn reconnected_peer_during_checkpoint_never_reaches_delete() -> TestResult
         },
     )?;
     let report = client.devices().execute_removal(operation, None).await;
-    assert!(matches!(report.result, Err(Error::ConfigurationChanged)));
+    assert!(matches!(
+        report.result,
+        Err(Error::StateChanged {
+            kind: verysync_sidecar::operation::ChangeKind::Configuration,
+            ..
+        })
+    ));
     assert_eq!(report.receipt.submission(), ControlSubmission::NotSubmitted);
     assert!(
         report
@@ -682,7 +700,9 @@ async fn device_removal_attributes_denials_to_the_actual_request() -> TestResult
         } else {
             cause
         };
-        assert!(matches!(original, Error::AccessDenied { response } if response.status() == 403));
+        assert!(
+            matches!(original, Error::AccessDenied { response, .. } if response.status() == 403)
+        );
         assert_eq!(summary.effect.registration_present, None);
         if !explicit && stage >= 8 {
             assert_eq!(summary.dispatch, OperationDispatch::Dispatched);
@@ -795,8 +815,8 @@ async fn download_distinguishes_origin_refusal_local_conflict_and_published_byte
         ),
         ..Reply::json(serde_json::json!({}))
     };
-    let resource =
-        ResourcePath::root(ResourceVolumeId::parse("synthetic")?, PathStyle::Unix).child("item")?;
+    let resource = ResourcePath::root(ResourceVolumeId::parse("synthetic")?, PathStyle::Unix)
+        .child(&verysync_sidecar::files::PathSegment::parse("item").unwrap())?;
     for case in [
         "metadata",
         "stream",
@@ -870,12 +890,20 @@ async fn download_distinguishes_origin_refusal_local_conflict_and_published_byte
             (ScriptedServer::start(replies).await?, None)
         };
         let client = Client::connect(server.options()?).await?;
-        let opts =
-            VerifiedDownloadOptions::new(1024, OperationOptions::new(Duration::from_secs(5)))
-                .resume_once();
+        let opts = VerifiedDownloadOptions::with_operation(
+            verysync_sidecar::ByteLimit::new(1024).unwrap(),
+            OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(5)).unwrap(),
+            ),
+        )
+        .resume_once();
         let report = client
             .files()
-            .download_file_and_verify(&resource, &destination, opts)
+            .download_file_and_verify(
+                &resource,
+                &verysync_sidecar::LocalAbsolutePath::parse(&destination).unwrap(),
+                opts,
+            )
             .await?;
         let summary = report.operation_summary();
         let requests = server.finish().await?;
@@ -907,7 +935,7 @@ async fn download_distinguishes_origin_refusal_local_conflict_and_published_byte
         if next == OperationNextStep::CheckReadAccess {
             assert!(!destination.exists());
             assert!(matches!(
-                summary.observation_error, Some(Error::AccessDenied { response }) if response.status() == 403
+                summary.observation_error, Some(Error::AccessDenied { response, .. }) if response.status() == 403
             ));
             assert_eq!(report.data_requests, u8::from(case != "metadata"));
             if case == "refused-after-prefix" {
@@ -987,14 +1015,20 @@ fn download_stage_directory(parent: &std::path::Path) -> TestResult<std::path::P
 fn navigation_declarations_compile_through_the_public_crate() {
     use std::{future::Future, path::PathBuf};
     use verysync_sidecar::{
-        local_api::LocalApiClient, managed::StateBackup, sync::EventOptions,
+        local_api::LocalApiClient, managed::StateBackup, sync::EventStreamPolicy,
         sync::EventSubscription,
     };
 
     fn require_future<T>(_: impl Future<Output = verysync_sidecar::Result<T>>) {}
     fn verify_types(local: &LocalApiClient, folder: PathBuf, checksum: [u8; 32]) {
-        require_future::<StateBackup>(StateBackup::open(folder, checksum, Duration::from_secs(1)));
-        require_future::<EventSubscription>(local.subscribe_index_events(EventOptions::default()));
+        require_future::<StateBackup>(StateBackup::open(
+            verysync_sidecar::LocalAbsolutePath::parse(folder).unwrap(),
+            checksum,
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(1)).unwrap(),
+        ));
+        require_future::<EventSubscription>(
+            local.subscribe_index_events(EventStreamPolicy::default(), None),
+        );
     }
 
     let _: fn(&LocalApiClient, PathBuf, [u8; 32]) = verify_types;

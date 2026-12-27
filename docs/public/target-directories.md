@@ -26,7 +26,7 @@ use std::path::Path;
 use verysync_sidecar::TargetPath;
 
 // For a local engine, construct paths with the host's native Path operations.
-let path = TargetPath::local(Path::new("synthetic-parent").join("selected-child"));
+let path = TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(Path::new("/synthetic-parent").join("selected-child"))?);
 let created = client.admin().create_target_directory(&path).await?;
 let entries = client.admin().target_directories(&path).await?;
 # let _ = (created, entries);
@@ -111,7 +111,7 @@ use verysync_sidecar::{TargetPath, admin::TargetPathBrowseOptions};
 let prefix = std::path::Path::new("/explicit").join("directory-prefix");
 let snapshot = client.admin().browse_target_paths(
     &TargetPathBrowseOptions::default()
-        .current(TargetPath::local(prefix))
+        .current(TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(prefix)?))
         .filesystem("basic"),
 ).await?;
 # let _ = snapshot.paths;

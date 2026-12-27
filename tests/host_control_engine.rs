@@ -35,8 +35,11 @@ async fn stopped_owner() -> TestResult<(PathBuf, ManagedInstance)> {
     )?;
     let mut core = ManagedInstance::start(options(&root.join("core"))?).await?;
     assert!(matches!(
-        core.request_native_file_watch_limit(0, Duration::from_secs(10))
-            .await,
+        core.request_native_file_watch_limit(
+            verysync_sidecar::managed::WatchLimitMinimum::new(0)?,
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap()
+        )
+        .await,
         Err(verysync_sidecar::Error::ManagedFailure { .. })
     ));
     let exit = crate::lifecycle::shutdown(&mut core).await?;
@@ -51,6 +54,14 @@ fn kernel_limit() -> TestResult<u64> {
             .parse()?,
     )
 }
+#[cfg(target_os = "linux")]
+fn raised_watch_limit(original: u64) -> TestResult<verysync_sidecar::managed::WatchLimitMinimum> {
+    let requested = original.checked_add(1).ok_or("kernel limit overflow")?;
+    Ok(verysync_sidecar::managed::WatchLimitMinimum::new(
+        u32::try_from(requested)?,
+    )?)
+}
+
 #[cfg(target_os = "linux")]
 fn effective_uid() -> TestResult<u32> {
     let status = std::fs::read_to_string(Path::new("/proc/self/status"))?;
@@ -70,14 +81,12 @@ async fn native_host_watch_limit_preserves_noop_refusal_and_private_state() -> T
         .map(|n| std::fs::read(core.state_directory().join(n)))
         .collect::<Result<Vec<_>, _>>()?;
     assert!(matches!(
-        core.request_native_file_watch_limit(u64::MAX, Duration::from_secs(10))
-            .await,
-        Err(verysync_sidecar::Error::InvalidConfiguration { .. })
+        verysync_sidecar::managed::WatchLimitMinimum::new(u32::MAX),
+        Err(verysync_sidecar::Error::InvalidInput { .. })
     ));
     assert!(matches!(
-        core.request_native_file_watch_limit(0, Duration::ZERO)
-            .await,
-        Err(verysync_sidecar::Error::InvalidConfiguration { .. })
+        verysync_sidecar::NonZeroTimeout::new(Duration::ZERO),
+        Err(verysync_sidecar::Error::InvalidInput { .. })
     ));
     #[cfg(unix)]
     {
@@ -89,9 +98,12 @@ async fn native_host_watch_limit_preserves_noop_refusal_and_private_state() -> T
             .join("unexpected-alias");
         std::os::unix::fs::symlink(&outside, &alias)?;
         assert!(matches!(
-            core.request_native_file_watch_limit(0, Duration::from_secs(10))
-                .await,
-            Err(verysync_sidecar::Error::UnmanagedState)
+            core.request_native_file_watch_limit(
+                verysync_sidecar::managed::WatchLimitMinimum::new(0)?,
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap()
+            )
+            .await,
+            Err(verysync_sidecar::Error::UnmanagedState { .. })
         ));
         assert!(
             std::fs::read(&outside)? == b"outside host action state",
@@ -102,7 +114,10 @@ async fn native_host_watch_limit_preserves_noop_refusal_and_private_state() -> T
     #[cfg(target_os = "linux")]
     let original = kernel_limit()?;
     let receipt = core
-        .request_native_file_watch_limit(0, Duration::from_secs(10))
+        .request_native_file_watch_limit(
+            verysync_sidecar::managed::WatchLimitMinimum::new(0)?,
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+        )
         .await?;
     assert!(receipt.tree_stopped);
     #[cfg(target_os = "linux")]
@@ -120,8 +135,8 @@ async fn native_host_watch_limit_preserves_noop_refusal_and_private_state() -> T
         );
         let denied = core
             .request_native_file_watch_limit(
-                original.checked_add(1).ok_or("kernel limit overflow")?,
-                Duration::from_secs(10),
+                raised_watch_limit(original)?,
+                verysync_sidecar::NonZeroTimeout::from_secs(10)?,
             )
             .await?;
         assert_eq!(
@@ -187,10 +202,11 @@ async fn privileged_native_watch_limit_is_raised_then_independently_restored() -
         original,
         armed: true,
     };
-    let requested = original.checked_add(1).ok_or("kernel limit overflow")?;
+    let minimum = raised_watch_limit(original)?;
+    let requested = u64::from(minimum.get());
     let (root, mut core) = stopped_owner().await?;
     let receipt = core
-        .request_native_file_watch_limit(requested, Duration::from_secs(10))
+        .request_native_file_watch_limit(minimum, verysync_sidecar::NonZeroTimeout::from_secs(10)?)
         .await?;
     assert!(receipt.tree_stopped && receipt.code == Some(0));
     assert_eq!(receipt.before, O::Value(original));

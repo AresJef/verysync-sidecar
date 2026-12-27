@@ -42,8 +42,10 @@ impl GuiPreferences {
         serde_json::from_value(serde_json::Value::Object(
             value.extra.clone().into_iter().collect(),
         ))
-        .map_err(|_| Error::InvalidConfiguration {
+        .map_err(|_| Error::InvalidInput {
             reason: "native GUI preferences do not match the required schema",
+            issue: crate::InputIssue::Missing,
+            context: crate::error::context!("AdminClient::gui_preferences", Validate),
         })
     }
 }
@@ -122,6 +124,10 @@ impl GuiPreferencesPatch {
         self.send_basic_auth_prompt = Some(value);
         self
     }
+    /// Restore the native cookie lifetime policy.
+    pub fn clear_session_cookie_duration(self) -> Self {
+        self.session_cookie_duration_seconds(0)
+    }
     /// Select a nonnegative native cookie lifetime; zero retains native policy.
     pub fn session_cookie_duration_seconds(mut self, value: u32) -> Self {
         self.session_cookie_duration_seconds = Some(value);
@@ -132,21 +138,35 @@ impl GuiPreferencesPatch {
         self.session_cookie_path = Some(value.into());
         self
     }
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub(super) fn validate_fields(&self) -> Result<()> {
+        if let Some(theme) = &self.theme {
+            crate::admin::preferences::check_text(
+                theme,
+                128,
+                crate::error::context!("GuiPreferencesPatch::validate", Validate),
+            )?;
+        }
+        if let Some(path) = &self.session_cookie_path {
+            crate::admin::preferences::check_text(
+                path,
+                crate::internal::limits::MAX_PATCH_TEXT_BYTES,
+                crate::error::context!("GuiPreferencesPatch::validate", Validate),
+            )?;
+        }
         if self
             .theme
             .as_ref()
-            .is_some_and(|s| s.len() > 128 || s.chars().any(char::is_control))
+            .is_some_and(|s| s.chars().any(char::is_control))
             || self.session_cookie_path.as_ref().is_some_and(|s| {
                 !s.starts_with('/')
-                    || s.len() > 4096
                     || s.chars().any(char::is_control)
                     || s.contains([';', '\\', '?', '#'])
             })
         {
-            return Err(Error::InvalidConfiguration {
-                reason:
-                    "GUI preference text is oversized or has an invalid theme or HTTP cookie path",
+            return Err(Error::InvalidInput {
+                reason: "GUI preferences contain an invalid theme or HTTP cookie path",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!("GuiPreferencesPatch::validate", Validate),
             });
         }
         Ok(())
@@ -158,5 +178,45 @@ impl fmt::Debug for GuiPreferencesPatch {
             .field("changes_theme", &self.theme.is_some())
             .field("changes_cookie_path", &self.session_cookie_path.is_some())
             .finish_non_exhaustive()
+    }
+}
+
+impl GuiPreferencesPatch {
+    /// Count selected wire fields, including explicit clears.
+    pub fn selected_field_count(&self) -> usize {
+        usize::from(self.metrics_without_auth.is_some())
+            + usize::from(self.theme.is_some())
+            + usize::from(self.debugging.is_some())
+            + usize::from(self.insecure_admin_access.is_some())
+            + usize::from(self.insecure_skip_hostcheck.is_some())
+            + usize::from(self.insecure_allow_frame_loading.is_some())
+            + usize::from(self.send_basic_auth_prompt.is_some())
+            + usize::from(self.session_cookie_duration_seconds.is_some())
+            + usize::from(self.session_cookie_path.is_some())
+    }
+    /// Whether no fields were selected.
+    pub fn is_empty(&self) -> bool {
+        self.selected_field_count() == 0
+    }
+    /// Explicitly clear the selected setting.
+    pub fn clear_theme(self) -> Self {
+        self.theme("")
+    }
+    /// Validate all selected fields before submission.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for an invalid field selection or incompatible values.
+    pub fn validate(&self) -> crate::Result<()> {
+        self.validate_submission().map_err(|error| {
+            crate::core::validation_at(
+                error,
+                crate::error::context!("GuiPreferencesPatch::validate", Validate),
+            )
+        })
+    }
+    fn validate_submission(&self) -> crate::Result<()> {
+        self.validate_fields()?;
+        crate::admin::preferences::validate_patch(self)
     }
 }

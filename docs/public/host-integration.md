@@ -14,17 +14,16 @@ empty dependencies section in `Cargo.toml`.
 
 ```toml
 [dependencies]
-verysync-sidecar = "0.2.0"
+verysync-sidecar = "0.3.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "time", "sync"] }
 ```
 
-Cargo can select a compatible 0.2.x version. To reproduce 0.2.0, verify that
+Cargo can select a compatible 0.3.x version. To reproduce 0.3.0, verify that
 version in your application's `Cargo.lock` and keep the lock for later builds.
 Set `VSS_SOURCE` to the source root at **the same revision as this guide**.
-It supplies only example files. The published 0.2.0 archive predates these
-hosts. Keep the shared connection module alongside the examples as shown.
+It supplies only example files. Keep the shared connection module alongside the examples as shown.
 
 ```sh
 mkdir -p examples/common
@@ -33,7 +32,7 @@ cp "$VSS_SOURCE/examples/diagnose_instance.rs" examples/
 cp "$VSS_SOURCE/examples/desktop_events.rs" examples/
 cp "$VSS_SOURCE/examples/owned_service.rs" examples/
 cargo generate-lockfile
-cargo update -p verysync-sidecar --precise 0.2.0
+cargo update -p verysync-sidecar --precise 0.3.0
 cargo build --locked --examples
 cargo run --locked --example diagnose_instance -- --help
 cargo run --locked --example desktop_events -- --help
@@ -88,7 +87,7 @@ add a field such as `"resume_after":{"engine_started_at":"2026-01-01T00:00:00Z",
 Use the exact nonblank start time and last processed sequence number from
 a standard cursor for the expected device. The number must be an integer
 from 0 through 9223372036854775806. Omit the field if no start time is available.
-The host validates the cursor with `EventOptions::resume_from` before connecting.
+The host validates the cursor with `ManagementEventSource::new(source, Some(cursor))` before connecting.
 
 After `Subscribed.`, the host keeps consuming events through a bounded queue.
 Each `Events applied: N.` line counts one more event in this run, starting at 1.

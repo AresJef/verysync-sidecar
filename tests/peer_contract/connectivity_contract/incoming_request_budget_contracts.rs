@@ -58,7 +58,10 @@ async fn incoming_request_budgets_patch_and_snapshot_edits_preserve_signed_value
             .admin()
             .change_preferences(
                 verysync_sidecar::admin::PreferenceChange::General(&patch),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                ),
             )
             .await?;
         assert!(matches!(update.original, Ok(Some(_))));

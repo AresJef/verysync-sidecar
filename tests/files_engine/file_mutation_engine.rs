@@ -17,12 +17,15 @@ fn report(stage: &str, error: &Error) {
     eprintln!("Private mutation failure stage: {stage}, error={error:?}");
     match error {
         Error::MutationOutcomeUnknown { source, .. } => report("underlying", source),
-        Error::ResourceMutationRejected { reason }
-        | Error::InvalidConfiguration { reason }
-        | Error::InvalidPath { reason } => eprintln!("Private mutation reason: {reason}"),
-        Error::Http { response }
-        | Error::AccessDenied { response }
-        | Error::InvalidResponse { response, .. } => eprintln!(
+        Error::PreconditionFailed { reason, .. } | Error::InvalidInput { reason, .. } => {
+            eprintln!("Private mutation reason: {reason}")
+        }
+        Error::Http { response, .. }
+        | Error::AccessDenied { response, .. }
+        | Error::InvalidResponse {
+            response: Some(response),
+            ..
+        } => eprintln!(
             "Private mutation response: status={} bytes={}",
             response.status(),
             response.body_bytes().len()
@@ -39,7 +42,7 @@ fn fixed_windows_directory_partial(core: &ManagedInstance, error: &Error) -> boo
         && version.os == "windows"
         && version.version == "v2.33.2"
         && matches!(error, Error::MutationOutcomeUnknown { source, .. }
-            if matches!(source.as_ref(), Error::Http { response }
+            if matches!(source.as_ref(), Error::Http { response, .. }
                 if response.status() == 500 && !response.body_bytes().is_empty()))
 }
 async fn diagnose_owned_paths(
@@ -52,7 +55,7 @@ async fn diagnose_owned_paths(
     for (role, (resource, native)) in paths.iter().enumerate() {
         let result = core.client().files().resource_info(resource).await;
         let status = match &result {
-            Err(Error::Http { response } | Error::AccessDenied { response }) => {
+            Err(Error::Http { response, .. } | Error::AccessDenied { response, .. }) => {
                 Some(response.status())
             }
             _ => None,
@@ -108,14 +111,18 @@ async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthet
     let caller_bytes = b"independent data outside the native target directory";
     std::fs::write(&caller_sample, caller_bytes)?;
     let (profile, volume) = mount(&core).await?;
-    let base = volume.clone().child("changes")?;
+    let base = volume
+        .clone()
+        .child(&verysync_sidecar::files::PathSegment::parse("changes").unwrap())?;
     for expect_write in [true, false] {
         let result = core
             .client()
             .files()
             .create_directory_and_verify(
                 DirectoryTarget::FileManager(&base),
-                OperationOptions::new(Duration::from_secs(10)),
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+                ),
             )
             .await?;
         assert_eq!(result.write.dispatched, expect_write);
@@ -130,7 +137,10 @@ async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthet
     println!("verified_directory_namespace=file-manager original_and_readback=true repeated_zero_write=true");
     let native = profile.join("changes");
     assert!(native.is_dir());
-    let nested = base.clone().child("parents")?.child("二 %.dir")?;
+    let nested = base
+        .clone()
+        .child(&verysync_sidecar::files::PathSegment::parse("parents").unwrap())?
+        .child(&verysync_sidecar::files::PathSegment::parse("二 %.dir").unwrap())?;
     assert!(
         core.client()
             .files()
@@ -144,23 +154,33 @@ async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthet
     std::fs::write(native.join("untouched.bin"), b"unrelated sibling bytes")?;
     assert!(matches!(
         core.client().files().create_resource_directory(&base).await,
-        Err(Error::ResourceAlreadyExists)
+        Err(Error::ResourceAlreadyExists { .. })
     ));
-    let source = base.clone().child("source.bin")?;
+    let source = base
+        .clone()
+        .child(&verysync_sidecar::files::PathSegment::parse("source.bin").unwrap())?;
     assert!(matches!(
         core.client()
             .files()
             .create_resource_directory(&source)
             .await,
-        Err(Error::ResourceAlreadyExists)
+        Err(Error::ResourceAlreadyExists { .. })
     ));
     assert_eq!(
         std::fs::read(native.join("source.bin"))?,
         b"source original bytes"
     );
-    let verified_copy_path = base.clone().child("verified-copy.bin")?;
-    let verified_move_path = base.clone().child("verified-move.bin")?;
-    let operation = || OperationOptions::new(Duration::from_secs(10));
+    let verified_copy_path = base
+        .clone()
+        .child(&verysync_sidecar::files::PathSegment::parse("verified-copy.bin").unwrap())?;
+    let verified_move_path = base
+        .clone()
+        .child(&verysync_sidecar::files::PathSegment::parse("verified-move.bin").unwrap())?;
+    let operation = || {
+        OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+        )
+    };
     let copied = core
         .client()
         .files()
@@ -241,7 +261,9 @@ async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthet
         b"source original bytes"
     );
     println!("native verified file copy, move, and deletion: original replies, matched SHA-256, exact paths, zero repeated deletion");
-    let copied = base.clone().child("copied 二 %.bin")?;
+    let copied = base
+        .clone()
+        .child(&verysync_sidecar::files::PathSegment::parse("copied 二 %.bin").unwrap())?;
     let result = core
         .client()
         .files()
@@ -257,13 +279,15 @@ async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthet
         std::fs::read(native.join("source.bin"))?,
         b"source original bytes"
     );
-    let existing = base.clone().child("existing.bin")?;
+    let existing = base
+        .clone()
+        .child(&verysync_sidecar::files::PathSegment::parse("existing.bin").unwrap())?;
     assert!(matches!(
         core.client()
             .files()
             .copy_resource(&source, &existing, Conflict::RejectExisting)
             .await,
-        Err(Error::ResourceAlreadyExists)
+        Err(Error::ResourceAlreadyExists { .. })
     ));
     assert_eq!(
         std::fs::read(native.join("existing.bin"))?,
@@ -301,7 +325,7 @@ async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthet
             .files()
             .move_resource(&copied, &existing, Conflict::RejectExisting)
             .await,
-        Err(Error::ResourceAlreadyExists)
+        Err(Error::ResourceAlreadyExists { .. })
     ));
     assert_eq!(
         std::fs::read(native.join("copied 二 %.bin"))?,
@@ -319,7 +343,9 @@ async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthet
         std::fs::read(native.join("existing(2).bin"))?,
         b"source original bytes"
     );
-    let moved = base.clone().child("renamed 二 %.bin")?;
+    let moved = base
+        .clone()
+        .child(&verysync_sidecar::files::PathSegment::parse("renamed 二 %.bin").unwrap())?;
     let result = core
         .client()
         .files()
@@ -355,47 +381,51 @@ async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthet
             .files()
             .write_resource_text(&base, "refused")
             .await,
-        Err(Error::ResourceMutationRejected { .. })
+        Err(Error::PreconditionFailed { .. })
     ));
-    let missing = base.clone().child("missing")?;
+    let missing = base
+        .clone()
+        .child(&verysync_sidecar::files::PathSegment::parse("missing").unwrap())?;
     assert!(matches!(
         core.client()
             .files()
             .write_resource_text(&missing, "refused")
             .await,
-        Err(Error::ResourceNotFound)
+        Err(Error::ResourceNotFound { .. })
     ));
     assert!(matches!(
         core.client()
             .files()
             .delete_resource(&base, ResourceDeleteScope::File)
             .await,
-        Err(Error::ResourceMutationRejected { .. })
+        Err(Error::PreconditionFailed { .. })
     ));
     assert!(matches!(
         core.client()
             .files()
             .delete_resource(&source, ResourceDeleteScope::RecursiveDirectory)
             .await,
-        Err(Error::ResourceMutationRejected { .. })
+        Err(Error::PreconditionFailed { .. })
     ));
     assert!(matches!(
         core.client()
             .files()
             .copy_resource(&source, &source, Conflict::OverwriteAndMerge)
             .await,
-        Err(Error::ResourceMutationRejected { .. })
+        Err(Error::PreconditionFailed { .. })
     ));
     assert!(matches!(
         core.client()
             .files()
             .move_resource(
                 &base,
-                &base.clone().child("inside")?,
+                &base
+                    .clone()
+                    .child(&verysync_sidecar::files::PathSegment::parse("inside").unwrap())?,
                 Conflict::RejectExisting
             )
             .await,
-        Err(Error::ResourceMutationRejected { .. })
+        Err(Error::PreconditionFailed { .. })
     ));
     let protected_root = ResourcePath::root(volume.volume().clone(), volume.style());
     for result in [
@@ -415,7 +445,7 @@ async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthet
             .await
             .map(|_| ()),
     ] {
-        assert!(matches!(result, Err(Error::InvalidPath { .. })));
+        assert!(matches!(result, Err(Error::InvalidInput { .. })));
     }
     let removed = core
         .client()
@@ -430,7 +460,7 @@ async fn public_resource_changes_create_copy_move_edit_and_delete_actual_synthet
             .files()
             .delete_resource(&moved, ResourceDeleteScope::File)
             .await,
-        Err(Error::ResourceNotFound)
+        Err(Error::ResourceNotFound { .. })
     ));
     assert_eq!(
         std::fs::read(native.join("untouched.bin"))?,
@@ -504,7 +534,9 @@ async fn public_directory_merges_preserve_destination_children_and_reject_cross_
     let caller_bytes = b"independent data outside the native target directory";
     std::fs::write(&caller_sample, caller_bytes)?;
     let (profile, volume) = mount(&core).await?;
-    let base = volume.clone().child("trees")?;
+    let base = volume
+        .clone()
+        .child(&verysync_sidecar::files::PathSegment::parse("trees").unwrap())?;
     core.client()
         .files()
         .create_resource_directory(&base)
@@ -513,7 +545,11 @@ async fn public_directory_merges_preserve_destination_children_and_reject_cross_
     for name in ["source", "existing", "moving", "move-destination"] {
         core.client()
             .files()
-            .create_resource_directory(&base.clone().child(name)?)
+            .create_resource_directory(
+                &base
+                    .clone()
+                    .child(&verysync_sidecar::files::PathSegment::parse(name).unwrap())?,
+            )
             .await?;
     }
     std::fs::create_dir(native.join("source").join("nested"))?;
@@ -533,13 +569,19 @@ async fn public_directory_merges_preserve_destination_children_and_reject_cross_
         native.join("existing").join("extra.txt"),
         b"destination-only bytes",
     )?;
-    let source = base.clone().child("source")?;
-    let existing = base.clone().child("existing")?;
+    let source = base
+        .clone()
+        .child(&verysync_sidecar::files::PathSegment::parse("source").unwrap())?;
+    let existing = base
+        .clone()
+        .child(&verysync_sidecar::files::PathSegment::parse("existing").unwrap())?;
     core.client()
         .files()
         .copy_resource(
             &source,
-            &base.clone().child("copy")?,
+            &base
+                .clone()
+                .child(&verysync_sidecar::files::PathSegment::parse("copy").unwrap())?,
             Conflict::RejectExisting,
         )
         .await
@@ -590,8 +632,12 @@ async fn public_directory_merges_preserve_destination_children_and_reject_cross_
         native.join("move-destination").join("extra.txt"),
         b"moving destination-only bytes",
     )?;
-    let moving = base.clone().child("moving")?;
-    let destination = base.clone().child("move-destination")?;
+    let moving = base
+        .clone()
+        .child(&verysync_sidecar::files::PathSegment::parse("moving").unwrap())?;
+    let destination = base
+        .clone()
+        .child(&verysync_sidecar::files::PathSegment::parse("move-destination").unwrap())?;
     let movement = core
         .client()
         .files()
@@ -637,28 +683,32 @@ async fn public_directory_merges_preserve_destination_children_and_reject_cross_
         verysync_sidecar::files::ResourceVolumeId::parse("unrelated-synthetic-volume")?,
         volume.style(),
     )
-    .child("protected.bin")?;
+    .child(&verysync_sidecar::files::PathSegment::parse("protected.bin").unwrap())?;
     assert!(matches!(
         core.client()
             .files()
             .copy_resource(
-                &base.clone().child("cross-source.bin")?,
+                &base.clone().child(
+                    &verysync_sidecar::files::PathSegment::parse("cross-source.bin").unwrap()
+                )?,
                 &other,
                 Conflict::RejectExisting
             )
             .await,
-        Err(Error::ResourceMutationRejected { .. })
+        Err(Error::PreconditionFailed { .. })
     ));
     assert!(matches!(
         core.client()
             .files()
             .move_resource(
-                &base.clone().child("cross-source.bin")?,
+                &base.clone().child(
+                    &verysync_sidecar::files::PathSegment::parse("cross-source.bin").unwrap()
+                )?,
                 &other,
                 Conflict::OverwriteAndMerge
             )
             .await,
-        Err(Error::ResourceMutationRejected { .. })
+        Err(Error::PreconditionFailed { .. })
     ));
     assert!(!native.join("cross-copy.bin").exists());
     assert_eq!(
@@ -703,8 +753,12 @@ async fn public_cancelled_directory_copy_reconciles_partial_merge_without_rollin
     let root = tempfile::Builder::new().prefix("vfmc-").tempdir()?.keep();
     let mut core = ManagedInstance::start(options(&root.join("c"))?).await?;
     let (profile, volume) = mount(&core).await?;
-    let source = volume.clone().child("cancel-source")?;
-    let target = volume.clone().child("cancel-target")?;
+    let source = volume
+        .clone()
+        .child(&verysync_sidecar::files::PathSegment::parse("cancel-source").unwrap())?;
+    let target = volume
+        .clone()
+        .child(&verysync_sidecar::files::PathSegment::parse("cancel-target").unwrap())?;
     core.client()
         .files()
         .create_resource_directory(&source)

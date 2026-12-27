@@ -9,7 +9,7 @@ use verysync_sidecar::{
     devices::DeviceAdvancedPatch, devices::DeviceCompression, devices::DevicePatch,
     folders::BandwidthPatch, folders::FolderScanPatch, folders::FolderState,
     folders::JoinFolderOptions, network::DeviceTransport, network::NetworkPatch, sync::EventKind,
-    sync::EventOptions, sync::EventStreamItem, *,
+    sync::EventStreamItem, sync::EventStreamPolicy, *,
 };
 
 struct Pair {
@@ -24,9 +24,13 @@ struct Pair {
 
 async fn resume_after_observing_startup_scan(client: &Client, folder: &FolderId) -> TestResult {
     let mut events = client
+        .sync()
         .subscribe_events(
-            EventOptions::default()
-                .poll_interval(Duration::from_millis(20))?
+            verysync_sidecar::sync::ManagementEventSource::default(),
+            EventStreamPolicy::default()
+                .poll_interval(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_millis(20)).unwrap(),
+                )?
                 .reconnect_attempts(0)?,
         )
         .await?;
@@ -86,7 +90,10 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
                 verysync_sidecar::admin::PreferenceChange::Network(
                     &NetworkPatch::default().reconnection_interval_seconds(5),
                 ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                ),
             )
             .await?,
     );
@@ -97,7 +104,10 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
                 verysync_sidecar::admin::PreferenceChange::General(
                     &GeneralOptionsPatch::default().disable_system_sleep_on_sync(false),
                 ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                ),
             )
             .await?,
     );
@@ -118,7 +128,10 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
                     verysync_sidecar::admin::PreferenceChange::Network(
                         &NetworkPatch::default().reconnection_interval_seconds(5),
                     ),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap(),
+                    ),
                 )
                 .await?,
         );
@@ -129,7 +142,10 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
                     verysync_sidecar::admin::PreferenceChange::General(
                         &GeneralOptionsPatch::default().disable_system_sleep_on_sync(false),
                     ),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap(),
+                    ),
                 )
                 .await?,
         );
@@ -148,7 +164,7 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
                             .allowed_transports(vec![DeviceTransport::Tcp])
                             .advanced_configuration(
                                 DeviceAdvancedPatch::default().num_connections(1),
-                            )?,
+                            ),
                     ),
                 )
                 .await?;
@@ -159,10 +175,17 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
                 .change_preferences(
                     verysync_sidecar::admin::PreferenceChange::Bandwidth(
                         &BandwidthPatch::default()
-                            .max_send_kib_per_second(1024)
+                            .max_send_kib_per_second(
+                                verysync_sidecar::RateLimitKibPerSecond::Limited(
+                                    std::num::NonZeroU32::new(1024).unwrap(),
+                                ),
+                            )
                             .limit_in_lan(true),
                     ),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap(),
+                    ),
                 )
                 .await?,
         );
@@ -183,12 +206,26 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
         let af = a
             .client()
             .folders()
-            .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
+            .join(
+                &JoinFolderOptions::new(
+                    rw,
+                    TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap()),
+                )
+                .paused(true),
+            )
             .await?;
         let bf = b
             .client()
             .folders()
-            .join(&JoinFolderOptions::new(ro, TargetPath::local(&received)).paused(true))
+            .join(
+                &JoinFolderOptions::new(
+                    ro,
+                    TargetPath::local(
+                        verysync_sidecar::LocalAbsolutePath::parse(&received).unwrap(),
+                    ),
+                )
+                .paused(true),
+            )
             .await?;
         for (client, folder) in [
             (a.client(), &af.configuration.id),
@@ -266,7 +303,10 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
                     verysync_sidecar::admin::PreferenceChange::General(
                         &GeneralOptionsPatch::default().max_folder_concurrency(limit),
                     ),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap(),
+                    ),
                 )
                 .await?,
         );
@@ -285,7 +325,9 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
             pair.sender
                 .restart(
                     None,
-                    verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
+                    ),
                 )
                 .await?
                 .transition
@@ -338,14 +380,18 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
         }
         let mut events = b
             .client()
+            .sync()
             .subscribe_events(
-                EventOptions::default()
-                    .poll_interval(Duration::from_millis(20))?
+                verysync_sidecar::sync::ManagementEventSource::default(),
+                EventStreamPolicy::default()
+                    .poll_interval(
+                        verysync_sidecar::NonZeroTimeout::new(Duration::from_millis(20)).unwrap(),
+                    )?
                     .queue_capacity(128)?
                     .reconnect_attempts(0)?,
             )
             .await?;
-        let mut last_id = events.cursor().last_id;
+        let mut last_id = events.cursor().last_id();
         let mut states = ["idle".to_owned(), "idle".to_owned()];
         let mut seen = [false; 2];
         let mut max_syncing = 0;
@@ -395,8 +441,8 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
                             EventStreamItem::Event(event) => event,
                             _ => return Err("native state event continuity lost".into()),
                         };
-                        assert!(event.cursor.last_id > last_id);
-                        last_id = event.cursor.last_id;
+                        assert!(event.cursor.last_id() > last_id);
+                        last_id = event.cursor.last_id();
                         if event.kind != EventKind::StateChanged { continue; }
                         let Some(index) = pairs.iter().position(|p| event.data()["folder"] == p.b.as_str()) else { continue; };
                         let from = event.data()["from"].as_str().ok_or("native state from missing")?;
@@ -415,7 +461,7 @@ async fn native_folder_concurrency_has_ordered_single_and_double_sync_effects() 
                                 _ => "<unrecognized>".to_owned(),
                             };
                             history.push(serde_json::json!({
-                                "event_id":event.cursor.last_id,"folder_index":index,
+                                "event_id":event.cursor.last_id(),"folder_index":index,
                                 "from":label(from),"to":label(to),
                                 "delivered_ns":observation_started.elapsed().as_nanos()
                             }));

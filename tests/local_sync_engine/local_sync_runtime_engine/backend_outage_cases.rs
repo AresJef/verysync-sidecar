@@ -2,8 +2,8 @@
 use super::{finished_run, options, ready_preview, snapshot, storage_service, TestResult};
 use std::time::{Duration, Instant};
 use verysync_sidecar::{
-    sync::CreateLocalSyncJob, sync::LocalSyncJobPatch, sync::LocalSyncMode, sync::StorageEndpoint,
-    sync::StorageProtocol, Error, ManagedInstance, TargetPath,
+    sync::CreateLocalSyncJob, sync::LocalSyncJobPatch, sync::LocalSyncMode, sync::StorageProtocol,
+    Error, ManagedInstance, TargetPath,
 };
 
 fn native_failure<T>(result: verysync_sidecar::Result<T>) -> TestResult<u16> {
@@ -14,7 +14,7 @@ fn native_failure<T>(result: verysync_sidecar::Result<T>) -> TestResult<u16> {
         error = *source;
     }
     let response = match error {
-        Error::Api { response, .. } | Error::Http { response } => response,
+        Error::Api { response, .. } | Error::Http { response, .. } => response,
         other => {
             return Err(
                 format!("backend outage lacks a completed native response: {other:?}").into(),
@@ -46,16 +46,16 @@ async fn effects(protocol: StorageProtocol) -> TestResult {
     )?;
     // Observe the native backend's completed refusal. The SDK's default timeout
     // remains unchanged, as do the independent in-flight/Stop tests.
-    let mut core = ManagedInstance::start(
-        options(&root.join("core"))?.management_request_timeout(Duration::from_secs(30))?,
-    )
+    let mut core = ManagedInstance::start(options(&root.join("core"))?.management_request_timeout(
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
+    ))
     .await?;
     let result = async {
         let identity = core.client().instance().device_id.clone();
         let job = core.client().local_sync().create_job(
             &CreateLocalSyncJob::new("backend request boundary",
-                StorageEndpoint::local(TargetPath::local(&source))?,
-                peer.endpoint.clone(), LocalSyncMode::MirrorAToB)?.ignore_permissions(true),
+                verysync_sidecar::sync::StorageTarget::new(verysync_sidecar::sync::StorageBackend::Basic(TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap())),1,verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault)?,
+                peer.endpoint.clone(), LocalSyncMode::MirrorAToB { delete_extraneous:false })?.ignore_permissions(true),
         ).await?;
         let preview = ready_preview(&core, &job.job_id).await?;
         let run = core.client().local_sync().run_preview(&job.job_id, &preview.id, &verysync_sidecar::sync::LocalSyncSelection::all()).await?;
@@ -69,7 +69,7 @@ async fn effects(protocol: StorageProtocol) -> TestResult {
         let probe_status = native_failure(core.client().local_sync().probe_storage_endpoint(&peer.endpoint).await)?;
         let probe_elapsed_ms = started.elapsed().as_millis();
         let started = Instant::now();
-        let browse_status = native_failure(core.client().local_sync().browse_storage_endpoint(&peer.endpoint, "").await)?;
+        let browse_status = native_failure(core.client().local_sync().browse_storage_endpoint(&peer.endpoint, &verysync_sidecar::folders::FolderScope::Root).await)?;
         let browse_elapsed_ms = started.elapsed().as_millis();
         assert_eq!(snapshot(&peer.share)?, before);
         assert_eq!(std::fs::read(source.join(initial_name))?, initial);
@@ -77,10 +77,10 @@ async fn effects(protocol: StorageProtocol) -> TestResult {
         assert!(!source.join(recovered_name).exists());
         let mut recovered = storage_service::Service::start(protocol, &root, Duration::ZERO)?;
         let recovery = async {
-            assert_ne!(serde_json::to_value(&recovered.endpoint)?["uri"],
-                       serde_json::to_value(&peer.endpoint)?["uri"]);
+            assert_ne!(serde_json::to_value(recovered.endpoint.endpoint())?["uri"],
+                       serde_json::to_value(peer.endpoint.endpoint())?["uri"]);
             let updated = core.client().local_sync().update_job(&job.job_id,
-                &LocalSyncJobPatch::default().side_b(recovered.endpoint.clone())).await?;
+                &LocalSyncJobPatch::default().target_b(recovered.endpoint.clone())).await?;
             assert!(updated.requested_fields_match);
             assert_eq!(snapshot(&recovered.share)?, before);
             std::fs::write(source.join(recovered_name), &later)?;

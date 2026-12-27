@@ -52,18 +52,25 @@ async fn native_receive_encrypted_group_keeps_registration_and_peer_setting() ->
         .client()
         .folders()
         .create(
-            &CreateFolderOptions::new(folder_id.clone(), TargetPath::local(&source)).paused(true),
+            &CreateFolderOptions::new(
+                folder_id.clone(),
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap()),
+            )
+            .paused(true),
         )
         .await?;
     let receive = receiver
         .client()
         .folders()
         .create(
-            &CreateFolderOptions::new(folder_id, TargetPath::local(&stored))
-                .paused(true)
-                .advanced_configuration(
-                    FolderAdvancedPatch::default().folder_type(FolderType::ReceiveEncrypted),
-                )?,
+            &CreateFolderOptions::new(
+                folder_id,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&stored).unwrap()),
+            )
+            .paused(true)
+            .advanced_configuration(
+                FolderAdvancedPatch::default().folder_type(FolderType::ReceiveEncrypted),
+            )?,
         )
         .await?;
     let receive_type = receive.advanced_configuration()?.folder_type;
@@ -103,8 +110,14 @@ async fn native_receive_encrypted_group_keeps_registration_and_peer_setting() ->
         .change_peer_and_verify(
             &send.id,
             &receiver_id,
-            FolderPeerChange::EncryptionPassword(Some(synthetic_password)),
-            OperationOptions::new(Duration::from_secs(15)),
+            FolderPeerChange::EncryptionPassword(
+                &verysync_sidecar::folders::FolderPeerEncryption::Set(
+                    verysync_sidecar::folders::EncryptionPassword::parse(synthetic_password)?,
+                ),
+            ),
+            OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
+            ),
         )
         .await?;
     assert!(encryption.write.dispatched && encryption.write.response_complete);
@@ -116,7 +129,7 @@ async fn native_receive_encrypted_group_keeps_registration_and_peer_setting() ->
     let mut payload_observation = None;
     if receive_type == Some(FolderType::ReceiveEncrypted) && retained {
         let mark_untrusted = DevicePatch::default()
-            .advanced_configuration(DeviceAdvancedPatch::default().untrusted(true))?;
+            .advanced_configuration(DeviceAdvancedPatch::default().untrusted(true));
         assert!(
             sender
                 .client()
@@ -170,7 +183,7 @@ async fn native_receive_encrypted_group_keeps_registration_and_peer_setting() ->
     assert_eq!(fs::read(sentinel)?, b"unrelated caller data");
     let stop = sender
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
@@ -197,8 +210,13 @@ async fn native_receive_encrypted_group_keeps_registration_and_peer_setting() ->
             .client()
             .folders()
             .create(
-                &CreateFolderOptions::new(receive.id.clone(), TargetPath::local(&recovered))
-                    .paused(true),
+                &CreateFolderOptions::new(
+                    receive.id.clone(),
+                    TargetPath::local(
+                        verysync_sidecar::LocalAbsolutePath::parse(&recovered).unwrap(),
+                    ),
+                )
+                .paused(true),
             )
             .await?;
         let remote = DevicePatch::default()
@@ -245,12 +263,18 @@ async fn native_receive_encrypted_group_keeps_registration_and_peer_setting() ->
         let configured = restore
             .client()
             .folders()
-            .set_peer_encryption_password(&local.id, &receiver_id, Some(wrong_password))
+            .set_peer_encryption_password(
+                &local.id,
+                &receiver_id,
+                &verysync_sidecar::folders::FolderPeerEncryption::Set(
+                    verysync_sidecar::folders::EncryptionPassword::parse(wrong_password)?,
+                ),
+            )
             .await?;
         assert!(configured.requested_password_matches);
         assert_eq!(configured.password_is_set, Some(true));
         let mark_untrusted = DevicePatch::default()
-            .advanced_configuration(DeviceAdvancedPatch::default().untrusted(true))?;
+            .advanced_configuration(DeviceAdvancedPatch::default().untrusted(true));
         assert!(
             restore
                 .client()
@@ -367,14 +391,22 @@ async fn native_receive_encrypted_group_keeps_registration_and_peer_setting() ->
         let corrected = restore
             .client()
             .folders()
-            .set_peer_encryption_password(&local.id, &receiver_id, Some(synthetic_password))
+            .set_peer_encryption_password(
+                &local.id,
+                &receiver_id,
+                &verysync_sidecar::folders::FolderPeerEncryption::Set(
+                    verysync_sidecar::folders::EncryptionPassword::parse(synthetic_password)?,
+                ),
+            )
             .await?;
         assert!(corrected.requested_password_matches && corrected.password_is_set == Some(true));
         eprintln!("native encrypted phase: restart with the corrected password");
         restore
             .restart(
                 None,
-                verysync_sidecar::OperationOptions::new(Duration::from_secs(20)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(20)).unwrap(),
+                ),
             )
             .await?
             .transition
@@ -434,7 +466,7 @@ async fn native_receive_encrypted_group_keeps_registration_and_peer_setting() ->
                 .paused
         );
         let clear_untrusted = DevicePatch::default()
-            .advanced_configuration(DeviceAdvancedPatch::default().untrusted(false))?;
+            .advanced_configuration(DeviceAdvancedPatch::default().untrusted(false));
         assert!(
             restore
                 .client()
@@ -446,7 +478,11 @@ async fn native_receive_encrypted_group_keeps_registration_and_peer_setting() ->
         let cleared = restore
             .client()
             .folders()
-            .set_peer_encryption_password(&local.id, &receiver_id, None)
+            .set_peer_encryption_password(
+                &local.id,
+                &receiver_id,
+                &verysync_sidecar::folders::FolderPeerEncryption::Clear,
+            )
             .await?;
         password_clear_matches =
             cleared.requested_password_matches && cleared.password_is_set == Some(false);
@@ -461,7 +497,7 @@ async fn native_receive_encrypted_group_keeps_registration_and_peer_setting() ->
         assert_eq!(fs::read(recovered.join(name))?, fixture);
         let stop = restore
             .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(10),
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
             ))
             .await
             .and_then(crate::lifecycle::confirmed_exit)?;
@@ -470,7 +506,7 @@ async fn native_receive_encrypted_group_keeps_registration_and_peer_setting() ->
     }
     let stop = receiver
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;

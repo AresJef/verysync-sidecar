@@ -214,11 +214,34 @@ impl ShutdownRequestTracking {
 #[derive(Default)]
 pub(crate) struct ShutdownAdmission {
     retired: AtomicBool,
+    // Shared by all observers of this generation, including repeated waits.
+    cleanup_failure: std::sync::OnceLock<(&'static str, std::io::Error)>,
     caller_deadline: EvidenceMutex<Option<Instant>>,
     dispatch: Arc<Mutex<()>>,
 }
 
 impl ShutdownAdmission {
+    pub(super) fn record_cleanup_failure(&self, error: Error) {
+        if let Error::LocalIo {
+            operation, source, ..
+        } = error
+        {
+            self.cleanup_failure.get_or_init(|| (operation, source));
+        }
+    }
+
+    pub(super) fn cleanup_error(&self) -> Option<Error> {
+        let (operation, source) = self.cleanup_failure.get()?;
+        let source = source
+            .raw_os_error()
+            .map_or_else(|| source.kind().into(), std::io::Error::from_raw_os_error);
+        Some(Error::local_io(
+            operation,
+            source,
+            crate::error::context!("ManagedInstance::wait_for_exit", Dispatch),
+        ))
+    }
+
     pub(super) fn extend_cleanup(&self, deadline: tokio::time::Instant) {
         let mut caller = self
             .caller_deadline
@@ -255,20 +278,18 @@ impl ShutdownAdmission {
     }
 }
 
-pub(super) fn deadline(timeout: Duration) -> Result<tokio::time::Instant> {
-    tokio::runtime::Handle::try_current().map_err(|_| Error::InvalidConfiguration {
-        reason: "owned lifecycle operations require a Tokio runtime with I/O and timers",
-    })?;
-    if timeout.is_zero() {
-        return Err(Error::InvalidConfiguration {
-            reason: "owned lifecycle deadline must be nonzero",
-        });
-    }
+pub(super) fn deadline(timeout: crate::NonZeroTimeout) -> Result<tokio::time::Instant> {
+    crate::error::require_runtime(crate::error::context!(
+        "ManagedInstance::shutdown",
+        Preflight
+    ))?;
     Instant::now()
-        .checked_add(timeout)
+        .checked_add(timeout.as_duration())
         .map(tokio::time::Instant::from_std)
-        .ok_or(Error::InvalidConfiguration {
+        .ok_or(Error::InvalidInput {
             reason: "owned lifecycle deadline is not representable",
+            issue: crate::InputIssue::OutOfRange,
+            context: crate::error::context!("ManagedInstance::force_stop", Validate),
         })
 }
 
@@ -297,12 +318,20 @@ impl ManagedInstance {
     /// whichever is shorter. If its result is uncertain, the remaining time
     /// goes to passive observation of this same owner. The report distinguishes
     /// the request, actual exit, and release of the private state.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the operation deadline cannot be established. Inspect
+    /// `Ok(report)` for the shutdown result, process exit and state release.
     pub async fn shutdown(&mut self, options: OperationOptions) -> Result<ManagedShutdownReport> {
-        let context = options.start()?;
-        let report = Box::pin(self.shutdown_before(&context, context.deadline)).await;
-        context.finish_diagnostics(report.operation_summary().completion);
-        context.phase(OperationPhase::Finished);
-        Ok(report)
+        crate::error::at_entry!("ManagedInstance::shutdown", async move {
+            let context = options.start()?;
+            let report = Box::pin(self.shutdown_before(&context, context.deadline)).await;
+            context.finish_diagnostics(report.operation_summary().completion);
+            context.phase(OperationPhase::Finished);
+            Ok(report)
+        })
+        .await
     }
 
     pub(super) async fn shutdown_before(
@@ -333,7 +362,7 @@ impl ManagedInstance {
                         context.phase(OperationPhase::Verifying);
                         self.observe_control_exit(
                             &generation,
-                            remaining_until(deadline, CONFIRM_EXIT)?,
+                            crate::NonZeroTimeout::new(remaining_until(deadline, CONFIRM_EXIT)?)?,
                         )
                         .await
                     })
@@ -363,22 +392,32 @@ impl ManagedInstance {
     /// whether the owner thread actually requested termination. An already exited
     /// program returns its existing observation. Cancelling this wait does not
     /// undo an already delivered termination request.
-    pub async fn force_stop(&mut self, timeout: Duration) -> Result<ManagedExit> {
-        let deadline = deadline(timeout)?;
-        self.shutdown_admission.extend_cleanup(deadline);
-        let forced = async {
-            if self.exit_snapshot().is_none() {
-                // A closed control channel can mean that normal exit won
-                // the race. The exit observer distinguishes this from loss.
-                let _ = self.request_force_cleanup();
-            }
-            self.observe_exit().await
-        };
-        tokio::time::timeout_at(deadline, forced)
-            .await
-            .map_err(|_| Error::Timeout {
-                operation: "confirm explicit owned termination",
-            })?
+    ///
+    /// # Errors
+    ///
+    /// Returns `Timeout` if termination cannot be confirmed in time. Check the process and state
+    /// lock before another start.
+    pub async fn force_stop(&mut self, timeout: crate::NonZeroTimeout) -> Result<ManagedExit> {
+        crate::error::at_entry!("ManagedInstance::force_stop", async move {
+            let deadline = deadline(timeout)?;
+            self.shutdown_admission.extend_cleanup(deadline);
+            let forced = async {
+                if self.exit_snapshot().is_none() {
+                    // A closed control channel can mean that normal exit won
+                    // the race. The exit observer distinguishes this from loss.
+                    let _ = self.request_force_cleanup();
+                }
+                self.observe_exit().await
+            };
+            tokio::time::timeout_at(deadline, forced)
+                .await
+                .map_err(|_| Error::Timeout {
+                    operation: "confirm explicit owned termination",
+                    source: None,
+                    context: crate::error::context!("ManagedInstance::force_stop", Receive),
+                })?
+        })
+        .await
     }
 }
 
@@ -393,8 +432,8 @@ mod tests {
             Err(Error::Timeout { .. })
         ));
         assert!(matches!(
-            deadline(Duration::ZERO),
-            Err(Error::InvalidConfiguration { .. })
+            crate::NonZeroTimeout::new(Duration::ZERO),
+            Err(Error::InvalidInput { .. })
         ));
     }
 

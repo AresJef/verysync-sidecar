@@ -14,7 +14,7 @@ use verysync_sidecar::{
     sync::CreateLocalSyncJob, sync::LocalSyncActionRange, sync::LocalSyncConflictPolicy,
     sync::LocalSyncConflictResolution, sync::LocalSyncConflictSide, sync::LocalSyncJobId,
     sync::LocalSyncMode, sync::LocalSyncPreview, sync::LocalSyncPreviewId,
-    sync::LocalSyncSelection, sync::StorageEndpoint, sync::StorageProtocol, *,
+    sync::LocalSyncSelection, sync::StorageProtocol, *,
 };
 async fn analyze(core: &ManagedInstance, id: &LocalSyncJobId) -> TestResult<LocalSyncPreview> {
     let op = core.client().local_sync().start_preview(id).await?;
@@ -58,7 +58,7 @@ async fn run(
         Ok(run) => run,
         Err(error) => {
             eprintln!("synthetic protocol start failure phase: {phase}");
-            storage_diagnostic::native_rejection(&error, &peer.endpoint, root);
+            storage_diagnostic::native_rejection(&error, peer.endpoint.endpoint(), root);
             return Err(error.into());
         }
     };
@@ -67,7 +67,7 @@ async fn run(
             let observed = match core.client().local_sync().run(id).await {
                 Ok(value) => value,
                 Err(error) => {
-                    storage_diagnostic::native_rejection(&error, &peer.endpoint, root);
+                    storage_diagnostic::native_rejection(&error, peer.endpoint.endpoint(), root);
                     return Err(error.into());
                 }
             };
@@ -87,8 +87,8 @@ fn remote(
     service: &storage_service::Service,
     protocol: StorageProtocol,
     name: &str,
-) -> TestResult<StorageEndpoint> {
-    let mut uri = url::Url::parse(service.endpoint.uri())?;
+) -> TestResult<verysync_sidecar::sync::StorageTarget> {
+    let mut uri = url::Url::parse(service.endpoint.endpoint().uri())?;
     uri.path_segments_mut()
         .map_err(|_| "URI path unavailable")?
         .pop_if_empty()
@@ -96,23 +96,19 @@ fn remote(
         .push("");
     let user = service
         .endpoint
+        .endpoint()
         .extra()
         .get("user")
         .and_then(serde_json::Value::as_str)
         .ok_or("synthetic user missing")?;
     let password = service
         .endpoint
+        .endpoint()
         .extra()
         .get("password")
         .and_then(serde_json::Value::as_str)
         .ok_or("synthetic password missing")?;
-    let mut e = StorageEndpoint::remote(protocol, uri.as_str())?
-        .credentials(user, password)?
-        .connection_timeout_seconds(6);
-    if protocol == StorageProtocol::Sftp {
-        e = e.insecure_tls(true)?;
-    }
-    Ok(e)
+    Ok(storage_service::remote_target(protocol, uri.as_str())?.credentials(user, password)?)
 }
 fn set_file(path: &Path, bytes: &[u8], seconds: u64) -> TestResult {
     std::fs::write(path, bytes)?;
@@ -141,9 +137,17 @@ async fn effects(protocol: StorageProtocol) -> TestResult {
         .create_job(
             &CreateLocalSyncJob::new(
                 "reverse protocol",
-                StorageEndpoint::local(TargetPath::local(&a))?,
+                verysync_sidecar::sync::StorageTarget::new(
+                    verysync_sidecar::sync::StorageBackend::Basic(TargetPath::local(
+                        verysync_sidecar::LocalAbsolutePath::parse(&a).unwrap(),
+                    )),
+                    1,
+                    verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+                )?,
                 remote(&peer, protocol, "reverse")?,
-                LocalSyncMode::MirrorBToA,
+                LocalSyncMode::MirrorBToA {
+                    delete_extraneous: false,
+                },
             )?
             .ignore_permissions(true),
         )
@@ -187,12 +191,19 @@ async fn effects(protocol: StorageProtocol) -> TestResult {
             .create_job(
                 &CreateLocalSyncJob::new(
                     name,
-                    StorageEndpoint::local(TargetPath::local(&a))?,
+                    verysync_sidecar::sync::StorageTarget::new(
+                        verysync_sidecar::sync::StorageBackend::Basic(TargetPath::local(
+                            verysync_sidecar::LocalAbsolutePath::parse(&a).unwrap(),
+                        )),
+                        1,
+                        verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+                    )?,
                     remote(&peer, protocol, name)?,
-                    LocalSyncMode::Bidirectional,
+                    LocalSyncMode::Bidirectional {
+                        conflict_policy: policy,
+                    },
                 )?
-                .ignore_permissions(true)
-                .conflict_policy(policy)?,
+                .ignore_permissions(true),
             )
             .await?;
         let p = analyze(&core, &job.job_id).await?;
@@ -225,7 +236,14 @@ async fn effects(protocol: StorageProtocol) -> TestResult {
             let actions = core
                 .client()
                 .local_sync()
-                .preview_actions(&job.job_id, &p.id, 0, 100)
+                .preview_actions(
+                    &job.job_id,
+                    &p.id,
+                    verysync_sidecar::sync::OffsetPage::new(
+                        0,
+                        verysync_sidecar::PageSize::new(100)?,
+                    )?,
+                )
                 .await?;
             assert!(actions
                 .iter()
@@ -238,7 +256,7 @@ async fn effects(protocol: StorageProtocol) -> TestResult {
                     &job.job_id,
                     &old,
                     &LocalSyncConflictResolution::at_path(
-                        "conflict.bin",
+                        &verysync_sidecar::RelativeSubpath::parse("conflict.bin")?,
                         LocalSyncConflictSide::A,
                     )?,
                 )
@@ -277,7 +295,14 @@ async fn effects(protocol: StorageProtocol) -> TestResult {
             let actions = core
                 .client()
                 .local_sync()
-                .preview_actions(&job.job_id, &p.id, 0, 100)
+                .preview_actions(
+                    &job.job_id,
+                    &p.id,
+                    verysync_sidecar::sync::OffsetPage::new(
+                        0,
+                        verysync_sidecar::PageSize::new(100)?,
+                    )?,
+                )
                 .await?;
             let chosen = actions
                 .iter()

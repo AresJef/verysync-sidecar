@@ -42,6 +42,41 @@ pub(super) fn extract(
     Ok(digest)
 }
 
+fn zip_error(operation: &'static str, error: rawzip::Error) -> crate::Error {
+    if matches!(error.kind(), rawzip::ErrorKind::IO(_)) {
+        if let rawzip::ErrorKind::IO(source) = error.into_kind() {
+            return archive_read_error(operation, source);
+        }
+        unreachable!("the ZIP error was checked before moving it");
+    }
+    artifact_error(operation, error)
+}
+
+fn artifact_error(
+    reason: &'static str,
+    source: impl std::error::Error + Send + Sync + 'static,
+) -> crate::Error {
+    crate::Error::InvalidArtifact {
+        kind: crate::ArtifactKind::Archive,
+        reason,
+        source: Some(crate::OpaqueError::new(
+            source,
+            crate::ErrorCategory::LocalSystem,
+        )),
+        context: crate::error::context!("DownloadOptions::prepare", Verify),
+    }
+}
+
+fn archive_read_error(operation: &'static str, source: std::io::Error) -> crate::Error {
+    if source.get_ref().is_none() {
+        return io(operation, source);
+    }
+    match source.downcast::<crate::Error>() {
+        Ok(cause) => cause,
+        Err(source) => artifact_error(operation, source),
+    }
+}
+
 fn extract_archive(
     input: File,
     format: ArchiveFormat,
@@ -55,7 +90,7 @@ fn extract_archive(
         ArchiveFormat::Zip => {
             let mut buffer = vec![0; rawzip::RECOMMENDED_BUFFER_SIZE];
             let zip = rawzip::ZipArchive::from_file(input, &mut buffer)
-                .map_err(|_| rejected("invalid ZIP archive"))?;
+                .map_err(|source| zip_error("invalid ZIP archive", source))?;
             let expected_count = zip.entries_hint();
             if expected_count > MAX_MEMBERS as u64 {
                 return Err(rejected("archive contains too many members"));
@@ -66,7 +101,7 @@ fn extract_archive(
             let mut entries = zip.entries(&mut buffer);
             while let Some(member) = entries
                 .next_entry()
-                .map_err(|_| rejected("invalid ZIP member"))?
+                .map_err(|source| zip_error("invalid ZIP member", source))?
             {
                 check()?;
                 count += 1;
@@ -90,7 +125,7 @@ fn extract_archive(
                 }
                 let local = zip
                     .get_entry(member.wayfinder())
-                    .map_err(|_| rejected("invalid ZIP local header"))?;
+                    .map_err(|source| zip_error("invalid ZIP local header", source))?;
                 let range = local.compressed_data_range();
                 if range.1 > zip.directory_offset()
                     || ranges
@@ -142,14 +177,15 @@ fn extract_archive(
             let mut archive = tar::Archive::new(&mut bounded);
             let entries = archive
                 .entries()
-                .map_err(|_| rejected("invalid tar archive"))?
+                .map_err(|source| archive_read_error("invalid tar archive", source))?
                 .raw(true);
             for (index, entry) in entries.enumerate() {
                 if index >= MAX_MEMBERS {
                     return Err(rejected("archive contains too many members"));
                 }
-                let mut member =
-                    entry.map_err(|_| rejected("invalid or interrupted tar member"))?;
+                let mut member = entry.map_err(|source| {
+                    archive_read_error("invalid or interrupted tar member", source)
+                })?;
                 let name = checked_name(&member.path_bytes(), &mut seen)?;
                 let kind = member.header().entry_type();
                 if !(kind.is_file() || kind.is_dir()) {
@@ -165,8 +201,9 @@ fn extract_archive(
                 }
             }
             // Consume the gzip trailer and reject corrupt or oversized trailing streams.
-            std::io::copy(&mut bounded, &mut std::io::sink())
-                .map_err(|_| rejected("invalid, oversized or interrupted gzip stream"))?;
+            std::io::copy(&mut bounded, &mut std::io::sink()).map_err(|source| {
+                archive_read_error("invalid, oversized or interrupted gzip stream", source)
+            })?;
         }
     }
     check()?;
@@ -182,7 +219,10 @@ fn checked_name(raw: &[u8], seen: &mut HashSet<String>) -> Result<String> {
         || name.contains(['\\', '\0', ':'])
         || name.split('/').any(|part| matches!(part, "" | "." | ".."))
     {
-        return Err(rejected("archive contains an unsafe path"));
+        return Err(crate::Error::SafetyRejected {
+            rule: crate::SafetyRule::ArchiveMember,
+            context: crate::error::context!("DownloadOptions::prepare", Verify),
+        });
     }
     if !seen.insert(name.to_owned()) {
         return Err(rejected("archive contains duplicate paths"));
@@ -203,9 +243,9 @@ fn copy_program(
     let mut buffer = [0_u8; 64 * 1024];
     loop {
         check()?;
-        let n = input
-            .read(&mut buffer)
-            .map_err(|_| rejected("executable member is corrupt or interrupted"))?;
+        let n = input.read(&mut buffer).map_err(|source| {
+            archive_read_error("executable member is corrupt or interrupted", source)
+        })?;
         if n == 0 {
             break;
         }
@@ -230,7 +270,7 @@ struct Bounded<R, F> {
 }
 impl<R: Read, F: FnMut() -> Result<()>> Read for Bounded<R, F> {
     fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
-        (self.check)().map_err(|_| std::io::Error::other("archive operation ended"))?;
+        (self.check)().map_err(std::io::Error::other)?;
         let limit = output
             .len()
             .min(64 * 1024)

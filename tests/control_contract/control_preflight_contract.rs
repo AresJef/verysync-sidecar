@@ -93,8 +93,9 @@ impl Witness {
     async fn gui(&self) -> Client {
         Client::connect(
             ConnectOptions::new(self.endpoint.clone(), ApiKey::new(KEY).unwrap())
-                .request_timeout(Duration::from_secs(5))
-                .unwrap()
+                .request_timeout(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(5)).unwrap(),
+                )
                 .version_policy(VersionPolicy::AllowUnverified),
         )
         .await
@@ -105,8 +106,9 @@ impl Witness {
         LocalApiClient::connect(
             LocalApiConnectOptions::new(self.endpoint.clone())
                 .unwrap()
-                .request_timeout(Duration::from_secs(5))
-                .unwrap(),
+                .request_timeout(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(5)).unwrap(),
+                ),
         )
         .await
         .unwrap()
@@ -115,6 +117,83 @@ impl Witness {
     async fn confirm(self) {
         self.task.await.expect("exact read-only witness");
     }
+}
+
+#[tokio::test]
+async fn unknown_server_os_does_not_blame_local_sync_arguments(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use verysync_sidecar::{
+        sync::{
+            CreateLocalSyncJob, LocalSyncJob, LocalSyncJobPatch, LocalSyncMode,
+            LocalSyncRegistrationChange, NativeTimeoutOverride, StorageBackend, StorageTarget,
+        },
+        NonZeroTimeout, OperationOptions, PathStyle, TargetPath,
+    };
+
+    let server = Witness::start(
+        true,
+        vec![
+            version("/rest/system/version", "v2.33.2", "plan9", "amd64"),
+            identity("/rest/system/status", DEVICE),
+        ],
+    )
+    .await;
+    let client = server.gui().await;
+    let local = client.local_sync();
+    let target = |path| {
+        StorageTarget::new(
+            StorageBackend::Basic(TargetPath::remote(PathStyle::Unix, path)?),
+            1,
+            NativeTimeoutOverride::NativeDefault,
+        )
+    };
+    let options = CreateLocalSyncJob::new(
+        "job",
+        target("/source")?,
+        target("/target")?,
+        LocalSyncMode::MirrorAToB {
+            delete_extraneous: false,
+        },
+    )?;
+    let expected: LocalSyncJob = serde_json::from_value(json!({
+        "jobId":"job", "label":"old", "group":"group",
+        "sideA":{"fsType":"basic","uri":"/source","transfers":1},
+        "sideB":{"fsType":"basic","uri":"/target","transfers":1},
+        "mode":"mirror_a_to_b","enabled":true,"syncOnStartup":false,
+        "deleteExtraneous":false,"scheduleMode":"off"
+    }))?;
+    let patch = LocalSyncJobPatch::default().label("new");
+    let change = LocalSyncRegistrationChange::Update {
+        expected: &expected,
+        patch: &patch,
+    };
+    let operation = OperationOptions::new(NonZeroTimeout::from_secs(5)?);
+    for (entry, error) in [
+        (
+            "LocalSyncClient::create_job",
+            local.create_job(&options).await.unwrap_err(),
+        ),
+        (
+            "LocalSyncClient::update_job",
+            local
+                .update_job(&expected.job_id, &patch)
+                .await
+                .unwrap_err(),
+        ),
+        (
+            "LocalSyncClient::change_registration_and_verify",
+            local
+                .change_registration_and_verify(change, operation)
+                .await
+                .unwrap_err(),
+        ),
+    ] {
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert_eq!(error.location().entry(), entry);
+        assert_eq!(error.location().parameter(), None, "{entry}");
+    }
+    server.confirm().await;
+    Ok(())
 }
 
 #[tokio::test]
@@ -335,7 +414,11 @@ async fn local_api_preflight_requires_any_reported_pagination_to_match() {
                 "a different page or limit cannot confirm the selected read"
             );
             assert_eq!(observed.license, PreflightLicense::Unobserved);
-            let Error::InvalidResponse { response, .. } = observed.issue.unwrap() else {
+            let Error::InvalidResponse {
+                response: Some(response),
+                ..
+            } = observed.issue.unwrap()
+            else {
                 panic!("the contradictory metadata must be preserved as a response error");
             };
             assert_eq!(response.status(), 200);

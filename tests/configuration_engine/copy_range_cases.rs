@@ -103,7 +103,7 @@ async fn native_copy_range_methods_reuse_old_blocks_and_preserve_bytes() -> Test
         .create(
             &CreateDeviceOptions::new(sender_id.clone()).settings(
                 DevicePatch::default()
-                    .advanced_configuration(DeviceAdvancedPatch::default().num_connections(1))?
+                    .advanced_configuration(DeviceAdvancedPatch::default().num_connections(1))
                     .addresses(vec!["dynamic".into()])
                     .allowed_transports(vec![DeviceTransport::Tcp]),
             ),
@@ -145,7 +145,10 @@ async fn native_copy_range_methods_reuse_old_blocks_and_preserve_bytes() -> Test
         let destination_folder = receiver
             .client()
             .folders()
-            .join(&JoinFolderOptions::new(right, TargetPath::local(&to)).paused(true))
+            .join(
+                &JoinFolderOptions::new(right, TargetPath::local(LocalAbsolutePath::parse(&to)?))
+                    .paused(true),
+            )
             .await?
             .configuration
             .id;
@@ -183,7 +186,7 @@ async fn native_copy_range_methods_reuse_old_blocks_and_preserve_bytes() -> Test
         .create(
             &CreateDeviceOptions::new(receiver_id.clone()).settings(
                 DevicePatch::default()
-                    .advanced_configuration(DeviceAdvancedPatch::default().num_connections(1))?
+                    .advanced_configuration(DeviceAdvancedPatch::default().num_connections(1))
                     .addresses(vec![format!("tcp://{address}")])
                     .allowed_transports(vec![DeviceTransport::Tcp]),
             ),
@@ -203,7 +206,10 @@ async fn native_copy_range_methods_reuse_old_blocks_and_preserve_bytes() -> Test
         let source_folder = sender
             .client()
             .folders()
-            .join(&JoinFolderOptions::new(left, TargetPath::local(&from)).paused(true))
+            .join(
+                &JoinFolderOptions::new(left, TargetPath::local(LocalAbsolutePath::parse(&from)?))
+                    .paused(true),
+            )
             .await?
             .configuration
             .id;
@@ -261,7 +267,10 @@ async fn native_copy_range_methods_reuse_old_blocks_and_preserve_bytes() -> Test
         sender
             .client()
             .sync()
-            .request_scan_subpaths(&source_folder, &[TargetPath::local(PAYLOAD)])
+            .request_scan_subpaths(
+                &source_folder,
+                &[TargetPath::remote(PathStyle::Unix, PAYLOAD)?],
+            )
             .await?;
         receive_exact(receiver.client(), &destination_folder, &destination, &data).await?;
         let first = peer_counter(
@@ -284,7 +293,10 @@ async fn native_copy_range_methods_reuse_old_blocks_and_preserve_bytes() -> Test
         sender
             .client()
             .sync()
-            .request_scan_subpaths(&source_folder, &[TargetPath::local(PAYLOAD)])
+            .request_scan_subpaths(
+                &source_folder,
+                &[TargetPath::remote(PathStyle::Unix, PAYLOAD)?],
+            )
             .await?;
         receive_exact(receiver.client(), &destination_folder, &destination, &data).await?;
         let second = peer_counter(

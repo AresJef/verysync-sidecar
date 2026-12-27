@@ -11,7 +11,7 @@ use EventGapReason::*;
 fn policy(capacity: usize) -> TestResult<FolderObservationGroupOptions> {
     Ok(FolderObservationGroupOptions::from_events(options()?)
         .ring_capacity(capacity)?
-        .refresh_coalesce_window(INTERVAL)?)
+        .refresh_coalesce_window(verysync_sidecar::NonZeroTimeout::new(INTERVAL).unwrap())?)
 }
 
 fn batch_reads(script: &Script) -> usize {
@@ -26,16 +26,19 @@ fn batch_reads(script: &Script) -> usize {
 }
 
 async fn item(reader: &mut SharedFolderObservation) -> TestResult<Arc<EventStreamItem>> {
-    Ok(reader.next_within(WAIT).await?.ok_or("reader ended")??)
+    Ok(reader
+        .next_within(verysync_sidecar::NonZeroTimeout::new(WAIT).unwrap())
+        .await?
+        .ok_or("reader ended")??)
 }
 
 async fn event(reader: &mut SharedFolderObservation, id: u64) -> TestResult {
     let next = item(reader).await?;
     assert!(
-        matches!(&*next, EventStreamItem::Event(e) if e.cursor.last_id == id),
+        matches!(&*next, EventStreamItem::Event(e) if e.cursor.last_id() == id),
         "{next:?}"
     );
-    assert_eq!(reader.position().cursor().last_id, id);
+    assert_eq!(reader.position().cursor().last_id(), id);
     Ok(())
 }
 
@@ -47,7 +50,7 @@ async fn gap(reader: &mut SharedFolderObservation, reason: EventGapReason, id: u
     };
     assert_eq!(gap.reason, reason);
     assert_eq!(gap.previous, before);
-    assert_eq!(gap.resume_from.last_id, id);
+    assert_eq!(gap.resume_from.last_id(), id);
     assert_eq!(&gap.resume_from, reader.position().cursor());
     Ok(())
 }
@@ -85,11 +88,11 @@ async fn mixed_positions_replay_each_hole_then_join_the_same_live_stream() -> Te
         .await?;
     assert_eq!(readers.len(), 6);
     assert_eq!(readers[0].position().folder_id().as_str(), OTHER);
-    assert_eq!(readers[0].position().cursor().last_id, 8);
+    assert_eq!(readers[0].position().cursor().last_id(), 8);
     for (reader, id) in readers[1..].iter_mut().zip([2, 1, 5, 7, 9]) {
         assert_eq!(reader.position().folder_id().as_str(), SELECTED);
         assert_eq!(
-            reader.snapshot().snapshot.unwrap().trigger_cursor.last_id,
+            reader.snapshot().snapshot.unwrap().trigger_cursor.last_id(),
             8
         );
         gap(reader, ResumedContinuityUnverified, id).await?;
@@ -212,7 +215,10 @@ async fn lagged(
     gap(&mut slow, SubscriberLagged, 1).await?;
     assert!(slow.needs_resync());
     assert!(slow.next().await.is_none());
-    assert!(slow.next_within(WAIT).await?.is_none());
+    assert!(slow
+        .next_within(verysync_sidecar::NonZeroTimeout::new(WAIT).unwrap())
+        .await?
+        .is_none());
     assert!(!fast.needs_resync());
     Ok((group, slow, fast))
 }
@@ -228,16 +234,30 @@ async fn lag_precedes_terminal_error_unless_pause_already_returned_none() -> Tes
         };
         let previous = slow.position().clone();
         origin.script.state.lock().unwrap().unauthorized = true;
-        let cause = fast.next_within(WAIT).await?.unwrap().unwrap_err();
-        assert!(matches!(*cause, Error::Authentication { status: 401 }));
+        let cause = fast
+            .next_within(verysync_sidecar::NonZeroTimeout::new(WAIT).unwrap())
+            .await?
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(*cause, Error::Authentication { status: 401, .. }));
         assert!(Arc::ptr_eq(&cause, &group.terminal_error().unwrap()));
         if !already_paused {
             gap(&mut slow, SubscriberLagged, 1).await?;
-            let error = slow.next_within(WAIT).await?.unwrap().unwrap_err();
+            let error = slow
+                .next_within(verysync_sidecar::NonZeroTimeout::new(WAIT).unwrap())
+                .await?
+                .unwrap()
+                .unwrap_err();
             assert!(Arc::ptr_eq(&error, &cause));
         }
-        assert!(slow.next_within(WAIT).await?.is_none());
-        assert!(slow.next_within(WAIT).await?.is_none());
+        assert!(slow
+            .next_within(verysync_sidecar::NonZeroTimeout::new(WAIT).unwrap())
+            .await?
+            .is_none());
+        assert!(slow
+            .next_within(verysync_sidecar::NonZeroTimeout::new(WAIT).unwrap())
+            .await?
+            .is_none());
         assert_eq!(slow.position(), &previous);
         group.close().await?;
         origin.finish_for(true).await?;
@@ -285,7 +305,7 @@ async fn terminal_batch_failure_is_visible_when_resync_wakes() -> TestResult {
         let client = Client::connect(
             ConnectOptions::new(endpoint, ApiKey::new(KEY)?)
                 .expected_device_id(DeviceId::parse(ID)?)
-                .request_timeout(WAIT)?,
+                .request_timeout(verysync_sidecar::NonZeroTimeout::new(WAIT).unwrap()),
         )
         .await?;
         let origin = Origin {
@@ -302,16 +322,20 @@ async fn terminal_batch_failure_is_visible_when_resync_wakes() -> TestResult {
         let cause = group
             .terminal_error()
             .expect("terminal cause at resync wake");
-        assert!(matches!(result, Err(Error::EventSubscriptionFailure)));
+        assert!(matches!(result, Err(Error::TaskFailed { .. })));
         assert!(matches!(
             (refusal, &*cause),
             (Some(401), Error::Authentication { .. })
                 | (Some(403), Error::AccessDenied { .. })
                 | (None, Error::IdentityMismatch { .. })
         ));
-        let error = fast.next_within(WAIT).await?.unwrap().unwrap_err();
+        let error = fast
+            .next_within(verysync_sidecar::NonZeroTimeout::new(WAIT).unwrap())
+            .await?
+            .unwrap()
+            .unwrap_err();
         assert!(Arc::ptr_eq(&cause, &error));
-        assert_eq!(slow.position().cursor().last_id, 1);
+        assert_eq!(slow.position().cursor().last_id(), 1);
         release_polls(blocked)?;
         group.close().await?;
         origin.finish_for(true).await?;
@@ -346,7 +370,7 @@ async fn only_folders_with_live_readers_trigger_refresh() -> TestResult {
             .snapshot
             .unwrap()
             .trigger_cursor
-            .last_id
+            .last_id()
             == 2
     })
     .await?;
@@ -370,7 +394,7 @@ async fn only_folders_with_live_readers_trigger_refresh() -> TestResult {
             .snapshot
             .unwrap()
             .trigger_cursor
-            .last_id
+            .last_id()
             == 4
     })
     .await?;
@@ -427,10 +451,7 @@ async fn ring_overflow_during_batch_updates_watch_without_advancing_slow_reader(
         slow.snapshot().refresh,
         SharedFolderRefresh::NotReported
     ));
-    assert_eq!(
-        slow.snapshot().snapshot.unwrap().status.local_files,
-        Some(3)
-    );
+    assert!(slow.snapshot().snapshot.is_none());
     assert_eq!(slow.position(), &previous);
     assert!(slow.needs_resync());
     origin.script.state.lock().unwrap().omit_batch_row = false;
@@ -445,7 +466,7 @@ async fn ring_overflow_during_batch_updates_watch_without_advancing_slow_reader(
     };
     assert_eq!(*old, previous);
     assert_eq!(&*current, slow.position());
-    assert_eq!(current.cursor().last_id, 5);
+    assert_eq!(current.cursor().last_id(), 5);
     assert_eq!(snapshot.status.local_files, Some(5));
     origin.script.record(6, OTHER, 6);
     event(&mut slow, 6).await?;
@@ -481,9 +502,15 @@ async fn discontinuity_cancels_inflight_resync_before_http_release() -> TestResu
         received?;
         match reason {
             ConnectionInterrupted => {
-                assert!(matches!(result, Err(Error::EventSubscriptionFailure)))
+                assert!(matches!(result, Err(Error::TaskFailed { .. })))
             }
-            _ => assert!(matches!(result, Err(Error::EventGenerationChanged))),
+            _ => assert!(matches!(
+                result,
+                Err(Error::StateChanged {
+                    kind: verysync_sidecar::operation::ChangeKind::Generation,
+                    ..
+                })
+            )),
         }
         assert_eq!(slow.position(), &previous);
         assert!(slow.needs_resync());
@@ -546,7 +573,11 @@ async fn delayed_resync_adoption_checks_group_lifetime_even_with_buffered_events
             }
             Unauthorized => {
                 origin.script.state.lock().unwrap().unauthorized = true;
-                let cause = fast.next_within(WAIT).await?.unwrap().unwrap_err();
+                let cause = fast
+                    .next_within(verysync_sidecar::NonZeroTimeout::new(WAIT).unwrap())
+                    .await?
+                    .unwrap()
+                    .unwrap_err();
                 assert!(matches!(&*cause, Error::Authentication { .. }));
                 assert!(Arc::ptr_eq(&cause, &group.terminal_error().unwrap()));
                 Some(group)
@@ -554,7 +585,7 @@ async fn delayed_resync_adoption_checks_group_lifetime_even_with_buffered_events
             Open | Reset => {
                 let outcome = tokio::time::timeout(WAIT, reply).await??;
                 assert!(matches!(outcome, SharedFolderResyncOutcome::Resumed { .. }));
-                assert_eq!(slow.position().cursor().last_id, 3);
+                assert_eq!(slow.position().cursor().last_id(), 3);
                 if matches!(boundary, Reset) {
                     gap(&mut slow, CursorReset, 1).await?;
                 } else {
@@ -567,7 +598,7 @@ async fn delayed_resync_adoption_checks_group_lifetime_even_with_buffered_events
         };
         assert!(matches!(
             tokio::time::timeout(WAIT, reply).await?,
-            Err(Error::EventSubscriptionFailure)
+            Err(Error::TaskFailed { .. })
         ));
         assert_eq!(slow.position(), &previous);
         assert!(slow.needs_resync());
@@ -577,7 +608,10 @@ async fn delayed_resync_adoption_checks_group_lifetime_even_with_buffered_events
             slow.snapshot().snapshot.unwrap().status.local_files,
             Some(3)
         );
-        assert!(fast.next_within(WAIT).await?.is_none());
+        assert!(fast
+            .next_within(verysync_sidecar::NonZeroTimeout::new(WAIT).unwrap())
+            .await?
+            .is_none());
         if let Some(group) = terminal_group {
             group.close().await?;
         }
@@ -600,12 +634,18 @@ async fn caller_deadline_and_terminal_http_timeout_are_distinct() -> TestResult 
     tokio::time::timeout(WAIT, origin.script.snapshot_started.notified()).await?;
     let reader = &mut readers[0];
     assert!(matches!(
-        reader.next_within(Duration::ZERO).await,
+        reader
+            .next_within(verysync_sidecar::NonZeroTimeout::new(Duration::from_nanos(1)).unwrap())
+            .await,
         Err(Error::Timeout { .. })
     ));
     assert!(group.terminal_error().is_none());
     gap(reader, ConnectionInterrupted, 1).await?;
-    let cause = reader.next_within(WAIT).await?.unwrap().unwrap_err();
+    let cause = reader
+        .next_within(verysync_sidecar::NonZeroTimeout::new(WAIT).unwrap())
+        .await?
+        .unwrap()
+        .unwrap_err();
     assert!(matches!(&*cause, Error::Timeout { .. }));
     assert!(Arc::ptr_eq(&cause, &group.terminal_error().unwrap()));
     assert!(reader.next().await.is_none());

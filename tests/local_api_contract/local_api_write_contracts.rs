@@ -37,6 +37,42 @@ async fn read_configuration(value: serde_json::Value) -> TestResult<FolderConfig
 }
 
 #[tokio::test]
+async fn folder_configuration_rejects_an_empty_response_path() -> TestResult {
+    use verysync_sidecar::operation::{ErrorStage, ResponseIssue};
+    let mut value = folder("configured");
+    value["path"] = "".into();
+    let server = ScriptedServer::start(vec![
+        linux_version(),
+        identity(),
+        identity(),
+        Reply::json(value),
+    ])
+    .await?;
+    let client = LocalApiClient::connect(options(&server)?).await?;
+    let error = client
+        .folder_configuration(&FolderId::parse("new-folder")?)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.location().entry(),
+        "LocalApiClient::folder_configuration"
+    );
+    assert_eq!(error.location().parameter(), None);
+    assert_eq!(error.stage(), ErrorStage::Receive);
+    assert!(matches!(
+        error,
+        Error::InvalidResponse {
+            issue: ResponseIssue::Decode,
+            response: None,
+            source: None,
+            ..
+        }
+    ));
+    assert_eq!(server.finish().await?.len(), 4);
+    Ok(())
+}
+
+#[tokio::test]
 async fn local_api_create_serializes_clones_through_readback_and_preserves_explicit_template(
 ) -> TestResult {
     use std::{
@@ -180,7 +216,7 @@ fn assert_wrong_folder_error(error: &Error) {
     assert!(
         matches!(
             error,
-            Error::FolderIdentityMismatch { expected, actual }
+            Error::FolderIdentityMismatch { expected, actual, .. }
                 if expected.as_str() == "new-folder" && actual.as_str() == "other-folder"
         ),
         "{error:?}"
@@ -211,7 +247,9 @@ async fn local_api_wrong_folder_identity_prevents_item_writes() -> TestResult {
                 .await
                 .map(|_| ()),
             "PUT" => client
-                .replace_folder_configuration(&expected)
+                .replace_folder_configuration(
+                    &verysync_sidecar::folders::FolderReplacement::from_snapshot(&expected)?,
+                )
                 .await
                 .map(|_| ()),
             "DELETE" => client.remove_folder_keep_files(id).await.map(|_| ()),
@@ -235,6 +273,9 @@ async fn local_api_wrong_folder_readback_is_uncertain_after_exactly_one_write() 
     let id = &expected.id;
     for action in ["POST", "PATCH", "PUT item", "PUT collection"] {
         let mut replies = vec![linux_version(), identity(), identity()];
+        if action == "PUT collection" {
+            replies.extend([Reply::json(folder("before")), identity()]);
+        }
         replies.push(match action {
             "POST" => projection(false),
             "PUT collection" => projection(true),
@@ -258,11 +299,18 @@ async fn local_api_wrong_folder_readback_is_uncertain_after_exactly_one_write() 
                 .await
                 .map(|_| ()),
             "PUT item" => client
-                .replace_folder_configuration(&expected)
+                .replace_folder_configuration(
+                    &verysync_sidecar::folders::FolderReplacement::from_snapshot(&expected)?,
+                )
                 .await
                 .map(|_| ()),
             "PUT collection" => client
-                .replace_folder_configurations(std::slice::from_ref(&expected))
+                .replace_folder_configurations(&verysync_sidecar::folders::FolderReplacements::new(
+                    (std::slice::from_ref(&expected))
+                        .iter()
+                        .map(verysync_sidecar::folders::FolderReplacement::from_snapshot)
+                        .collect::<verysync_sidecar::Result<Vec<_>>>()?,
+                )?)
                 .await
                 .map(|_| ()),
             _ => unreachable!(),
@@ -326,7 +374,11 @@ async fn local_api_full_replacement_retains_private_fields_and_reports_native_mi
     ])
     .await?;
     let client = LocalApiClient::connect(options(&server)?).await?;
-    let result = client.replace_folder_configuration(&desired).await?;
+    let result = client
+        .replace_folder_configuration(
+            &verysync_sidecar::folders::FolderReplacement::from_snapshot(&desired)?,
+        )
+        .await?;
     assert!(!result.requested_fields_match);
     assert_eq!(result.configuration.label, "native-unchanged");
     let requests = server.finish().await?;
@@ -356,13 +408,21 @@ async fn local_api_collection_replacement_is_explicit_and_duplicate_ids_fail_bef
     ])
     .await?;
     let client = LocalApiClient::connect(options(&server)?).await?;
+    let replacement = verysync_sidecar::folders::FolderReplacement::from_snapshot(&config)?;
     assert!(matches!(
-        client
-            .replace_folder_configurations(&[config.clone(), config])
-            .await,
-        Err(Error::InvalidConfiguration { .. })
+        verysync_sidecar::folders::FolderReplacements::new(vec![replacement.clone(), replacement]),
+        Err(Error::InvalidInput { .. })
     ));
-    let result = client.replace_folder_configurations(&[]).await?;
+    assert!(matches!(
+        verysync_sidecar::folders::FolderReplacements::new(Vec::new()),
+        Err(Error::InvalidInput {
+            issue: verysync_sidecar::operation::InputIssue::Missing,
+            ..
+        })
+    ));
+    let result = client
+        .replace_folder_configurations(&verysync_sidecar::folders::FolderReplacements::clear_all())
+        .await?;
     assert!(
         result.configuration_ids_match
             && result.requested_fields_match
@@ -447,6 +507,10 @@ async fn local_api_full_collection_sends_caller_order_and_preserves_observed_rea
         linux_version(),
         identity(),
         identity(),
+        Reply::json(second_body.clone()),
+        identity(),
+        Reply::json(folder("first")),
+        identity(),
         projection(false),
         identity(),
         Reply::json(serde_json::Value::Null),
@@ -460,7 +524,12 @@ async fn local_api_full_collection_sends_caller_order_and_preserves_observed_rea
     .await?;
     let client = LocalApiClient::connect(options(&server)?).await?;
     let result = client
-        .replace_folder_configurations(&[second, first])
+        .replace_folder_configurations(&verysync_sidecar::folders::FolderReplacements::new(
+            [second, first]
+                .iter()
+                .map(verysync_sidecar::folders::FolderReplacement::from_snapshot)
+                .collect::<verysync_sidecar::Result<Vec<_>>>()?,
+        )?)
         .await?;
     assert!(result.configuration_ids_match && result.requested_fields_match);
     assert_eq!(
@@ -473,10 +542,236 @@ async fn local_api_full_collection_sends_caller_order_and_preserves_observed_rea
     );
     let requests = server.finish().await?;
     let body: serde_json::Value =
-        serde_json::from_str(requests[5].split_once("\r\n\r\n").ok_or("body missing")?.1)?;
+        serde_json::from_str(requests[9].split_once("\r\n\r\n").ok_or("body missing")?.1)?;
     assert_eq!(body[0]["id"], "z-folder");
     assert_eq!(body[1]["id"], "new-folder");
     assert_eq!(body[0]["privateNativeField"], KEY);
-    assert_eq!(requests.len(), 12);
+    assert_eq!(requests.len(), 16);
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_folder_mutations_validate_ids_before_any_request() -> TestResult {
+    use verysync_sidecar::{
+        folders::{FolderScope, SelectiveAction},
+        operation::LimitResource,
+    };
+    let (finished, exited) = tokio::sync::oneshot::channel();
+    let server =
+        ScriptedServer::watch_for_extra_requests(vec![linux_version(), identity()], exited).await?;
+    let client = LocalApiClient::connect(options(&server)?).await?;
+    for raw in [".", "..", &"x".repeat(257)] {
+        let id = FolderId::parse(raw)?;
+        for (entry, parameter, error) in [
+            (
+                "LocalApiClient::update_folder",
+                "id",
+                client
+                    .update_folder(&id, &FolderPatch::default().paused(true))
+                    .await
+                    .unwrap_err(),
+            ),
+            (
+                "LocalApiClient::remove_folder_keep_files",
+                "id",
+                client.remove_folder_keep_files(&id).await.unwrap_err(),
+            ),
+            (
+                "LocalApiClient::request_scan",
+                "folder",
+                client
+                    .request_scan(&id, &FolderScope::Root)
+                    .await
+                    .unwrap_err(),
+            ),
+            (
+                "LocalApiClient::request_selection",
+                "folder",
+                client
+                    .request_selection(&id, &FolderScope::Root, SelectiveAction::Select)
+                    .await
+                    .unwrap_err(),
+            ),
+            (
+                "LocalApiClient::request_folder_temporary_cleanup",
+                "folder",
+                client
+                    .request_folder_temporary_cleanup(&id)
+                    .await
+                    .unwrap_err(),
+            ),
+        ] {
+            assert_eq!(error.location().entry(), entry);
+            assert_eq!(error.location().parameter(), Some(parameter));
+            if raw.len() > 256 {
+                assert!(matches!(
+                    error,
+                    Error::LimitExceeded {
+                        resource: LimitResource::IdentifierBytes,
+                        limit: 256,
+                        ..
+                    }
+                ));
+            } else {
+                assert!(matches!(error, Error::InvalidInput { .. }));
+            }
+        }
+    }
+    finished.send(()).map_err(|_| "traffic observer stopped")?;
+    assert_eq!(server.finish().await?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn collection_byte_budget_stops_at_the_first_oversized_item_and_never_retries() -> TestResult
+{
+    use verysync_sidecar::{
+        folders::{FolderReplacement, FolderReplacements},
+        operation::LimitResource,
+    };
+    let mut config = read_configuration(folder("selected")).await?;
+    for after_put in [false, true] {
+        let mut replies = vec![linux_version(), identity()];
+        let mut replacements = Vec::new();
+        let mut observed = Vec::new();
+        let mut readback = Vec::new();
+        for index in 0..3 {
+            let id = format!("folder-{index}");
+            let mut full = folder("selected");
+            full["id"] = id.clone().into();
+            config.id = FolderId::parse(&id)?;
+            if !after_put && index < 2 {
+                full["privateNativeField"] = "x".repeat(8 * 1024 * 1024).into();
+            }
+            config.extra.insert(
+                "privateNativeField".into(),
+                full["privateNativeField"].clone(),
+            );
+            replacements.push(FolderReplacement::from_snapshot(&config)?);
+            if after_put || index < 2 {
+                replies.extend([identity(), Reply::json(full.clone())]);
+            }
+            if after_put {
+                observed.push(serde_json::json!({"id":id,"path":"/private/new","paused":false}));
+                if index < 2 {
+                    full["privateNativeField"] = "x".repeat(8 * 1024 * 1024).into();
+                    readback.extend([identity(), Reply::json(full)]);
+                }
+            }
+        }
+        if after_put {
+            replies.extend([
+                identity(),
+                projection(false),
+                identity(),
+                Reply::json(serde_json::Value::Null),
+                identity(),
+                Reply::json(observed.into()),
+            ]);
+            replies.extend(readback);
+        }
+        let (finished, exited) = tokio::sync::oneshot::channel();
+        let server = ScriptedServer::watch_for_extra_requests(replies, exited).await?;
+        let client = LocalApiClient::connect(
+            options(&server)?.response_limit(ResponseLimit::new(10 * 1024 * 1024)?),
+        )
+        .await?;
+        let error = client
+            .replace_folder_configurations(&FolderReplacements::new(replacements)?)
+            .await
+            .unwrap_err();
+        finished.send(()).map_err(|_| "traffic observer stopped")?;
+        let requests = server.finish().await?;
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.starts_with("PUT "))
+                .count(),
+            usize::from(after_put)
+        );
+        if after_put {
+            assert!(matches!(error, Error::MutationOutcomeUnknown { .. }));
+            assert!(matches!(
+                error.operation_cause(),
+                Error::LimitExceeded {
+                    resource: LimitResource::ResponseBodyBytes,
+                    limit: 16777216,
+                    ..
+                }
+            ));
+        } else {
+            assert_eq!(
+                error.location().entry(),
+                "LocalApiClient::replace_folder_configurations"
+            );
+            assert_eq!(error.location().parameter(), Some("replacements"));
+            assert!(matches!(
+                error,
+                Error::LimitExceeded {
+                    resource: LimitResource::RawBodyBytes,
+                    limit: 16777216,
+                    ..
+                }
+            ));
+            assert_eq!(requests.len(), 6);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn empty_remote_folder_path_is_a_response_error() -> TestResult {
+    let server = ScriptedServer::start(vec![
+        linux_version(),
+        identity(),
+        identity(),
+        Reply::json(serde_json::json!([{"id":"folder","path":"","paused":false}])),
+    ])
+    .await?;
+    let client = LocalApiClient::connect(options(&server)?).await?;
+    let error = client.folders().await.unwrap_err();
+    assert!(matches!(error, Error::InvalidResponse { .. }));
+    assert_eq!(error.location().entry(), "LocalApiClient::folders");
+    assert_eq!(
+        error.stage(),
+        verysync_sidecar::operation::ErrorStage::Receive
+    );
+    assert_eq!(server.finish().await?.len(), 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn replacement_timeout_before_put_does_not_report_the_completed_get_status() -> TestResult {
+    let desired = read_configuration(folder("desired")).await?;
+    let replacement = verysync_sidecar::folders::FolderReplacement::from_snapshot(&desired)?;
+    let (ready, mut received) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    let server = ScriptedServer::with_deferred_reply(
+        vec![
+            linux_version(),
+            identity(),
+            identity(),
+            Reply::json(folder("before")),
+            identity(),
+        ],
+        (5, ready, resume),
+    )
+    .await?;
+    let client =
+        LocalApiClient::connect(options(&server)?.request_timeout(NonZeroTimeout::from_secs(1)?))
+            .await?;
+    let error = client
+        .replace_folder_configuration(&replacement)
+        .await
+        .unwrap_err();
+    received.try_recv()?;
+    release.send(()).map_err(|_| "identity responder stopped")?;
+    assert!(matches!(error, Error::Timeout { .. }));
+    assert_eq!(error.http_status(), None);
+    let requests = server.finish().await?;
+    assert_eq!(requests.len(), 5);
+    assert!(requests[3].starts_with("GET /prefix/rest/localapi/config/folders/new-folder "));
+    assert!(requests[4].starts_with("GET /prefix/rest/localapi/system/status "));
+    assert!(requests.iter().all(|request| request.starts_with("GET ")));
     Ok(())
 }

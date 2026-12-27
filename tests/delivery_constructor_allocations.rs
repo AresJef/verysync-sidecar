@@ -51,7 +51,13 @@ fn path_bounds_are_checked_before_copying_components() {
         (["a"; 129].join("/"), false),
         ("a/../b".into(), false),
     ] {
-        let (result, allocated) = measure(|| DeliveryFile::new(&input, 0, [0; 32]));
+        let (result, allocated) = match verysync_sidecar::RelativeSubpath::parse(&input) {
+            Ok(path) => measure(|| DeliveryFile::new(&path, 0, [0; 32])),
+            Err(_) => measure(|| {
+                verysync_sidecar::RelativeSubpath::parse(&input)
+                    .and_then(|path| DeliveryFile::new(&path, 0, [0; 32]))
+            }),
+        };
         println!(
             "path bytes={} accepted={} allocated={allocated}",
             input.len(),
@@ -61,7 +67,16 @@ fn path_bounds_are_checked_before_copying_components() {
             let file = result.unwrap();
             assert_eq!(file.components().join("/"), input);
         } else {
-            assert!(matches!(result, Err(Error::InvalidPath { .. })));
+            match input.as_str() {
+                "a/../b" => assert!(matches!(result, Err(Error::InvalidInput { .. }))),
+                _ => assert!(matches!(
+                    result,
+                    Err(Error::LimitExceeded {
+                        limit: 4096 | 128,
+                        ..
+                    })
+                )),
+            }
             assert_eq!(allocated, 0);
         }
     }
@@ -75,7 +90,12 @@ fn device(letter: char) -> DeviceId {
 fn files(count: usize) -> Vec<DeliveryFile> {
     (0..count)
         .map(|index| {
-            DeliveryFile::new(&format!("selected/{index}"), index as u64, [0; 32]).unwrap()
+            DeliveryFile::new(
+                &verysync_sidecar::RelativeSubpath::parse(&format!("selected/{index}")).unwrap(),
+                index as u64,
+                [0; 32],
+            )
+            .unwrap()
         })
         .collect()
 }
@@ -106,14 +126,33 @@ fn batch_bounds_are_checked_before_allocating_and_legal_fingerprints_stay_stable
                 <[u8; 32]>::from(Sha256::digest(canonical))
             );
         } else {
-            assert_eq!(
-                result.unwrap_err().to_string(),
-                "The configuration value could not be used. Delivery requires 1 through 1024 distinct files."
-            );
+            if count == 0 {
+                assert!(matches!(
+                    result,
+                    Err(Error::InvalidInput {
+                        reason: "delivery requires distinct, nonempty file selections",
+                        ..
+                    })
+                ));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(Error::LimitExceeded {
+                        resource: verysync_sidecar::operation::LimitResource::InputItems,
+                        limit: 1024,
+                        ..
+                    })
+                ));
+            }
             assert_eq!(allocated, 0);
         }
     }
-    let repeated = DeliveryFile::new("same", 1, [1; 32]).unwrap();
+    let repeated = DeliveryFile::new(
+        &verysync_sidecar::RelativeSubpath::parse("same").unwrap(),
+        1,
+        [1; 32],
+    )
+    .unwrap();
     assert!(DeliveryBatch::new(
         source.clone(),
         folder.clone(),

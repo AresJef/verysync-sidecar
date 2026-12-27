@@ -172,7 +172,12 @@ fn management_proxy_inputs_and_debug_do_not_expose_credentials_or_accept_ignored
 async fn management_proxy_is_rejected_for_unix_transport_before_any_request() -> TestResult {
     use verysync_sidecar::{ManagementProxy, ManagementTransport};
     let options = ConnectOptions::new(
-        ManagementEndpoint::unix_socket(std::env::temp_dir().join("unopened-management.sock"))?,
+        ManagementEndpoint::unix_socket(
+            verysync_sidecar::LocalAbsolutePath::parse(
+                std::env::temp_dir().join("unopened-management.sock"),
+            )
+            .unwrap(),
+        )?,
         ApiKey::new(KEY)?,
     )
     .transport(
@@ -180,7 +185,7 @@ async fn management_proxy_is_rejected_for_unix_transport_before_any_request() ->
     );
     assert!(matches!(
         Client::connect(options).await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     Ok(())
 }

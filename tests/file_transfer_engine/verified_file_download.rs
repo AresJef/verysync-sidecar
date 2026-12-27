@@ -60,7 +60,7 @@ impl TransferWitness {
         let endpoint = ManagementEndpoint::http(&format!("http://{}/", listener.local_addr()?))?;
         let raw = core
             .client()
-            .raw_request(&RawRequest::new(
+            .raw_request(RawRequest::new(
                 RawMethod::Get,
                 ["rest", "config", "gui"],
                 RequestEffect::ReadOnly,
@@ -305,8 +305,12 @@ async fn forward(
 }
 
 fn limits(resume: bool) -> VerifiedDownloadOptions {
-    let options =
-        VerifiedDownloadOptions::new(TOTAL, OperationOptions::new(Duration::from_secs(12)));
+    let options = VerifiedDownloadOptions::with_operation(
+        verysync_sidecar::ByteLimit::new(TOTAL).unwrap(),
+        OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(12)).unwrap(),
+        ),
+    );
     if resume {
         options.resume_once()
     } else {
@@ -324,7 +328,7 @@ async fn verified_download_native_resumes_only_matching_versions() -> TestResult
     let result: TestResult = async {
         let (profile, volume, _) = mount(&core).await?;
         let source = profile.join(SOURCE);
-        let resource = volume.child(SOURCE)?;
+        let resource = volume.child(&verysync_sidecar::files::PathSegment::parse(SOURCE).unwrap())?;
         for (index, label, fault, enable) in [
             (0, "enabled-before", FirstFault::Close, true),
             (1, "disabled-restart", FirstFault::Close, false),
@@ -347,7 +351,7 @@ async fn verified_download_native_resumes_only_matching_versions() -> TestResult
             let start = Instant::now();
             let first = witness
                 .client
-                .files().download_file_and_verify(&resource, &destination, limits(enable))
+                .files().download_file_and_verify(&resource, &verysync_sidecar::LocalAbsolutePath::parse(&destination).unwrap(), limits(enable))
                 .await?;
             assert_eq!(first.source_sha256, Some(expected), "{label}: {first:?}");
             let mut restarted = false;
@@ -361,7 +365,7 @@ async fn verified_download_native_resumes_only_matching_versions() -> TestResult
                     restarted = true;
                     report = witness
                         .client
-                        .files().download_file_and_verify(&resource, &destination, limits(false))
+                        .files().download_file_and_verify(&resource, &verysync_sidecar::LocalAbsolutePath::parse(&destination).unwrap(), limits(false))
                         .await?;
                     assert_eq!(report.data_requests, 1);
                 } else {
@@ -479,8 +483,8 @@ async fn verified_download_native_resumes_only_matching_versions() -> TestResult
             .client
             .files().download_file_and_verify(
                 &resource,
-                &destination,
-                VerifiedDownloadOptions::new(TOTAL, OperationOptions::new(Duration::from_secs(3)))
+                &verysync_sidecar::LocalAbsolutePath::parse(&destination).unwrap(),
+                VerifiedDownloadOptions::with_operation(verysync_sidecar::ByteLimit::new(TOTAL).unwrap(), OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap()))
                     .resume_once(),
             )
             .await?;
@@ -504,7 +508,7 @@ async fn verified_download_native_resumes_only_matching_versions() -> TestResult
     .await;
     let exit = core
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(15),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
@@ -538,15 +542,15 @@ async fn verified_download_native_empty_zip_and_preflight() -> TestResult {
         fs::write(profile.join("archive-source").join("only"), b"synthetic")?;
         let archive = root.path().join("original.zip");
         core.client().files().download_resource_archive(
-            &volume.clone().child("archive-source")?, ResourceArchiveFormat::Zip,
-            &archive, &ResourceTransferOptions::default(),
+            &volume.clone().child(&verysync_sidecar::files::PathSegment::parse("archive-source").unwrap())?, ResourceArchiveFormat::Zip,
+            &verysync_sidecar::LocalAbsolutePath::parse(&archive).unwrap(), &ResourceTransferOptions::default(),
         ).await?;
         let archive = fs::read(archive)?;
         for (name, data) in [("empty", b"".as_slice()), ("valid.zip", archive.as_slice())] {
             fs::write(profile.join(name), data)?;
             let destination = root.path().join(name);
             let report = core.client().files().download_file_and_verify(
-                &volume.clone().child(name)?, &destination, limits(true),
+                &volume.clone().child(&verysync_sidecar::files::PathSegment::parse(name).unwrap())?, &verysync_sidecar::LocalAbsolutePath::parse(&destination).unwrap(), limits(true),
             ).await?;
             assert_eq!(report.completion(), OperationCompletion::Completed, "{name}: {report:?}");
             assert_eq!(report.data_requests, 1);
@@ -554,7 +558,7 @@ async fn verified_download_native_empty_zip_and_preflight() -> TestResult {
         }
         let absent = root.path().join("disallowed");
         let directory = core.client().files().download_file_and_verify(
-            &volume.clone().child("archive-source")?, &absent, limits(true),
+            &volume.clone().child(&verysync_sidecar::files::PathSegment::parse("archive-source").unwrap())?, &verysync_sidecar::LocalAbsolutePath::parse(&absent).unwrap(), limits(true),
         ).await?;
         assert_eq!(directory.data_requests, 0);
         assert_eq!(directory.completion(), OperationCompletion::GoalNotMet);
@@ -562,31 +566,31 @@ async fn verified_download_native_empty_zip_and_preflight() -> TestResult {
         let sentinel = root.path().join("already-exists");
         fs::write(&sentinel, b"keep")?;
         let existed = core.client().files().download_file_and_verify(
-            &volume.clone().child("valid.zip")?, &sentinel, limits(true),
+            &volume.clone().child(&verysync_sidecar::files::PathSegment::parse("valid.zip").unwrap())?, &verysync_sidecar::LocalAbsolutePath::parse(&sentinel).unwrap(), limits(true),
         ).await?;
         assert_eq!(existed.data_requests, 0);
         assert_eq!(fs::read(sentinel)?, b"keep");
         let (_cancel, cancelled) = tokio::sync::watch::channel(true);
-        let cancellation = VerifiedDownloadOptions::new(TOTAL, OperationOptions::new(Duration::from_secs(12)).cancel_wait_on(cancelled)).resume_once();
-        let file = volume.child("valid.zip")?;
+        let cancellation = VerifiedDownloadOptions::with_operation(verysync_sidecar::ByteLimit::new(TOTAL).unwrap(), OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(12)).unwrap()).cancel_wait_on(cancelled)).resume_once();
+        let file = volume.child(&verysync_sidecar::files::PathSegment::parse("valid.zip").unwrap())?;
         let wrong_digest = core.client().files().download_file_and_verify(
-            &file, &absent, limits(true).expected_sha256([0; 32]),
+            &file, &verysync_sidecar::LocalAbsolutePath::parse(&absent).unwrap(), limits(true).expected_sha256([0; 32]),
         ).await?;
         assert_eq!(wrong_digest.data_requests, 0);
         assert_eq!(wrong_digest.completion(), OperationCompletion::GoalNotMet);
         assert!(!absent.exists());
         let cancelled = core.client().files().download_file_and_verify(
-            &file, &absent, cancellation,
+            &file, &verysync_sidecar::LocalAbsolutePath::parse(&absent).unwrap(), cancellation,
         ).await?;
         assert_eq!(cancelled.data_requests, 0);
-        assert!(matches!(cancelled.error, Some(verysync_sidecar::Error::OperationWaitCancelled { .. })));
+        assert!(matches!(cancelled.error, Some(verysync_sidecar::Error::Cancelled { .. })));
         assert!(!absent.exists());
         println!("Verified single-file readback: empty=true archive_file=true directory_zero_data=true existing_unchanged=true digest_mismatch_zero_data=true cancelled_zero_data=true");
         Ok(())
     }.await;
     let exit = core
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(15),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
@@ -610,7 +614,9 @@ pub(super) async fn continuous_download_faults(
 
     let source = profile.join(SOURCE);
     let (pattern, expected) = resource_faults::write_pattern(&source, TOTAL)?;
-    let remote = volume.clone().child(SOURCE)?;
+    let remote = volume
+        .clone()
+        .child(&verysync_sidecar::files::PathSegment::parse(SOURCE).unwrap())?;
     let mut evidence = Vec::new();
     for (name, abort) in [("cancel", false), ("abort", true)] {
         let isolated = root.join(name);
@@ -632,10 +638,13 @@ pub(super) async fn continuous_download_faults(
                 .files()
                 .download_file_and_verify(
                     &resource,
-                    &destination,
-                    VerifiedDownloadOptions::new(
-                        TOTAL,
-                        OperationOptions::new(Duration::from_secs(12)).cancel_wait_on(signal),
+                    &verysync_sidecar::LocalAbsolutePath::parse(&destination).unwrap(),
+                    VerifiedDownloadOptions::with_operation(
+                        verysync_sidecar::ByteLimit::new(TOTAL).unwrap(),
+                        OperationOptions::new(
+                            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(12)).unwrap(),
+                        )
+                        .cancel_wait_on(signal),
                     ),
                 )
                 .await
@@ -662,7 +671,7 @@ pub(super) async fn continuous_download_faults(
             let report = task.await??;
             assert!(matches!(
                 report.error,
-                Some(verysync_sidecar::Error::OperationWaitCancelled { .. })
+                Some(verysync_sidecar::Error::Cancelled { .. })
             ));
             assert_eq!(report.retained_staging_path(), Some(staged_path.as_path()));
         }
@@ -673,20 +682,33 @@ pub(super) async fn continuous_download_faults(
             (200, CUT)
         );
         assert!(!output.exists());
-        let mut inventory = inspect_download_staging(&isolated)?;
+        let mut inventory = inspect_download_staging(
+            verysync_sidecar::LocalAbsolutePath::parse(&isolated).unwrap(),
+            Default::default(),
+        )
+        .await?
+        .entries;
         assert_eq!(inventory.len(), 1);
         let entry = inventory.remove(0);
         if abort {
             assert_eq!(entry.state, DownloadStagingState::Abandoned);
             assert_eq!(entry.bytes, Some(CUT));
             assert_eq!(
-                reclaim_download_staging(&isolated, &entry.id)?,
+                reclaim_download_staging(
+                    verysync_sidecar::LocalAbsolutePath::parse(&isolated).unwrap(),
+                    &entry.id
+                )
+                .await?,
                 DownloadStagingReclaim::Reclaimed
             );
         } else {
             assert_eq!(entry.state, DownloadStagingState::RetainedByCaller);
             assert_eq!(
-                reclaim_download_staging(&isolated, &entry.id)?,
+                reclaim_download_staging(
+                    verysync_sidecar::LocalAbsolutePath::parse(&isolated).unwrap(),
+                    &entry.id
+                )
+                .await?,
                 DownloadStagingReclaim::Preserved(DownloadStagingState::RetainedByCaller)
             );
             fs::remove_dir_all(
@@ -695,7 +717,13 @@ pub(super) async fn continuous_download_faults(
                     .ok_or("missing private staging parent")?,
             )?;
         }
-        assert!(inspect_download_staging(&isolated)?.is_empty());
+        assert!(inspect_download_staging(
+            verysync_sidecar::LocalAbsolutePath::parse(&isolated).unwrap(),
+            Default::default()
+        )
+        .await?
+        .entries
+        .is_empty());
         fs::remove_dir(&isolated)?;
         evidence.push(serde_json::json!({
             "fault": name,
@@ -713,7 +741,11 @@ pub(super) async fn continuous_download_faults(
     let report = witness
         .client
         .files()
-        .download_file_and_verify(&remote, &output, limits(true))
+        .download_file_and_verify(
+            &remote,
+            &verysync_sidecar::LocalAbsolutePath::parse(&output).unwrap(),
+            limits(true),
+        )
         .await?;
     let traffic = witness.finish().await?;
     assert_eq!(traffic.len(), 2);
@@ -763,11 +795,16 @@ async fn forward_checkpoint(
     offset: u64,
     length: u64,
 ) -> TestResult<u64> {
-    let entries = verysync_sidecar::managed::inspect_download_staging(root)?;
+    let entries = verysync_sidecar::managed::inspect_download_staging(
+        verysync_sidecar::LocalAbsolutePath::parse(root).unwrap(),
+        Default::default(),
+    )
+    .await?
+    .entries;
     let [entry] = entries.as_slice() else {
         return Err("expected one active checkpoint".into());
     };
-    let staging = root.join(format!(".verysync-download-{}", entry.id));
+    let staging = root.join(format!(".verysync-download-{}", (entry.id).as_str()));
     let payload = staging.join("download.part");
     let pending = staging.join("pending.batch");
     let mut per_chunk = tempfile::tempfile_in(root)?;
@@ -836,7 +873,8 @@ async fn verified_download_native_checkpoint_resumes_one_gibibyte() -> TestResul
     let result: TestResult = async {
         let (profile, volume, _) = mount(&core).await?;
         let source = profile.join(SOURCE);
-        let resource = volume.child(SOURCE)?;
+        let resource =
+            volume.child(&verysync_sidecar::files::PathSegment::parse(SOURCE).unwrap())?;
         let (pattern, expected) = resource_faults::write_pattern(&source, GIB)?;
         let output_root = root.path().join("downloads");
         fs::create_dir(&output_root)?;
@@ -848,13 +886,20 @@ async fn verified_download_native_checkpoint_resumes_one_gibibyte() -> TestResul
             FirstFault::Checkpoint,
         )
         .await?;
-        let budget = || OperationOptions::new(Duration::from_secs(300));
+        let budget = || {
+            OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(300)).unwrap(),
+            )
+        };
         let files = witness.client.files();
         let receipt = files
             .prepare_resumable_download(
                 &resource,
-                &destination,
-                VerifiedDownloadOptions::new(GIB, budget()),
+                &verysync_sidecar::LocalAbsolutePath::parse(&destination).unwrap(),
+                verysync_sidecar::files::ResumableDownloadOptions::with_operation(
+                    verysync_sidecar::ByteLimit::new(GIB).unwrap(),
+                    budget(),
+                ),
             )
             .await?;
         let ticket = root.path().join("receipt");
@@ -865,7 +910,12 @@ async fn verified_download_native_checkpoint_resumes_one_gibibyte() -> TestResul
         let error = witness
             .client
             .files()
-            .download_from_checkpoint(&resource, &destination, &receipt, budget())
+            .download_from_checkpoint(
+                &resource,
+                &verysync_sidecar::LocalAbsolutePath::parse(&destination).unwrap(),
+                &receipt,
+                budget(),
+            )
             .await
             .unwrap_err();
         assert!(
@@ -874,7 +924,10 @@ async fn verified_download_native_checkpoint_resumes_one_gibibyte() -> TestResul
         );
         assert!(!destination.try_exists()?);
         let part = output_root
-            .join(format!(".verysync-download-{}", receipt.staging_id()))
+            .join(format!(
+                ".verysync-download-{}",
+                (receipt.staging_id().as_str())
+            ))
             .join("download.part");
         assert_eq!(
             resource_faults::verify_pattern(&part, &pattern, LARGE_CUT)?.0,
@@ -886,7 +939,12 @@ async fn verified_download_native_checkpoint_resumes_one_gibibyte() -> TestResul
         let report = witness
             .client
             .files()
-            .download_from_checkpoint(&resource, &destination, &reopened, budget())
+            .download_from_checkpoint(
+                &resource,
+                &verysync_sidecar::LocalAbsolutePath::parse(&destination).unwrap(),
+                &reopened,
+                budget(),
+            )
             .await?;
         assert!(report.cleanup_error.is_none());
         assert_eq!(
@@ -918,7 +976,13 @@ async fn verified_download_native_checkpoint_resumes_one_gibibyte() -> TestResul
             resource_faults::verify_pattern(&source, &pattern, GIB)?,
             (GIB, expected)
         );
-        assert!(inspect_download_staging(&output_root)?.is_empty());
+        assert!(inspect_download_staging(
+            verysync_sidecar::LocalAbsolutePath::parse(&output_root).unwrap(),
+            Default::default()
+        )
+        .await?
+        .entries
+        .is_empty());
         assert_eq!(fs::read_dir(&output_root)?.count(), 1);
         println!(
             "Verified checkpoint bytes={GIB} sha256={expected:02x?} requests={}",
@@ -928,7 +992,9 @@ async fn verified_download_native_checkpoint_resumes_one_gibibyte() -> TestResul
     }
     .await;
     let exit = core
-        .shutdown(OperationOptions::new(Duration::from_secs(15)))
+        .shutdown(OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
+        ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));

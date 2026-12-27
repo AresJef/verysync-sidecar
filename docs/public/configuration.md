@@ -50,7 +50,6 @@ Their Debug implementations omit those values. A template's empty identity/path
 is not a registered folder or device identity.
 
 ```no_run
-use std::time::Duration;
 use verysync_sidecar::{
     admin::{FolderDefaultsPatch, PreferenceChange, PreferenceReport},
     devices::{DeviceCompression, DevicePatch},
@@ -70,7 +69,7 @@ async fn configure_future_registrations(
         PreferenceChange::FolderDefaults(&folders),
         PreferenceChange::DeviceDefaults(&devices),
     ] {
-        let options = OperationOptions::new(Duration::from_secs(30));
+        let options = OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(30)?);
         let report = client.admin().change_preferences(change, options).await?;
         let completion = report.completion();
         reports.push(report);
@@ -213,14 +212,16 @@ async fn choose_future_and_existing_settings(
     let template = FolderDefaultsPatch::default()
         .scan_configuration(FolderScanPatch::default()
             .watcher(false)
-            .watcher_delay_seconds(0.5))?
-        .pull_order(FolderPullOrder::Alphabetic)?
+            .watcher_delay_seconds(0.5))
+        .pull_order(FolderPullOrder::Alphabetic)
         .advanced_configuration(FolderAdvancedPatch::default()
             .hashers(2)
-            .max_conflicts(10))?;
+            .max_conflicts(verysync_sidecar::folders::ConflictCopyLimit::Copies(
+                std::num::NonZeroU32::new(10).unwrap(),
+            )));
     let future = client.admin().change_preferences(
         verysync_sidecar::admin::PreferenceChange::FolderDefaults(&template),
-        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+        verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(30)?),
     ).await?;
     // Inspect future.original, future.current and future.observation_error separately.
     println!("Template readback: {:?}", future.completion());
@@ -405,8 +406,8 @@ browsing of a seeded synthetic archive, actual restored live bytes, excluded
 unselected archives and normal restart. Seeded archives do not establish native
 production of remote-change history; those tests are separate.
 
-`ConfigurationSnapshot::set_folder_default_versioning()` and
-`ConfigurationSnapshot::set_folder_default_archive_location()` edit only
+`ConfigurationSnapshot::set_folder_default_versioning` and
+`ConfigurationSnapshot::set_folder_default_archive_location` edit only
 the in-memory document. Use these methods before a complete save. Calling
 a scoped setter on `client.folders()` instead can invalidate that snapshot.
 Complete native decoding can populate previously empty inactive versioning
@@ -444,7 +445,7 @@ async fn save_reviewed_configuration(client: &Client) -> verysync_sidecar::Resul
             // receipt.application_state.config_in_sync independently.
             Ok(())
         }
-        Err(Error::ConfigurationChanged) => {
+        Err(Error::StateChanged { kind: verysync_sidecar::operation::ChangeKind::Configuration, .. }) => {
             // Read a fresh snapshot, review the concurrent change, and decide
             // what to save. Never automatically replay the stale document.
             Ok(())
@@ -455,7 +456,7 @@ async fn save_reviewed_configuration(client: &Client) -> verysync_sidecar::Resul
 ```
 
 Immediately before PUT, the current complete document must equal the original
-snapshot. A known stale snapshot returns `ConfigurationChanged` without a write;
+snapshot. A known stale snapshot returns `StateChanged` without a write;
 a snapshot from another identity is rejected before any request. This check is
 not an atomic server-side compare-and-swap. Independent writers must coordinate
 throughout the operation, including the interval between the last read and PUT.
@@ -483,7 +484,7 @@ async fn select_general_preferences(client: &Client) -> verysync_sidecar::Result
     let threshold = DiskFreeRequirement::new(256.0, DiskSpaceUnit::Megabytes)?;
     let update = client.admin().change_preferences(verysync_sidecar::admin::PreferenceChange::General(&GeneralOptionsPatch::default()
             .min_home_disk_free(threshold)
-            .progress_update_interval_seconds(-1)), verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))).await?;
+            .progress_update_interval_seconds(-1)), verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(30)?)).await?;
     // Compare matching_fields with selected_fields. Check persistence separately.
     Ok(())
 }
@@ -736,13 +737,13 @@ subject to the full final-source gate.
 `admin().change_preferences()` changes only explicit native crash settings. It checks
 fresh identity and sends at most one PATCH. Check `PreferenceReport::completion()`
 for matching fields. For a complete save, edit the snapshot locally with
-`ConfigurationSnapshot::set_crash_reporting()`.
+`ConfigurationSnapshot::set_crash_reporting`.
 
 ```no_run
 use verysync_sidecar::{Client, admin::CrashReportingPatch};
 
 async fn disable_native_crash_reports(client: &Client) -> verysync_sidecar::Result<()> {
-    let update = client.admin().change_preferences(verysync_sidecar::admin::PreferenceChange::CrashReporting(&CrashReportingPatch::default().enabled(false)), verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))).await?;
+    let update = client.admin().change_preferences(verysync_sidecar::admin::PreferenceChange::CrashReporting(&CrashReportingPatch::default().enabled(false)), verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(30)?)).await?;
     // Check update.completion().eq(&verysync_sidecar::OperationCompletion::Completed) before interpreting the selection.
     Ok(())
 }
@@ -762,7 +763,7 @@ upload and collector trust/authentication require separate evidence.
 `admin().system_preferences()` reads native event-audit, thumbnail and proxy selections.
 `admin().change_preferences()` sends only explicit fields, checks fresh identity
 and reports readback in `PreferenceReport::current` when available.
-Use `ConfigurationSnapshot::set_system_preferences()` for local snapshot edits.
+Use `ConfigurationSnapshot::set_system_preferences` for local snapshot edits.
 `NativePathSelection::Default` sends the native empty selector;
 `Path(TargetPath)` retains the target's syntax and rejects a different path style.
 The SDK does not open these target paths, move old data, create a proxy or change
@@ -776,7 +777,7 @@ use std::path::PathBuf;
 async fn select_event_log(client: &Client, local_log: PathBuf) -> verysync_sidecar::Result<()> {
     let update = client.admin().change_preferences(verysync_sidecar::admin::PreferenceChange::System(&SystemPreferencesPatch::default()
             .event_audit_enabled(true)
-            .event_audit_file(NativePathSelection::Path(TargetPath::local(local_log)))), verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))).await?;
+            .event_audit_file(NativePathSelection::Path(TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(local_log)?)))), verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(30)?)).await?;
     // Match readback and explicitly restart the owned core when required.
     Ok(())
 }

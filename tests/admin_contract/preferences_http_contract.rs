@@ -46,7 +46,10 @@ Reply::json(serde_json::json!({}))]; replies.extend(preference_observation(Reply
             .admin()
             .change_preferences(
                 verysync_sidecar::admin::PreferenceChange::System(&patch),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                ),
             )
             .await?;
         assert!(matches!(update.original, Ok(Some(_))));
@@ -110,14 +113,22 @@ generation_status(),
 Reply::json(serde_json::json!({}))]; replies.extend(preference_observation(Reply::json(wire),0,true));replies})
         .await?;
         let client = Client::connect(server.options()?).await?;
-        let patch = SystemPreferencesPatch::default()
-            .proxy_enabled(enabled)
-            .proxy_address(authority);
+        let patch = SystemPreferencesPatch::default().proxy_enabled(enabled);
+        let patch = if enabled {
+            patch.proxy_address(verysync_sidecar::admin::Socks5ProxyAuthority::parse(
+                authority,
+            )?)
+        } else {
+            patch.clear_proxy_address()
+        };
         let result = client
             .admin()
             .change_preferences(
                 verysync_sidecar::admin::PreferenceChange::System(&patch),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                ),
             )
             .await?;
         assert!(matches!(result.original, Ok(Some(_))));
@@ -177,33 +188,45 @@ async fn system_preferences_reject_wrong_target_paths_and_invalid_proxy_before_r
             .admin()
             .change_preferences(
                 verysync_sidecar::admin::PreferenceChange::System(&wrong),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap()
+                )
             )
             .await,
-        Err(Error::InvalidPath { .. })
+        Err(Error::InvalidInput { .. })
     ));
-    for patch in [
-        SystemPreferencesPatch::default(),
-        SystemPreferencesPatch::default().proxy_address("file:///private/proxy"),
-        SystemPreferencesPatch::default().proxy_address("http://proxy.invalid:1080"),
-        SystemPreferencesPatch::default().proxy_address("socks5://proxy.invalid:1080"),
-        SystemPreferencesPatch::default().proxy_address("proxy.invalid"),
-        SystemPreferencesPatch::default().proxy_address("proxy.invalid:0"),
-        SystemPreferencesPatch::default().proxy_address("user:private token@proxy.invalid:1080"),
-        SystemPreferencesPatch::default().proxy_address("proxy.invalid:1080\n"),
-        SystemPreferencesPatch::default().proxy_address("socks5://proxy.invalid:0"),
-        SystemPreferencesPatch::default().proxy_address("http://proxy.invalid/path"),
-        SystemPreferencesPatch::default().proxy_address("http://proxy.invalid/?private=token"),
+    for address in [
+        "file:///private/proxy",
+        "http://proxy.invalid:1080",
+        "socks5://proxy.invalid:1080",
+        "proxy.invalid",
+        "proxy.invalid:0",
+        "user:private token@proxy.invalid:1080",
+        "proxy.invalid:1080\n",
+        "socks5://proxy.invalid:0",
+        "http://proxy.invalid/path",
+        "http://proxy.invalid/?private=token",
     ] {
+        assert!(matches!(
+            verysync_sidecar::admin::Socks5ProxyAuthority::parse(address),
+            Err(Error::InvalidInput { .. })
+        ));
+    }
+    {
+        let patch = SystemPreferencesPatch::default();
         assert!(matches!(
             client
                 .admin()
                 .change_preferences(
                     verysync_sidecar::admin::PreferenceChange::System(&patch),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap()
+                    )
                 )
                 .await,
-            Err(Error::InvalidConfiguration { .. })
+            Err(Error::InvalidInput { .. })
         ));
     }
     assert_eq!(server.finish().await?.len(), 2);
@@ -238,7 +261,9 @@ identity()]; replies.extend(preference_observation(Reply::json(gui),0,true));rep
         .admin()
         .change_preferences(
             verysync_sidecar::admin::PreferenceChange::Gui(&patch),
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(2)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(2)).unwrap(),
+            ),
         )
         .await?;
     assert!(matches!(update.original, Ok(Some(_))));
@@ -279,10 +304,15 @@ async fn gui_preferences_invalid_text_empty_patch_and_deadline_never_write() -> 
     use verysync_sidecar::admin::GuiPreferencesPatch;
     let server = ScriptedServer::start(vec![linux_version(), identity()]).await?;
     let client = Client::connect(server.options()?).await?;
+    assert!(matches!(
+        GuiPreferencesPatch::default()
+            .theme("x".repeat(129))
+            .validate(),
+        Err(Error::LimitExceeded { limit: 128, .. })
+    ));
     for patch in [
         GuiPreferencesPatch::default(),
         GuiPreferencesPatch::default().theme("private\nname"),
-        GuiPreferencesPatch::default().theme("x".repeat(129)),
         GuiPreferencesPatch::default().session_cookie_path("relative"),
         GuiPreferencesPatch::default().session_cookie_path("/a; injected"),
         GuiPreferencesPatch::default().session_cookie_path("/a?query"),
@@ -292,23 +322,17 @@ async fn gui_preferences_invalid_text_empty_patch_and_deadline_never_write() -> 
                 .admin()
                 .change_preferences(
                     verysync_sidecar::admin::PreferenceChange::Gui(&patch),
-                    verysync_sidecar::OperationOptions::new(Duration::from_secs(1))
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(1)).unwrap()
+                    )
                 )
                 .await,
-            Err(Error::InvalidConfiguration { .. })
+            Err(Error::InvalidInput { .. })
         ));
     }
     assert!(matches!(
-        client
-            .admin()
-            .change_preferences(
-                verysync_sidecar::admin::PreferenceChange::Gui(
-                    &GuiPreferencesPatch::default().metrics_without_auth(true),
-                ),
-                verysync_sidecar::OperationOptions::new(Duration::ZERO)
-            )
-            .await,
-        Err(Error::InvalidConfiguration { .. })
+        verysync_sidecar::NonZeroTimeout::new(Duration::ZERO),
+        Err(Error::InvalidInput { .. })
     ));
     assert_eq!(server.finish().await?.len(), 2);
     Ok(())
@@ -337,7 +361,9 @@ Reply::json(
             verysync_sidecar::admin::PreferenceChange::Gui(
                 &GuiPreferencesPatch::default().theme("private-theme"),
             ),
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(2)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(2)).unwrap(),
+            ),
         )
         .await?;
     assert!(matches!(report.original, Ok(Some(_))));
@@ -390,13 +416,15 @@ async fn crash_preferences_keep_private_legacy_values_and_only_write_explicit_fi
     let client = Client::connect(server.options()?).await?;
     let patch = CrashReportingPatch::default()
         .enabled(false)
-        .url(endpoint.clone());
+        .url(verysync_sidecar::admin::HttpUrl::parse(&endpoint.clone())?);
     assert!(!format!("{patch:?}").contains(KEY));
     let updated = client
         .admin()
         .change_preferences(
             verysync_sidecar::admin::PreferenceChange::CrashReporting(&patch),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?;
     assert!(matches!(updated.original, Ok(Some(_))));
@@ -435,23 +463,32 @@ async fn invalid_crash_destinations_and_empty_changes_make_no_request() -> TestR
     use verysync_sidecar::admin::CrashReportingPatch;
     let server = ScriptedServer::start(vec![linux_version(), identity()]).await?;
     let client = Client::connect(server.options()?).await?;
-    for patch in [
-        CrashReportingPatch::default(),
-        CrashReportingPatch::default().url("file:///private/collector"),
-        CrashReportingPatch::default().url("https://user:private@collector.invalid/"),
-        CrashReportingPatch::default().url("http://127.0.0.1:0/"),
-        CrashReportingPatch::default().url("https://collector.invalid/#fragment"),
-        CrashReportingPatch::default().url("https://collector.invalid/\nprivate"),
+    for address in [
+        "file:///private/collector",
+        "https://user:private@collector.invalid/",
+        "http://127.0.0.1:0/",
+        "https://collector.invalid/#fragment",
+        "https://collector.invalid/\nprivate",
     ] {
+        assert!(matches!(
+            verysync_sidecar::admin::HttpUrl::parse(address),
+            Err(Error::InvalidInput { .. })
+        ));
+    }
+    {
+        let patch = CrashReportingPatch::default();
         assert!(matches!(
             client
                 .admin()
                 .change_preferences(
                     verysync_sidecar::admin::PreferenceChange::CrashReporting(&patch),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap()
+                    )
                 )
                 .await,
-            Err(Error::InvalidConfiguration { .. })
+            Err(Error::InvalidInput { .. })
         ));
     }
     assert_eq!(server.finish().await?.len(), 2);
@@ -497,7 +534,10 @@ async fn general_options_preserve_native_integral_and_fractional_disk_values_and
                         .min_home_disk_free(expected.clone())
                         .progress_update_interval_seconds(-1),
                 ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                ),
             )
             .await?;
         assert!(matches!(updated.original, Ok(Some(_))));
@@ -563,17 +603,20 @@ async fn invalid_general_options_are_refused_for_partial_and_full_snapshot_edits
     ] {
         assert!(matches!(
             snapshot.set_general_options(&patch),
-            Err(Error::InvalidConfiguration { .. })
+            Err(Error::InvalidInput { .. })
         ));
         assert!(matches!(
             client
                 .admin()
                 .change_preferences(
                     verysync_sidecar::admin::PreferenceChange::General(&patch),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap()
+                    )
                 )
                 .await,
-            Err(Error::InvalidConfiguration { .. })
+            Err(Error::InvalidInput { .. })
         ));
     }
     assert_eq!(server.finish().await?.len(), 4);
@@ -598,7 +641,9 @@ Reply::json(serde_json::json!({}))]; replies.extend(preference_observation(Reply
             verysync_sidecar::admin::PreferenceChange::Ldap(
                 &LdapPatch::default().search_filter("(uid=%s)"),
             ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?;
     assert!(matches!(updated.original, Ok(Some(_))));
@@ -638,10 +683,14 @@ async fn ldap_and_gui_mode_invalid_changes_are_rejected_before_any_write() -> Te
     use verysync_sidecar::{admin::GuiAuthMode, admin::LdapPatch, admin::LdapTransport};
     let server = ScriptedServer::start(vec![linux_version(), identity()]).await?;
     let client = Client::connect(server.options()?).await?;
+    for invalid in ["user:password@host:389", "host:0"] {
+        assert!(matches!(
+            verysync_sidecar::admin::HostPort::parse(invalid),
+            Err(Error::InvalidInput { .. })
+        ));
+    }
     for patch in [
         LdapPatch::default(),
-        LdapPatch::default().address("user:password@host:389"),
-        LdapPatch::default().address("host:0"),
         LdapPatch::default().bind_dn("invalid\0value"),
         LdapPatch::default().transport(LdapTransport::Unknown(KEY.to_owned())),
     ] {
@@ -650,10 +699,13 @@ async fn ldap_and_gui_mode_invalid_changes_are_rejected_before_any_write() -> Te
                 .admin()
                 .change_preferences(
                     verysync_sidecar::admin::PreferenceChange::Ldap(&patch),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap()
+                    )
                 )
                 .await,
-            Err(Error::InvalidConfiguration { .. })
+            Err(Error::InvalidInput { .. })
         ));
     }
     assert!(matches!(
@@ -661,10 +713,10 @@ async fn ldap_and_gui_mode_invalid_changes_are_rejected_before_any_write() -> Te
             .admin()
             .set_gui_auth_mode(
                 &GuiAuthMode::Unknown(KEY.to_owned()),
-                Duration::from_secs(1)
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(1)).unwrap()
             )
             .await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert_eq!(server.finish().await?.len(), 2);
     Ok(())
@@ -687,12 +739,17 @@ async fn blank_generation_stops_preference_writes() -> TestResult {
             .admin()
             .change_preferences(
                 PreferenceChange::System(&SystemPreferencesPatch::default().proxy_enabled(true)),
-                verysync_sidecar::OperationOptions::new(Duration::from_secs(3)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap(),
+                ),
             )
             .await?;
         assert!(matches!(
             report.original,
-            Err(Error::InvalidConfiguration { .. })
+            Err(Error::InvalidResponse {
+                issue: verysync_sidecar::operation::ResponseIssue::MissingGeneration,
+                ..
+            })
         ));
         assert!(!report.write.dispatched);
         assert!(server
@@ -741,7 +798,9 @@ async fn only_gui_readback_retries_and_stops_after_one_disconnect_retry() -> Tes
             .admin()
             .change_preferences(
                 change,
-                verysync_sidecar::OperationOptions::new(Duration::from_secs(3)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap(),
+                ),
             )
             .await?;
         assert!(matches!(report.original, Ok(Some(_))));
@@ -807,7 +866,9 @@ async fn refused_gui_patches_never_reconnect_or_submit_a_password() -> TestResul
             let server =
                 ScriptedServer::watch_for_extra_requests(gui_patch_sequence(reply), exited).await?;
             let client = Client::connect(server.options()?).await?;
-            let options = OperationOptions::new(Duration::from_secs(3));
+            let options = OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap(),
+            );
             let (write, error) = if credentials {
                 let report = client
                     .admin()
@@ -880,13 +941,15 @@ async fn invalid_gui_document_stops_before_the_trailing_generation_read() -> Tes
             .admin()
             .change_preferences(
                 PreferenceChange::Gui(&GuiPreferencesPatch::default().theme("changed")),
-                verysync_sidecar::OperationOptions::new(Duration::from_secs(3)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap(),
+                ),
             )
             .await?;
         assert!(matches!(report.original, Ok(Some(_))));
         assert!(matches!(
             report.observation_error,
-            Some(Error::InvalidConfiguration { .. })
+            Some(Error::InvalidInput { .. })
         ));
         assert_eq!(report.selected_fields, 1);
         assert!(report.current.is_none() && report.matching_fields.is_none());
@@ -910,7 +973,9 @@ async fn lost_gui_patch_reply_still_allows_read_only_reconciliation() -> TestRes
         .admin()
         .change_preferences(
             PreferenceChange::Gui(&GuiPreferencesPatch::default().theme("changed")),
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(3)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap(),
+            ),
         )
         .await?;
     assert!(matches!(

@@ -94,19 +94,27 @@ impl OperationDiagnosticCause {
     pub fn from_error(error: &Error) -> Self {
         match operation_cause(error) {
             Error::LicenseRequired { code, .. } => Self::License { code: *code },
-            Error::Authentication { status } => Self::Http { status: *status },
-            Error::AccessDenied { response }
-            | Error::Http { response }
+            Error::Authentication { status, .. } => Self::Http { status: *status },
+            Error::AccessDenied { response, .. }
+            | Error::Http { response, .. }
             | Error::Api { response, .. } => Self::Http {
                 status: response.status(),
             },
             Error::Timeout { .. } => Self::Timeout,
-            Error::OperationWaitCancelled { .. } => Self::WaitCancelled,
+            Error::Cancelled { .. } => Self::WaitCancelled,
             Error::IdentityMismatch { .. } => Self::IdentityMismatch,
             Error::LocalIo { .. } => Self::LocalIo,
             Error::Transport { .. } => Self::Transport,
-            Error::ResponseTooLarge { .. } => Self::ResponseLimit,
-            _ => Self::Other,
+            Error::LimitExceeded {
+                resource:
+                    crate::LimitResource::ResponseHeaderBytes
+                    | crate::LimitResource::ResponseHeaderCount
+                    | crate::LimitResource::ResponseBodyBytes,
+                ..
+            } => Self::ResponseLimit,
+            cause => cause
+                .http_status()
+                .map_or(Self::Other, |status| Self::Http { status }),
         }
     }
 }
@@ -189,7 +197,7 @@ pub struct OperationDiagnosticEvent {
 }
 
 /// One bounded snapshot. Keep it privately if you need it after this process exits.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Serialize)]
 #[non_exhaustive]
 pub struct OperationDiagnosticSnapshot {
     schema: u8,
@@ -210,22 +218,33 @@ pub struct OperationDiagnosticSnapshot {
     /// The final known classification, when the operation provides one.
     pub completion: Option<OperationCompletion>,
 }
+crate::internal::redact::private_debug!(OperationDiagnosticSnapshot);
 
 impl OperationDiagnosticSnapshot {
     /// Encode the redacted snapshot as versioned JSON of at most 16 KiB.
     /// The SDK does not persist the resulting bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EncodingFailed` if serialization fails or `LimitExceeded` if the encoded data
+    /// exceeds its byte budget.
     pub fn encode(&self) -> Result<Vec<u8>> {
         if self.events.len() > MAX_EVENTS {
-            return Err(Error::ManagedFailure {
-                reason: "operation diagnostics exceeded their export bound",
+            return Err(Error::LimitExceeded {
+                resource: crate::LimitResource::DiagnosticEvents,
+                limit: MAX_EVENTS,
+                context: crate::error::context!("OperationDiagnosticSnapshot::encode", Dispatch),
             });
         }
-        let bytes = serde_json::to_vec(self).map_err(|_| Error::ManagedFailure {
-            reason: "the operation diagnostics could not be encoded",
+        let bytes = serde_json::to_vec(self).map_err(|source| Error::EncodingFailed {
+            source: crate::OpaqueError::new(source, crate::ErrorCategory::LocalSystem),
+            context: crate::error::context!("OperationDiagnosticSnapshot::encode", Dispatch),
         })?;
         if bytes.len() > MAX_BYTES {
-            return Err(Error::ManagedFailure {
-                reason: "operation diagnostics exceeded their export bound",
+            return Err(Error::LimitExceeded {
+                resource: crate::LimitResource::DiagnosticBytes,
+                limit: MAX_BYTES,
+                context: crate::error::context!("OperationDiagnosticSnapshot::encode", Dispatch),
             });
         }
         Ok(bytes)
@@ -409,21 +428,24 @@ mod tests {
     #[tokio::test]
     async fn staging_overflow_retains_first_setup_failure_without_error_text() -> Result<()> {
         let trace = OperationDiagnostics::new();
-        let context = OperationOptions::new(Duration::from_secs(8))
-            .with_diagnostics(trace.clone())
-            .start()?;
+        let context =
+            OperationOptions::new(crate::NonZeroTimeout::new(Duration::from_secs(8)).unwrap())
+                .with_diagnostics(trace.clone())
+                .start()?;
         let token = DownloadStagingToken::from_bytes([0xfe; 16]);
         let raw_error = io::Error::from_raw_os_error(i32::MIN);
         let raw_text = raw_error.to_string();
         let error = Error::LocalIo {
             operation: "/private/staging-fixture",
             source: raw_error,
+            context: crate::error::context!("OperationDiagnostics::snapshot", Persist),
         };
         context.note_download_staging_setup_failed(1, Some(token), &error, true, true);
         let first = trace.snapshot().events[0];
         let private_error = Error::LocalIo {
             operation: "/private/staging-fixture",
             source: io::Error::other("synthetic credential and original I/O message"),
+            context: crate::error::context!("OperationDiagnostics::snapshot", Persist),
         };
         for attempt in 2..=40 {
             context.note_download_staging_setup_failed(

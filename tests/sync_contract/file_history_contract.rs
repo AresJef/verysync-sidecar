@@ -12,7 +12,7 @@ mod review_history_clock;
 #[tokio::test]
 async fn archive_restore_refuses_same_future_missing_or_unknown_target_clock_without_post(
 ) -> TestResult {
-    use verysync_sidecar::{files::FileVersionRestore, FolderId, PathStyle, TargetPath};
+    use verysync_sidecar::{files::FileVersionRestore, FolderId};
     for clock in [
         Some("2026-11-14T08:00:00+08:00"),
         Some("2026-11-13T23:59:59Z"),
@@ -29,7 +29,7 @@ async fn archive_restore_refuses_same_future_missing_or_unknown_target_clock_wit
         ]).await?;
         let client = Client::connect(server.options()?).await?;
         let item = FileVersionRestore::new(
-            TargetPath::remote(PathStyle::Unix, "file.txt")?,
+            verysync_sidecar::RelativeSubpath::parse("file.txt").unwrap(),
             "2026-11-14T00:00:00Z",
         )?;
         let error = client
@@ -37,7 +37,7 @@ async fn archive_restore_refuses_same_future_missing_or_unknown_target_clock_wit
             .restore_file_versions(&FolderId::parse("private-restore")?, &[item])
             .await
             .unwrap_err();
-        assert!(matches!(error, Error::ArchiveRestorePrecondition { .. }));
+        assert!(matches!(error, Error::PreconditionFailed { .. }));
         assert!(!format!("{error:?} {error}").contains(KEY));
         let requests = server.finish().await?;
         assert_eq!(requests.len(), 5);
@@ -49,9 +49,7 @@ async fn archive_restore_refuses_same_future_missing_or_unknown_target_clock_wit
 #[tokio::test]
 async fn directory_preflight_refuses_file_scope_and_oversized_inventory_without_post() -> TestResult
 {
-    use verysync_sidecar::{
-        files::DirectoryVersionOrder, files::VersionedDirectory, FolderId, PathStyle, TargetPath,
-    };
+    use verysync_sidecar::{files::DirectoryVersionOrder, folders::FolderScope, FolderId};
     let id = FolderId::parse("bounded-native-restore")?;
     let version = serde_json::json!({"versionTime":"2026-11-14T00:00:00Z","modTime":"2026-11-13T00:00:00Z","size":3});
     let mut oversized = serde_json::Map::new();
@@ -60,13 +58,10 @@ async fn directory_preflight_refuses_file_scope_and_oversized_inventory_without_
     }
     for (scope, listing) in [
         (
-            VersionedDirectory::Path(TargetPath::remote(PathStyle::Unix, "file.txt")?),
+            FolderScope::Subpath(verysync_sidecar::RelativeSubpath::parse("file.txt").unwrap()),
             serde_json::json!({"file.txt":[version]}),
         ),
-        (
-            VersionedDirectory::FolderRoot,
-            serde_json::Value::Object(oversized),
-        ),
+        (FolderScope::Root, serde_json::Value::Object(oversized)),
     ] {
         let identity =
             || Reply::json(serde_json::json!({"myID":ID,"nowTime":"2026-11-15T00:00:00Z"}));
@@ -91,7 +86,7 @@ async fn directory_preflight_refuses_file_scope_and_oversized_inventory_without_
                 .files()
                 .restore_directory_versions(&id, &scope, DirectoryVersionOrder::Oldest)
                 .await,
-            Err(Error::ArchiveRestorePrecondition { .. })
+            Err(Error::PreconditionFailed { .. })
         ));
         let requests = server.finish().await?;
         assert_eq!(requests.len(), 7);
@@ -102,9 +97,7 @@ async fn directory_preflight_refuses_file_scope_and_oversized_inventory_without_
 
 #[tokio::test]
 async fn directory_version_restore_requires_explicit_root_and_native_items_body() -> TestResult {
-    use verysync_sidecar::{
-        files::DirectoryVersionOrder, files::VersionedDirectory, FolderId, PathStyle, TargetPath,
-    };
+    use verysync_sidecar::{files::DirectoryVersionOrder, folders::FolderScope, FolderId};
     let identity = || Reply::json(serde_json::json!({"myID":ID,"nowTime":"2026-11-15T00:00:00Z"}));
     let id = FolderId::parse("directory versions")?;
     let folder = || {
@@ -138,25 +131,18 @@ async fn directory_version_restore_requires_explicit_root_and_native_items_body(
     let server = ScriptedServer::start(replies).await?;
     let client = Client::connect(server.options()?).await?;
     for path in [".", "..", "/absolute", "nested/../escape"] {
-        let scope = VersionedDirectory::Path(TargetPath::remote(PathStyle::Unix, path)?);
         assert!(matches!(
-            client
-                .files()
-                .restore_directory_versions(&id, &scope, DirectoryVersionOrder::Oldest)
-                .await,
-            Err(Error::InvalidPath { .. })
+            verysync_sidecar::RelativeSubpath::parse(path),
+            Err(Error::InvalidInput { .. })
         ));
     }
     let root = client
         .files()
-        .restore_directory_versions(
-            &id,
-            &VersionedDirectory::FolderRoot,
-            DirectoryVersionOrder::Oldest,
-        )
+        .restore_directory_versions(&id, &FolderScope::Root, DirectoryVersionOrder::Oldest)
         .await?;
     assert_eq!(root.error_count(), 0);
-    let scope = VersionedDirectory::Path(TargetPath::remote(PathStyle::Unix, "nested/二 %")?);
+    let scope =
+        FolderScope::Subpath(verysync_sidecar::RelativeSubpath::parse("nested/二 %").unwrap());
     assert!(!format!("{scope:?}").contains("nested"));
     let result = client
         .files()
@@ -236,7 +222,7 @@ async fn version_policy_preserves_unknown_archive_settings_and_reports_stale_rea
                 }
             )
             .await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     let requests = server.finish().await?;
     let patches = requests
@@ -348,7 +334,7 @@ async fn extended_versioners_and_remote_archive_location_keep_unknowns_and_unkno
                 )?)
             )
             .await,
-        Err(Error::InvalidPath { .. })
+        Err(Error::InvalidInput { .. })
     ));
     for text in [
         "".to_owned(),
@@ -429,14 +415,9 @@ async fn remote_version_archives_keep_native_uri_backend_and_private_policy() ->
             .await?;
         assert!(update.requested_fields_match);
         assert!(!format!("{update:?}").contains(KEY));
-        let invalid =
-            VersionArchiveLocation::RemoteUri(url::Url::parse("https://archive.invalid/")?);
         assert!(matches!(
-            client
-                .files()
-                .set_version_archive_location(&id, &invalid)
-                .await,
-            Err(Error::InvalidConfiguration { .. })
+            verysync_sidecar::files::ArchiveRemoteUri::parse("https://archive.invalid/"),
+            Err(Error::InvalidInput { .. })
         ));
         let requests = server.finish().await?;
         let writes = requests
@@ -469,7 +450,7 @@ async fn remote_version_archives_keep_native_uri_backend_and_private_policy() ->
 
 #[tokio::test]
 async fn exact_version_restore_encodes_native_map_and_retains_partial_errors() -> TestResult {
-    use verysync_sidecar::{files::FileVersionRestore, FolderId, PathStyle, TargetPath};
+    use verysync_sidecar::{files::FileVersionRestore, FolderId};
     let identity = || Reply::json(serde_json::json!({"myID":ID,"nowTime":"2026-11-15T00:00:00Z"}));
     let id = FolderId::parse("versions 中文")?;
     let server=ScriptedServer::start(vec![
@@ -481,21 +462,19 @@ async fn exact_version_restore_encodes_native_map_and_retains_partial_errors() -
     let client = Client::connect(server.options()?).await?;
     let timestamp = "2026-11-14T02:20:15+08:00";
     let item = FileVersionRestore::new(
-        TargetPath::remote(PathStyle::Unix, "nested/a 二 %.txt")?,
+        verysync_sidecar::RelativeSubpath::parse("nested/a 二 %.txt").unwrap(),
         timestamp,
     )?;
     assert!(!format!("{item:?}").contains("nested"));
     for items in [vec![], vec![item.clone(), item.clone()]] {
         assert!(matches!(
             client.files().restore_file_versions(&id, &items).await,
-            Err(Error::InvalidConfiguration { .. })
+            Err(Error::InvalidInput { .. })
         ));
     }
-    let bad =
-        FileVersionRestore::new(TargetPath::remote(PathStyle::Unix, "../escape")?, timestamp)?;
     assert!(matches!(
-        client.files().restore_file_versions(&id, &[bad]).await,
-        Err(Error::InvalidPath { .. })
+        verysync_sidecar::RelativeSubpath::parse("../escape"),
+        Err(Error::InvalidInput { .. })
     ));
     let result = client.files().restore_file_versions(&id, &[item]).await?;
     assert_eq!(result.error_count(), 1);
@@ -517,7 +496,7 @@ async fn exact_version_restore_encodes_native_map_and_retains_partial_errors() -
 
 #[tokio::test]
 async fn malformed_version_restore_ack_is_unknown_and_is_never_retried() -> TestResult {
-    use verysync_sidecar::{files::FileVersionRestore, FolderId, PathStyle, TargetPath};
+    use verysync_sidecar::{files::FileVersionRestore, FolderId};
     let identity = || Reply::json(serde_json::json!({"myID":ID,"nowTime":"2026-11-15T00:00:00Z"}));
     let id = FolderId::parse("versioned")?;
     let server=ScriptedServer::start(vec![
@@ -528,7 +507,7 @@ async fn malformed_version_restore_ack_is_unknown_and_is_never_retried() -> Test
     ]).await?;
     let client = Client::connect(server.options()?).await?;
     let item = FileVersionRestore::new(
-        TargetPath::remote(PathStyle::Unix, "version.txt")?,
+        verysync_sidecar::RelativeSubpath::parse("version.txt").unwrap(),
         "2026-11-14T00:00:00Z",
     )?;
     let error = client
@@ -555,7 +534,7 @@ async fn version_prefix_null_is_empty_while_malformed_shapes_and_timestamps_are_
 ) -> TestResult {
     use verysync_sidecar::{
         files::ArchivedFileVersion, files::FileVersionRestore, files::FolderVersionHistory,
-        FolderId, PathStyle, TargetPath,
+        FolderId,
     };
     assert!(
         serde_json::from_value::<FolderVersionHistory>(serde_json::Value::Null)?
@@ -567,16 +546,20 @@ async fn version_prefix_null_is_empty_while_malformed_shapes_and_timestamps_are_
         serde_json::json!({"versionTime":"t","modTime":"m","size":-1})
     )
     .is_err());
-    assert!(
-        FileVersionRestore::new(TargetPath::remote(PathStyle::Unix, "file")?, "bad\nvalue")
-            .is_err()
-    );
+    assert!(FileVersionRestore::new(
+        verysync_sidecar::RelativeSubpath::parse("file").unwrap(),
+        "bad\nvalue"
+    )
+    .is_err());
     let id = FolderId::parse("versioned")?;
     let server=ScriptedServer::start(vec![linux_version(),identity(),identity(),Reply::json(serde_json::json!({"folders":[{"id":id.as_str(),"path":"/synthetic","label":"","paused":false}]})),Reply::json(serde_json::Value::Null)]).await?;
     let client = Client::connect(server.options()?).await?;
     assert!(client
         .files()
-        .folder_versions(&id, Some(&TargetPath::remote(PathStyle::Unix, "a 二%")?))
+        .folder_versions(
+            &id,
+            Some(&verysync_sidecar::RelativeSubpath::parse("a 二%").unwrap())
+        )
         .await?
         .0
         .is_empty());

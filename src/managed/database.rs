@@ -1,7 +1,7 @@
 //! Explicit stopped-owner database commands through the pinned native program.
 use super::{command::CliPlan, ManagedInstance};
 use crate::{Error, FolderId, PathStyle, ProcessDiagnostic, Result, TargetPath};
-use std::{fmt, time::Duration};
+use std::fmt;
 
 /// Whitelisted native database operation. No command stops or starts a core
 /// implicitly; reset is a separate explicit choice.
@@ -157,20 +157,26 @@ impl ManagedInstance {
     ///
     /// ```rust,no_run
     /// # async fn inspect(core: &mut verysync_sidecar::ManagedInstance, folder: verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-    /// use std::time::Duration;
+    /// use verysync_sidecar::NonZeroTimeout;
     /// use verysync_sidecar::managed::DatabaseCommand;
     /// // Explicitly confirm the owned generation is stopped before this call.
     /// let result = core.run_database_command(
-    ///     DatabaseCommand::Counts(folder), Duration::from_secs(10),
+    ///     DatabaseCommand::Counts(folder), NonZeroTimeout::from_secs(10)?,
     /// ).await?;
     /// assert!(result.tree_stopped);
     /// # Ok(()) }
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns `Timeout` if the deadline expires or a managed operation error if the program
+    /// cannot run under the required state and ownership constraints.
     pub async fn run_database_command(
         &mut self,
         command: DatabaseCommand,
-        timeout: Duration,
+        timeout: crate::NonZeroTimeout,
     ) -> Result<DatabaseCommandExit> {
+        let timeout = timeout.as_duration();
         let (subcommand, positional) = match &command {
             DatabaseCommand::Statistics => ("database-statistics", Vec::new()),
             DatabaseCommand::Counts(folder) => {
@@ -182,10 +188,25 @@ impl ManagedInstance {
                 } else {
                     PathStyle::Unix
                 };
-                let path = crate::scans::validate_subpath(path, style)?;
+                let path = crate::scans::validate_subpath(path, style).map_err(|error| {
+                    crate::core::validation_at(
+                        error,
+                        crate::error::context!(
+                            "ManagedInstance::run_database_command",
+                            Validate,
+                            Some("command")
+                        ),
+                    )
+                })?;
                 if path.len() > 32768 {
-                    return Err(Error::InvalidConfiguration {
-                        reason: "database file selector exceeds its bound",
+                    return Err(Error::LimitExceeded {
+                        resource: crate::LimitResource::PathBytes,
+                        limit: 32768,
+                        context: crate::error::context!(
+                            "ManagedInstance::run_database_command",
+                            Validate,
+                            Some("command")
+                        ),
                     });
                 }
                 (
@@ -202,7 +223,11 @@ impl ManagedInstance {
             may_modify: matches!(command, DatabaseCommand::ResetAll),
             clean_stop_required: false,
         };
-        let exit = self.run_stopped_cli(plan, timeout).await?;
+        let exit = crate::error::at_entry!(
+            "ManagedInstance::run_database_command",
+            self.run_stopped_cli(plan, timeout)
+        )
+        .await?;
         let mut counts = None;
         let mut native_preamble = None;
         let mut outcome = if exit.code == Some(0) {

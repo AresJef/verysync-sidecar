@@ -5,6 +5,8 @@ method reads facts already held in the report. It does not contact VerySync,
 start a program, inspect a file, or copy result pages. Keep the full report
 for typed errors, exact result rows and private receipts.
 
+See [error handling](error-handling.md) for diagnostic limits and retry decisions.
+
 ## Read the request, effect and next step
 
 ```rust

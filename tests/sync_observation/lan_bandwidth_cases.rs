@@ -93,12 +93,24 @@ async fn actual_lan_bandwidth_toggle_changes_enforcement_and_preserves_bytes() -
     let af = a
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                rw,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     let bf = b
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(ro, TargetPath::local(&receiver)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                ro,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&receiver).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     // With discovery disabled, the dynamic listener can finish setup before the first dial.
     // VerySync v2.33.2 defaults num_connections to 3. Pin one because ConnectionStats()
@@ -117,7 +129,7 @@ async fn actual_lan_bandwidth_toggle_changes_enforcement_and_preserves_bytes() -
             .create(
                 &CreateDeviceOptions::new(peer.clone()).settings(
                     DevicePatch::default()
-                        .advanced_configuration(DeviceAdvancedPatch::default().num_connections(1))?
+                        .advanced_configuration(DeviceAdvancedPatch::default().num_connections(1))
                         .addresses(vec![address])
                         .allowed_transports(vec![DeviceTransport::Tcp])
                         .compression(DeviceCompression::Never),
@@ -170,10 +182,14 @@ async fn actual_lan_bandwidth_toggle_changes_enforcement_and_preserves_bytes() -
         .change_preferences(
             verysync_sidecar::admin::PreferenceChange::Bandwidth(
                 &BandwidthPatch::default()
-                    .max_receive_kib_per_second(64)
+                    .max_receive_kib_per_second(verysync_sidecar::RateLimitKibPerSecond::Limited(
+                        std::num::NonZeroU32::new(64).unwrap(),
+                    ))
                     .limit_in_lan(false),
             ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?;
     crate::preferences::assert_completed(&configured);
@@ -189,7 +205,12 @@ async fn actual_lan_bandwidth_toggle_changes_enforcement_and_preserves_bytes() -
                         verysync_sidecar::admin::PreferenceChange::Bandwidth(
                             &BandwidthPatch::default().limit_in_lan(true),
                         ),
-                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                        verysync_sidecar::OperationOptions::new(
+                            verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(
+                                30,
+                            ))
+                            .unwrap(),
+                        ),
                     )
                     .await?,
             );
@@ -273,7 +294,12 @@ async fn actual_lan_bandwidth_toggle_changes_enforcement_and_preserves_bytes() -
                         verysync_sidecar::admin::PreferenceChange::Bandwidth(
                             &BandwidthPatch::default().limit_in_lan(false),
                         ),
-                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                        verysync_sidecar::OperationOptions::new(
+                            verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(
+                                30,
+                            ))
+                            .unwrap(),
+                        ),
                     )
                     .await?,
             );

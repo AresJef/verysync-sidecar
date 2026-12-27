@@ -102,6 +102,43 @@ class Source:
     crate_cfg: list = field(default_factory=list)
 
 
+def managed_fixture_starts(items):
+    """Allow one direct start per top-level synthetic fixture, across all cfgs."""
+    required = {"startup_without_a_runtime_exposes_one_cause_and_never_dispatches", "output_fixture"}
+    seen = set()
+    approved = set()
+    i = 0
+    while i < len(items):
+        if items[i] in CLOSE:
+            i = closing(items, i) + 1
+            continue
+        if items[i] == "fn" and items[i + 1] in required:
+            name = items[i + 1]
+            require(name not in seen, f"managed_contract: duplicate fixture {name}")
+            seen.add(name)
+            body = i + 2
+            while body < len(items) and items[body] not in ("{", ";"):
+                body += 1
+            require(items[body:body + 1] == ["{"], f"managed_contract: missing body for {name}")
+            end = closing(items, body)
+            starts = []
+            # Both calls are in the outer block, one inside pin!(...). Never
+            # grant an exemption to a nested item or another block.
+            j = body + 1
+            while j < end:
+                if items[j] == "{":
+                    j = closing(items, j) + 1
+                    continue
+                if items[j:j + 7] == ["ManagedInstance", ":", ":", "start", "(", "options", ")"]:
+                    starts.append(j)
+                j += 1
+            require(len(starts) == 1, f"managed_contract: unexpected synthetic startup in {name}")
+            approved.update(starts)
+        i += 1
+    same(seen, required, "managed_contract: synthetic fixtures")
+    return approved
+
+
 @cache
 def parse(path, text):
     items = list(tokens(text))
@@ -109,6 +146,7 @@ def parse(path, text):
     attrs = defaultdict(list)
     modules = []
     depth = 0
+    synthetic_starts = managed_fixture_starts(items) if path == "tests/managed_contract.rs" else set()
     for i, word in enumerate(items):
         if word == "{":
             depth += 1
@@ -172,7 +210,7 @@ def parse(path, text):
             source.features.add(word)
         elif '"engine-tests"' in word:
             source.features.add("engine-tests")
-        elif word == "ManagedInstance" and items[i + 1:i + 4] == [":", ":", "start"]:
+        elif word == "ManagedInstance" and i not in synthetic_starts and items[i + 1:i + 4] == [":", ":", "start"]:
             source.features.add(word)
         elif "VERYSYNC_TEST_BINARY" in word or "VERYSYNC_TEST_ARCHIVE" in word:
             source.features.add("engine environment")
@@ -236,10 +274,11 @@ def graph(files, root):
         crate.files.add(path)
         features = source.features.copy()
         # These offline tests only inspect fixed metadata or use a synthetic origin.
-        if path in {"tests/cache.rs", "tests/download.rs", "tests/admin_contract/releases.rs",
+        if path in {"tests/cache.rs", "tests/download.rs", "tests/input_validation_contract.rs",
+                    "tests/managed_contract.rs", "tests/admin_contract/releases.rs",
                     "tests/admin_contract/upgrades_contract.rs", "tests/upgrade_receipt_contract.rs"}:
             features.discard("official_programs")
-        if root in ("tests/cache.rs", "tests/download.rs"):
+        if root in ("tests/cache.rs", "tests/download.rs") or path == "tests/input_validation_contract.rs":
             features.discard("download")
         crate.features.update(features)
         inherited += tuple(source.crate_cfg)
@@ -633,6 +672,8 @@ def fast_command(line, key):
         require("--lib" in args, f"{key}: missing --lib")
         helpers = [*HELPERS, LAUNCHER, PREVIEW, UPGRADE] if "transport_contract" in args else [LAUNCHER]
         options = "".join(" --allow-ignored " + name for name in helpers)
+        if "--features" in args and "download" in args:
+            options += " --expect-test cache_and_archive_admission_share_mirror_and_inventory_limits"
     require(prefix == f"{python} {FAST}{options}", f"{key}: missing fast verifier or wrong ignored helpers")
     return "cargo " + command
 
@@ -715,13 +756,17 @@ def selectors(workflows, manifest, policy, crates):
     return jobs, selected
 
 
+# This repository-only target also exercises download-specific validation.
+INPUT_CONTRACT = "input_validation_contract"
+
+
 def quality_groups(selected, policy):
     # Each build configuration must execute its own complete suite.
     download = {"download", "cache"}
     default = {name for name, spec in policy.items()
                if spec["layer"] in ("pure-logic", "cross-os-offline")} - download
     for job in ("quality", "msrv"):
-        groups = {"default": default, "download": download}
+        groups = {"default": default, "download": download | {INPUT_CONTRACT}}
         if job == "msrv":
             groups["no-default"] = default
         for args in selected["quality.yml", job]["lib"]:
@@ -842,7 +887,7 @@ def package_consumers(jobs, entries):
     ], "missing independent upgrade verification")
 
 
-def cross_prelude(lines, *, x86=False):
+def cross_prelude(lines, *, x86=False, input_contract=False):
     # These arrays apply only to the suites that contain the registered helpers.
     windows = 'if [[ "$RUNNER_OS" == Windows ]]; then'
     prefix = f"python {FAST}"
@@ -859,7 +904,7 @@ def cross_prelude(lines, *, x86=False):
             "helpers+=(--allow-ignored managed::cache::windows_system_creates_and_reopens_the_real_cache_lease)",
             "fi",
             prefix + ' "${helpers[@]}"' + cargo + "--lib --features download" + flags,
-            prefix + cargo + "--test download --test cache --features download" + flags,
+            prefix + cargo + "--test download --test cache --test input_validation_contract --features download" + flags,
         ])
     expected.extend([
         "ignored=(--allow-ignored " + HELPERS[0],
@@ -879,8 +924,10 @@ def cross_prelude(lines, *, x86=False):
             '--expect-runs 7 "${helpers[@]}" "${ignored[@]}"',
         ])
     else:
-        expected.append(prefix + ' "${ignored[@]}"' + cargo + "--test client_contract --test transport_contract "
-                        "--test managed_contract --test local_api_contract" + flags)
+        suite = "--test client_contract --test transport_contract --test managed_contract --test local_api_contract"
+        if input_contract:
+            suite += " --test " + INPUT_CONTRACT
+        expected.append(prefix + ' "${ignored[@]}"' + cargo + suite + flags)
     require(lines == expected, "invalid cross-OS test execution or verification")
 
 
@@ -904,7 +951,7 @@ def examples(jobs, files):
                             f"--example {target} --locked --offline -- --test-threads=1")
         require(lines[-len(expected):] == expected, f"{job}: invalid example execution or verification")
         if cross:
-            cross_prelude(lines[1:-len(expected)])
+            cross_prelude(lines[1:-len(expected)], input_contract=f"tests/{INPUT_CONTRACT}.rs" in files)
         else:
             require(lines[1:] == expected, f"{job}: unexpected example commands")
 
@@ -1149,7 +1196,7 @@ def check_targets(crates, files, policy, manifest, cases, selected):
         spec = policy[name]
         path = f"tests/{name}.rs"
         engine = bool(crate.features)
-        require(spec["packaged"] == (not engine and name != "admission_fixture"), f"{name}: packaging policy")
+        require(spec["packaged"] == (not engine and name not in {"admission_fixture", INPUT_CONTRACT}), f"{name}: packaging policy")
         if engine:
             require(name in declared and declared[name]["path"] == path and
                     "engine-tests" in declared[name].get("required-features", []), f"{name}: engine-tests required")
@@ -1172,6 +1219,10 @@ def check_targets(crates, files, policy, manifest, cases, selected):
             same(required, enabled, f"{name}: driver features")
             require("download" not in crate.features or "download" in required,
                     f"{name}: download API requires download")
+        if name == INPUT_CONTRACT:
+            require(spec["layer"] == "cross-os-offline" and
+                    name in selected["cross-os-contracts.yml", "cross-os-offline"],
+                    f"{name}: missing cross-platform execution")
         if not engine:
             for job in ("quality", "msrv"):
                 require(name in selected["quality.yml", job], f"{name}: missing {job} execution")

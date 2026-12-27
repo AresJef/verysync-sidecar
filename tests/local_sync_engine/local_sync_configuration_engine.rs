@@ -7,7 +7,7 @@ use managed_fixture::{options, TestResult};
 use std::time::Duration;
 use verysync_sidecar::{
     sync::CreateLocalSyncJob, sync::LocalSyncConflictPolicy, sync::LocalSyncJobId,
-    sync::LocalSyncJobPatch, sync::LocalSyncMode, sync::StorageEndpoint, sync::StorageProtocol, *,
+    sync::LocalSyncJobPatch, sync::LocalSyncMode, sync::StorageProtocol, *,
 };
 async fn execute(
     core: &ManagedInstance,
@@ -26,6 +26,7 @@ async fn execute(
                 for key in ["user", "password"] {
                     if let Some(value) = peer
                         .endpoint
+                        .endpoint()
                         .extra()
                         .get(key)
                         .and_then(serde_json::Value::as_str)
@@ -109,9 +110,23 @@ async fn public_scoped_endpoints_direction_ignore_and_explicit_deletion_match_re
         .create_job(
             &CreateLocalSyncJob::new(
                 "scoped complete settings",
-                StorageEndpoint::local(TargetPath::local(&source))?,
-                StorageEndpoint::local(TargetPath::local(&old_target))?,
-                LocalSyncMode::MirrorAToB,
+                verysync_sidecar::sync::StorageTarget::new(
+                    verysync_sidecar::sync::StorageBackend::Basic(TargetPath::local(
+                        verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap(),
+                    )),
+                    1,
+                    verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+                )?,
+                verysync_sidecar::sync::StorageTarget::new(
+                    verysync_sidecar::sync::StorageBackend::Basic(TargetPath::local(
+                        verysync_sidecar::LocalAbsolutePath::parse(&old_target).unwrap(),
+                    )),
+                    1,
+                    verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+                )?,
+                LocalSyncMode::MirrorAToB {
+                    delete_extraneous: false,
+                },
             )?
             .enabled(false)
             .group("retained group")?
@@ -127,24 +142,23 @@ async fn public_scoped_endpoints_direction_ignore_and_explicit_deletion_match_re
             .and_then(serde_json::Value::as_u64),
         Some(2)
     );
-    let remote = peer
-        .endpoint
-        .clone()
-        .parallel_transfers(3)?
-        .sftp_channels(2)?
-        .sftp_compression(true)?;
+    let remote = crate::storage_service::configured_target(
+        peer.endpoint.endpoint(),
+        serde_json::json!({"transfers":3,"sftpChannels":2,"enableCompression":true}),
+    )?;
     let changed = core
         .client()
         .local_sync()
         .update_job(
             &job.job_id,
             &LocalSyncJobPatch::default()
-                .side_b(remote)
+                .target_b(remote)
                 .enabled(true)
-                .mode(LocalSyncMode::MirrorAToB)
-                .delete_extraneous(true)
-                .parallel_file_operations(2)?
-                .ignore_lines(vec!["ignored.txt".to_owned()])?,
+                .mode(LocalSyncMode::MirrorAToB {
+                    delete_extraneous: true,
+                })
+                .parallel_file_operations(2)
+                .ignore_lines(vec!["ignored.txt".to_owned()]),
         )
         .await?;
     assert!(changed.requested_fields_match);
@@ -197,17 +211,16 @@ async fn public_scoped_endpoints_direction_ignore_and_explicit_deletion_match_re
         std::fs::read(peer.share.join("remove-only.txt"))?,
         b"explicit deletion target"
     );
-    let compression_off = changed
-        .configuration
-        .side_b
-        .clone()
-        .sftp_compression(false)?;
+    let compression_off = crate::storage_service::configured_target(
+        &changed.configuration.side_b,
+        serde_json::json!({"enableCompression":false}),
+    )?;
     let off = core
         .client()
         .local_sync()
         .update_job(
             &job.job_id,
-            &LocalSyncJobPatch::default().side_b(compression_off),
+            &LocalSyncJobPatch::default().target_b(compression_off),
         )
         .await?;
     println!(
@@ -247,26 +260,33 @@ async fn public_scoped_endpoints_direction_ignore_and_explicit_deletion_match_re
         b"new remote file after clear",
     )?;
     let before = core.client().local_sync().job(&job.job_id).await?;
-    assert!(matches!(
-        core.client()
-            .local_sync()
-            .update_job(
-                &job.job_id,
-                &LocalSyncJobPatch::default().mode(LocalSyncMode::Bidirectional)
-            )
-            .await,
-        Err(Error::InvalidConfiguration { .. })
-    ));
-    assert!(matches!(
-        core.client()
-            .local_sync()
-            .update_job(
-                &job.job_id,
-                &LocalSyncJobPatch::default().conflict_policy(LocalSyncConflictPolicy::Manual)
-            )
-            .await,
-        Err(Error::InvalidConfiguration { .. })
-    ));
+    // Mode changes replace all related fields. Neither an invalid two-way
+    // patch nor an invalid mirror patch may change the saved job.
+    for mode in [
+        LocalSyncMode::Bidirectional {
+            conflict_policy: LocalSyncConflictPolicy::Manual,
+        },
+        LocalSyncMode::MirrorAToB {
+            delete_extraneous: true,
+        },
+    ] {
+        let patch = LocalSyncJobPatch::default().mode(mode);
+        patch.validate()?;
+        let selected = if matches!(mode, LocalSyncMode::Bidirectional { .. }) {
+            3
+        } else {
+            2
+        };
+        assert_eq!(patch.selected_field_count(), selected);
+        let invalid = patch.parallel_file_operations(0);
+        assert!(matches!(
+            core.client()
+                .local_sync()
+                .update_job(&job.job_id, &invalid)
+                .await,
+            Err(Error::InvalidInput { .. })
+        ));
+    }
     assert_eq!(
         serde_json::to_value(core.client().local_sync().job(&job.job_id).await?)?,
         serde_json::to_value(&before)?
@@ -277,11 +297,18 @@ async fn public_scoped_endpoints_direction_ignore_and_explicit_deletion_match_re
         .update_job(
             &job.job_id,
             &LocalSyncJobPatch::default()
-                .side_a(StorageEndpoint::local(TargetPath::local(&reverse_target))?)
-                .mode(LocalSyncMode::MirrorBToA)
-                .delete_extraneous(false)
-                .parallel_file_operations(1)?
-                .ignore_lines(Vec::new())?,
+                .target_a(verysync_sidecar::sync::StorageTarget::new(
+                    verysync_sidecar::sync::StorageBackend::Basic(TargetPath::local(
+                        verysync_sidecar::LocalAbsolutePath::parse(&reverse_target).unwrap(),
+                    )),
+                    1,
+                    verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+                )?)
+                .mode(LocalSyncMode::MirrorBToA {
+                    delete_extraneous: false,
+                })
+                .parallel_file_operations(1)
+                .ignore_lines(Vec::new()),
         )
         .await?;
     println!("synthetic reverse configuration readback: mode={} delete={} ignore_present={} ignore_array_len={:?} ignore_null={} parallel={:?} source_uri_matches={} transfers={}",reverse.configuration.mode,reverse.configuration.delete_extraneous,reverse.configuration.extra.contains_key("ignoreLines"),reverse.configuration.extra.get("ignoreLines").and_then(serde_json::Value::as_array).map(Vec::len),reverse.configuration.extra.get("ignoreLines").is_some_and(serde_json::Value::is_null),reverse.configuration.extra.get("parallelFileOps").and_then(serde_json::Value::as_u64),reverse.configuration.side_a.uri()==reverse_target.to_str().ok_or("synthetic path not UTF8")?,reverse.configuration.side_a.transfers());

@@ -137,8 +137,7 @@ impl Peer {
         });
         let endpoint = ManagementEndpoint::http(&format!("http://{address}")).unwrap();
         let options = ConnectOptions::new(endpoint, ApiKey::new("synthetic-key").unwrap())
-            .request_timeout(if outer { LONG } else { SHORT })
-            .unwrap();
+            .request_timeout(crate::NonZeroTimeout::new(if outer { LONG } else { SHORT }).unwrap());
         let mut client = Client::connect(options)
             .await
             .unwrap()
@@ -179,7 +178,7 @@ impl Peer {
 }
 
 fn verify_timeout(error: &Error, outer: bool, deadline_operation: &str) {
-    let Error::Timeout { operation } = error else {
+    let Error::Timeout { operation, .. } = error else {
         panic!("expected timeout, received {error:?}");
     };
     assert_eq!(*operation == deadline_operation, outer, "{error:?}");
@@ -190,11 +189,14 @@ async fn kernel(route: &'static str, fault: Fault, outer: bool) {
     let report = peer
         .client
         .upgrades()
-        .query_provider(OperationOptions::new(if outer {
-            Duration::from_millis(650)
-        } else {
-            LONG
-        }))
+        .query_provider(OperationOptions::new(
+            crate::NonZeroTimeout::new(if outer {
+                Duration::from_millis(650)
+            } else {
+                LONG
+            })
+            .unwrap(),
+        ))
         .await
         .unwrap();
     let retry = matches!(fault, Fault::Stall(200));
@@ -237,7 +239,7 @@ async fn gui(route: &'static str, fault: Fault, outer: bool) {
         .admin()
         .change_gui_credentials(
             &GuiCredentials::new("synthetic-user", "synthetic-password").unwrap(),
-            OperationOptions::new(Duration::from_secs(4)),
+            OperationOptions::new(crate::NonZeroTimeout::new(Duration::from_secs(4)).unwrap()),
         )
         .await
         .unwrap();
@@ -312,7 +314,9 @@ async fn stalled_owned_installation_identity_cannot_reserve_a_retry() {
             let peer = Peer::start(STATUS, false, Fault::Stall(code), outer).await;
             let temp = tempfile::tempdir().unwrap();
             let owner = fixture_owner(&peer, &temp);
-            let context = OperationOptions::new(LONG).start().unwrap();
+            let context = OperationOptions::new(crate::NonZeroTimeout::new(LONG).unwrap())
+                .start()
+                .unwrap();
             let mut attempts = 0;
             let deadline = if outer {
                 Instant::now() + SHORT
@@ -348,9 +352,16 @@ fn fixture_owner(peer: &Peer, temp: &tempfile::TempDir) -> ManagedInstance {
     // No process, executable or state is needed for the generation-bracketed reads.
     ManagedInstance {
         options: ManagedOptions::new(
-            LocalProgram::new(temp.path().join("unused")).unwrap(),
-            &state,
-            peer.client.endpoint().clone(),
+            LocalProgram::new(
+                crate::LocalAbsolutePath::parse(temp.path().join("unused"))
+                    .expect("absolute fixture path"),
+            ),
+            crate::LocalAbsolutePath::parse(&state).unwrap(),
+            crate::managed::ManagedBindTarget::LoopbackHttp {
+                endpoint: crate::managed::LoopbackEndpoint::new(peer.client.endpoint().clone())
+                    .unwrap(),
+                local_api: crate::managed::HttpLocalApiPolicy::Preserve,
+            },
         )
         .unwrap()
         .with_transient_read_retries(),
@@ -394,7 +405,7 @@ async fn borrowed_domains_share_one_client_and_gui_reload_reauthenticates_once()
     let report = owner
         .change_preferences(
             crate::PreferenceChange::Gui(&patch),
-            OperationOptions::new(LONG),
+            OperationOptions::new(crate::NonZeroTimeout::new(LONG).unwrap()),
         )
         .await
         .unwrap();
@@ -446,13 +457,19 @@ async fn owned_archive_receipt_binds_owner_and_target_before_archive_failure() {
     for target in [bundled, mirror] {
         let outcome = owner
             .upload_kernel_upgrade(
-                temp.path().join("absent"),
+                crate::LocalAbsolutePath::parse(temp.path().join("absent")).unwrap(),
                 &target,
-                OperationOptions::new(LONG),
+                OperationOptions::new(crate::NonZeroTimeout::new(LONG).unwrap()),
             )
             .await
             .unwrap();
-        assert!(outcome.result.is_err());
+        let error = outcome.result.as_ref().unwrap_err();
+        assert!(matches!(error, Error::LocalIo { .. }), "{error:?}");
+        assert_eq!(
+            error.location().entry(),
+            "ManagedInstance::upload_kernel_upgrade"
+        );
+        assert_eq!(error.location().parameter(), None);
         assert_eq!(outcome.receipt.owner_generation(), Some(owner.generation));
         assert_eq!(
             outcome.receipt.previous_program_sha256(),
@@ -490,43 +507,51 @@ async fn owned_archive_receipt_rejects_mismatched_targets_before_intent_or_dispa
     owner.info.sha256 = Sha256::digest(b"synthetic program").into();
     let mirror = mirror_spec(&linux_program(ProgramArchitecture::Amd64));
     let arm = mirror_spec(&linux_program(ProgramArchitecture::Arm64));
+    let stages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let options = || {
-        OperationOptions::new(LONG).save_upgrade_checkpoints(|checkpoint| async move {
-            assert_eq!(checkpoint.stage, UpgradeCheckpointStage::RequestFinished);
-            Ok(())
-        })
+        let stages = stages.clone();
+        OperationOptions::new(crate::NonZeroTimeout::new(LONG).unwrap()).save_upgrade_checkpoints(
+            move |checkpoint| {
+                stages.lock().unwrap().push(checkpoint.stage);
+                std::future::ready(Ok::<_, std::io::Error>(()))
+            },
+        )
     };
     let invalid = [
-        PinnedProgramSpec {
-            archive_sha256: arm.archive_sha256,
-            ..mirror.clone()
-        },
-        PinnedProgramSpec {
-            binary_sha256: Some("00".repeat(32)),
-            ..mirror
-        },
+        PinnedProgramSpec::new(
+            mirror.version().clone(),
+            mirror.target(),
+            mirror.url().clone(),
+            mirror.archive_bytes(),
+            arm.archive_sha256().to_owned(),
+            mirror.format(),
+            mirror.executable_name().to_owned(),
+        ),
+        mirror.with_binary_sha256("00".repeat(32)),
     ]
     .map(|spec| OfficialProgram::from_pinned_manifest(spec).unwrap());
 
     for target in &invalid {
         let upload = owner
-            .upload_kernel_upgrade(&archive, target, options())
+            .upload_kernel_upgrade(
+                crate::LocalAbsolutePath::parse(&archive).unwrap(),
+                target,
+                options(),
+            )
             .await
             .unwrap();
-        assert!(matches!(
-            upload.result,
-            Err(Error::InvalidConfiguration { .. })
-        ));
+        assert!(matches!(upload.result, Err(Error::InvalidInput { .. })));
         assert_eq!(upload.receipt.dispatch(), UpgradeDispatch::Preparing);
         assert_eq!(upload.receipt.target_program_sha256(), None);
         let cli = owner
-            .run_cli_upgrade(KernelUpgradeCommand::Provider, Some(target), LONG)
+            .run_cli_upgrade(
+                KernelUpgradeCommand::Provider,
+                Some(target),
+                crate::NonZeroTimeout::new(LONG).unwrap(),
+            )
             .await
             .unwrap();
-        assert!(matches!(
-            cli.result,
-            Err(Error::InvalidConfiguration { .. })
-        ));
+        assert!(matches!(cli.result, Err(Error::InvalidInput { .. })));
         assert_eq!(cli.receipt.dispatch(), UpgradeDispatch::Preparing);
         assert_eq!(cli.receipt.target_program_sha256(), None);
     }
@@ -535,11 +560,19 @@ async fn owned_archive_receipt_rejects_mismatched_targets_before_intent_or_dispa
     owner.info.sha256 = crate::internal::hex_digest::decode_fixed(AMD64_DIGEST).unwrap();
     for target in &invalid {
         let install = owner
-            .install_kernel_upgrade(&archive, target, options())
+            .install_kernel_upgrade(
+                crate::LocalAbsolutePath::parse(&archive).unwrap(),
+                target,
+                options(),
+            )
             .await
             .unwrap();
         let ready = owner
-            .upgrade_kernel_and_wait_ready(&archive, target, options())
+            .upgrade_kernel_and_wait_ready(
+                crate::LocalAbsolutePath::parse(&archive).unwrap(),
+                target,
+                options(),
+            )
             .await
             .unwrap();
         assert!(!ready.sdk_start_attempted);
@@ -548,7 +581,7 @@ async fn owned_archive_receipt_rejects_mismatched_targets_before_intent_or_dispa
             assert_eq!(report.admission_attempts, 0);
             assert!(matches!(
                 report.installation.result,
-                Err(Error::InvalidConfiguration { .. })
+                Err(Error::InvalidInput { .. })
             ));
             assert_eq!(
                 report.installation.receipt.dispatch(),
@@ -557,6 +590,10 @@ async fn owned_archive_receipt_rejects_mismatched_targets_before_intent_or_dispa
             assert_eq!(report.installation.receipt.target_program_sha256(), None);
         }
     }
+    assert_eq!(
+        *stages.lock().unwrap(),
+        vec![UpgradeCheckpointStage::RequestFinished; 4]
+    );
     assert_eq!(owner.generation, generation);
     assert_eq!(peer.requests.lock().unwrap().len(), 2);
 }
@@ -609,7 +646,16 @@ case "$1" in
 version) echo 'verysync v2.33.2' ;;
 device-id) echo '{identity}' ;;
 serve)
-    while [ ! -f stop ]; do /bin/sleep 0.03; done
+    while [ ! -f stop ]; do
+        [ -d "$PWD" ] || exit 1
+        if [ -f probe ]; then echo alive > observed; fi
+        /bin/sleep 0.03
+    done
+    if [ -f crash ]; then
+        /bin/cat < "crash-stdout" || exit 24
+        echo 'synthetic crash' >&2
+        exit 23
+    fi
     if [ -s stop ]; then exit "$(/bin/cat stop)"; fi ;;
 debug) exit 0 ;;
 upgrade) if [ -f pause ]; then echo ready > entered; exec /bin/sleep 15; fi
@@ -620,10 +666,18 @@ esac
         );
         fs::write(&path, script).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        LocalProgram::new(path).unwrap()
+        LocalProgram::new(crate::LocalAbsolutePath::parse(path).expect("absolute fixture path"))
     };
-    let options =
-        ManagedOptions::new(program("first"), &state, peer.client.endpoint().clone()).unwrap();
+    let options = ManagedOptions::new(
+        program("first"),
+        crate::LocalAbsolutePath::parse(&state).unwrap(),
+        crate::managed::ManagedBindTarget::LoopbackHttp {
+            endpoint: crate::managed::LoopbackEndpoint::new(peer.client.endpoint().clone())
+                .unwrap(),
+            local_api: crate::managed::HttpLocalApiPolicy::Preserve,
+        },
+    )
+    .unwrap();
     let second = program("second");
     let owner = ManagedInstance::start(options).await.unwrap();
     (temp, owner, second)
@@ -645,7 +699,10 @@ async fn restart_swaps_program_recovers_failed_generation_and_reconciles_stopped
     let ready = owner.generation;
     fs::write(&configured, b"0").unwrap();
     let failed = owner
-        .restart(Some(second), OperationOptions::new(LONG))
+        .restart(
+            Some(second),
+            OperationOptions::new(crate::NonZeroTimeout::new(LONG).unwrap()),
+        )
         .await
         .unwrap();
     assert!(failed.startup_error.is_some());
@@ -653,7 +710,10 @@ async fn restart_swaps_program_recovers_failed_generation_and_reconciles_stopped
     assert_eq!(ready, owner.generation);
     fs::write(&configured, b"1").unwrap();
     let retry = owner
-        .restart(None, OperationOptions::new(LONG))
+        .restart(
+            None,
+            OperationOptions::new(crate::NonZeroTimeout::new(LONG).unwrap()),
+        )
         .await
         .unwrap();
     assert!(retry.transition.is_some(), "{:?}", retry.startup_error);
@@ -663,12 +723,19 @@ async fn restart_swaps_program_recovers_failed_generation_and_reconciles_stopped
     assert_eq!(owner.wait_for_exit().await.unwrap().code, Some(0));
     fs::remove_file(&stop).unwrap();
     let cli = owner
-        .run_cli_upgrade(KernelUpgradeCommand::Provider, None, LONG)
+        .run_cli_upgrade(
+            KernelUpgradeCommand::Provider,
+            None,
+            crate::NonZeroTimeout::new(LONG).unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(cli.result.unwrap().code, Some(0));
     let recovered = owner
-        .restart(None, OperationOptions::new(LONG))
+        .restart(
+            None,
+            OperationOptions::new(crate::NonZeroTimeout::new(LONG).unwrap()),
+        )
         .await
         .unwrap();
     assert!(
@@ -705,7 +772,10 @@ async fn stopped_database_commands_preserve_restart_and_distinguish_clean_record
         (DatabaseCommand::Statistics, true),
     ] {
         let old = owner.control_generation();
-        let exit = owner.run_database_command(command, LONG).await.unwrap();
+        let exit = owner
+            .run_database_command(command, crate::NonZeroTimeout::new(LONG).unwrap())
+            .await
+            .unwrap();
         assert!(exit.tree_stopped && exit.code == Some(0));
         let lease = StateLease::acquire_for_restart(owner.state_directory()).unwrap();
         let digest = owner.program_info().sha256;
@@ -723,11 +793,17 @@ async fn stopped_database_commands_preserve_restart_and_distinguish_clean_record
         }
         drop(lease);
         let result = owner
-            .restart(None, OperationOptions::new(LONG))
+            .restart(
+                None,
+                OperationOptions::new(crate::NonZeroTimeout::new(LONG).unwrap()),
+            )
             .await
             .unwrap();
         assert!(result.transition.is_some(), "{:?}", result.startup_error);
-        assert!(owner.shutdown_control_generation(&old, LONG).await.is_err());
+        assert!(owner
+            .shutdown_control_generation(&old, crate::NonZeroTimeout::new(LONG).unwrap())
+            .await
+            .is_err());
         assert_eq!(peer.count(SHUTDOWN), 0);
         stop_script(&mut owner).await;
         assert!(owner.state_ready_for_backup);
@@ -746,7 +822,7 @@ async fn timed_out_upgrade_reconciles_without_restoring_backup_eligibility() {
         .run_cli_upgrade(
             KernelUpgradeCommand::Provider,
             None,
-            Duration::from_millis(600),
+            crate::NonZeroTimeout::new(Duration::from_millis(600)).unwrap(),
         )
         .await
         .unwrap();
@@ -754,7 +830,10 @@ async fn timed_out_upgrade_reconciles_without_restoring_backup_eligibility() {
     assert!(owner.state_directory().join("entered").exists());
     assert!(!owner.state_ready_for_backup);
     let result = owner
-        .restart(None, OperationOptions::new(LONG))
+        .restart(
+            None,
+            OperationOptions::new(crate::NonZeroTimeout::new(LONG).unwrap()),
+        )
         .await
         .unwrap();
     assert!(result.transition.is_some(), "{:?}", result.startup_error);
@@ -773,8 +852,11 @@ async fn cancelled_upgrade_only_recovers_an_unchanged_program_after_reaping() {
         let state = owner.state_directory().to_owned();
         let selected = owner.selected_program().path().to_owned();
         fs::write(state.join("pause"), []).unwrap();
-        let mut pending =
-            Box::pin(owner.run_cli_upgrade(KernelUpgradeCommand::Provider, None, LONG));
+        let mut pending = Box::pin(owner.run_cli_upgrade(
+            KernelUpgradeCommand::Provider,
+            None,
+            crate::NonZeroTimeout::new(LONG).unwrap(),
+        ));
         tokio::select! {
             r = &mut pending => panic!("early completion {r:?}"),
             _ = async { while !state.join("entered").exists() {
@@ -802,7 +884,10 @@ async fn cancelled_upgrade_only_recovers_an_unchanged_program_after_reaping() {
             .is_err());
         drop(lease);
         let result = owner
-            .restart(None, OperationOptions::new(LONG))
+            .restart(
+                None,
+                OperationOptions::new(crate::NonZeroTimeout::new(LONG).unwrap()),
+            )
             .await
             .unwrap();
         assert!(result.startup_attempted);
@@ -837,7 +922,10 @@ async fn guarded_shutdown_keeps_both_exit_observations_and_original_errors() {
         };
         let (_, result) = tokio::join!(
             signal,
-            owner.shutdown_control_generation(&generation, budget)
+            owner.shutdown_control_generation(
+                &generation,
+                crate::NonZeroTimeout::new(budget).unwrap()
+            )
         );
         assert_eq!(peer.count(SHUTDOWN), 1);
         if delay.is_some() {
@@ -854,7 +942,10 @@ async fn guarded_shutdown_keeps_both_exit_observations_and_original_errors() {
     let peer = Peer::start(SHUTDOWN, false, Fault::Complete(403), true).await;
     let (_temp, mut owner, _) = running_owner(&peer).await;
     let result = owner
-        .shutdown_control_generation(&owner.control_generation(), LONG)
+        .shutdown_control_generation(
+            &owner.control_generation(),
+            crate::NonZeroTimeout::new(LONG).unwrap(),
+        )
         .await;
     assert!(
         matches!(result, Err(Error::AccessDenied { .. })),
@@ -883,7 +974,7 @@ async fn gui_preferences_respect_denials_deadlines_and_shared_retry_admission() 
         let mut owner = fixture_owner(&peer, &temp);
         let patch = crate::GuiPreferencesPatch::default().theme("new");
         let change = crate::PreferenceChange::Gui(&patch);
-        let options = OperationOptions::new(LONG);
+        let options = OperationOptions::new(crate::NonZeroTimeout::new(LONG).unwrap());
         let report = if enabled {
             owner.change_preferences(change, options).await
         } else {
@@ -956,12 +1047,20 @@ async fn managed_workflow_frames_stay_bounded() {
     let temp = tempfile::tempdir().unwrap();
     let mut owner = fixture_owner(&peer, &temp);
     let target = crate::official_programs().unwrap().remove(0);
-    let options = || OperationOptions::new(LONG);
+    let options = || OperationOptions::new(crate::NonZeroTimeout::new(LONG).unwrap());
     bounded(ManagedInstance::start(owner.options.clone()));
     bounded(owner.restart(None, options()));
     bounded(owner.shutdown(options()));
-    bounded(owner.install_kernel_upgrade(temp.path(), &target, options()));
-    bounded(owner.upgrade_kernel_and_wait_ready(temp.path(), &target, options()));
+    bounded(owner.install_kernel_upgrade(
+        crate::LocalAbsolutePath::parse(temp.path()).unwrap(),
+        &target,
+        options(),
+    ));
+    bounded(owner.upgrade_kernel_and_wait_ready(
+        crate::LocalAbsolutePath::parse(temp.path()).unwrap(),
+        &target,
+        options(),
+    ));
     bounded(owner.change_preferences(
         crate::PreferenceChange::Gui(&crate::GuiPreferencesPatch::default()),
         options(),
@@ -986,7 +1085,10 @@ async fn native_relaunch_exits_require_the_original_generation_program_and_ident
         signal_exit(&stop, code);
         assert_eq!(owner.wait_for_exit().await.unwrap().code, Some(code));
         std::fs::remove_file(stop).unwrap();
-        let backup = StateBackupOptions::new(temp.path().join("backup")).unwrap();
+        let backup = StateBackupOptions::new(
+            crate::LocalAbsolutePath::parse(temp.path().join("backup")).unwrap(),
+        )
+        .unwrap();
         assert!(owner.backup_state(backup).await.is_err());
         let identity = owner.state_directory().join(".verysync-sidecar-identity");
         let original = std::fs::read(&identity).unwrap();
@@ -1003,7 +1105,10 @@ async fn native_relaunch_exits_require_the_original_generation_program_and_ident
                 .unwrap(),
             }
             let failed = owner
-                .restart(None, OperationOptions::new(LONG))
+                .restart(
+                    None,
+                    OperationOptions::new(crate::NonZeroTimeout::new(LONG).unwrap()),
+                )
                 .await
                 .unwrap();
             assert!(
@@ -1016,7 +1121,10 @@ async fn native_relaunch_exits_require_the_original_generation_program_and_ident
             std::fs::write(&identity, &original).unwrap();
         }
         let report = owner
-            .restart(None, OperationOptions::new(LONG))
+            .restart(
+                None,
+                OperationOptions::new(crate::NonZeroTimeout::new(LONG).unwrap()),
+            )
             .await
             .unwrap();
         assert!(!report.shutdown.request.dispatched);
@@ -1038,7 +1146,13 @@ async fn restart_refuses_force_crash_and_nonzero_shutdown_responses() {
         let stop = owner.state_directory().join("stop");
         let dispatched = matches!(code, Some(3 | 4));
         if code.is_none() {
-            assert!(owner.force_stop(LONG).await.unwrap().forced);
+            assert!(
+                owner
+                    .force_stop(crate::NonZeroTimeout::new(LONG).unwrap())
+                    .await
+                    .unwrap()
+                    .forced
+            );
         } else if !dispatched {
             signal_exit(&stop, 1);
             assert_eq!(owner.wait_for_exit().await.unwrap().code, code);
@@ -1055,7 +1169,13 @@ async fn restart_refuses_force_crash_and_nonzero_shutdown_responses() {
                 signal_exit(&stop, code.unwrap());
             }
         };
-        let (_, report) = tokio::join!(signal, owner.restart(None, OperationOptions::new(LONG)));
+        let (_, report) = tokio::join!(
+            signal,
+            owner.restart(
+                None,
+                OperationOptions::new(crate::NonZeroTimeout::new(LONG).unwrap())
+            )
+        );
         let report = report.unwrap();
         assert_eq!(report.shutdown.request.dispatched, dispatched);
         assert_eq!(report.shutdown.confirmed_exit().unwrap().code, code);
@@ -1116,7 +1236,7 @@ async fn restart_interrupted_before_first_startup_poll() {
             assert!(receiver
                 .poll_recv(&mut Context::from_waker(&waker))
                 .is_pending());
-            let options = OperationOptions::new(timeout)
+            let options = OperationOptions::new(crate::NonZeroTimeout::new(timeout).unwrap())
                 .report_progress_to(progress)
                 .cancel_wait_on(signal);
             let report = owner.restart(None, options).await.unwrap();
@@ -1130,7 +1250,7 @@ async fn restart_interrupted_before_first_startup_poll() {
             } else {
                 assert!(matches!(
                     report.startup_error,
-                    Some(Error::OperationWaitCancelled { .. })
+                    Some(Error::Cancelled { .. })
                 ));
             }
             assert_eq!(report.completion(), OperationCompletion::PartiallyCompleted);
@@ -1142,5 +1262,274 @@ async fn restart_interrupted_before_first_startup_poll() {
                 .to_string()
                 .contains("without a confirmed normal shutdown"));
         }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn committed_persistent_drop_releases_lease_without_opening_core_log() {
+    use crate::managed::{native, state::StateLease, ManagedLifetime};
+    use std::fs;
+    let peer = Peer::start("unused", false, Fault::Drop, true).await;
+    let (_temp, mut owner, _) = running_owner(&peer).await;
+    stop_script(&mut owner).await;
+    let state = owner.state_directory().to_owned();
+    let log = state.join(".verysync-sidecar-core.log");
+    fs::remove_file(&log).unwrap();
+    let options = owner.options.clone().lifetime(ManagedLifetime::Persistent);
+    let persistent = ManagedInstance::start(options).await.unwrap();
+    let pid = persistent.process_id();
+    let observation = native::observe_test_descendant(pid, pid).unwrap();
+    let mut exit = persistent.exit.clone();
+    assert!(persistent.log_health().is_none());
+    drop(persistent);
+    let released = tokio::time::timeout(LONG, exit.changed()).await;
+    let lease = StateLease::acquire_for_restart(&state);
+    fs::write(state.join("probe"), []).unwrap();
+    let alive = tokio::time::timeout(LONG, async {
+        while !state.join("observed").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    fs::write(state.join("stop"), []).unwrap();
+    tokio::time::timeout(LONG, async {
+        while !observation.stopped().unwrap() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(released.unwrap().is_err());
+    assert!(lease.is_ok());
+    assert!(alive.is_ok());
+    assert!(!log.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn owned_core_exit_preserves_stderr_after_stdout_rotation() {
+    let peer = Peer::start("unused", false, Fault::Drop, true).await;
+    let (_temp, mut owner, _) = running_owner(&peer).await;
+    let state = owner.state_directory().to_owned();
+    std::fs::write(state.join("crash-stdout"), vec![b'0'; 80_000]).unwrap();
+    std::fs::write(state.join("crash"), []).unwrap();
+    std::fs::write(state.join("stop"), []).unwrap();
+    let exit = tokio::time::timeout(LONG, owner.wait_for_exit())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(exit.code, Some(23));
+    let bytes = exit.diagnostic.body_bytes();
+    assert_eq!(bytes.len(), 65536);
+    assert!(bytes.ends_with(b"synthetic crash\n"));
+    assert_eq!(
+        std::fs::read(state.join(".verysync-sidecar-core.log")).unwrap(),
+        bytes
+    );
+}
+
+#[tokio::test]
+async fn long_gui_credentials_reach_the_managed_patch_once() -> crate::Result<()> {
+    for size in [1025, 4096] {
+        let peer = Peer::start("unused", false, Fault::Drop, true).await;
+        let temp = tempfile::tempdir().expect("create isolated state");
+        let mut owner = fixture_owner(&peer, &temp);
+        let credentials = GuiCredentials::new("synthetic-user", "a".repeat(size))?;
+        let update = owner
+            .set_local_gui_credentials(&credentials, crate::NonZeroTimeout::new(LONG)?)
+            .await?;
+        assert!(update.username_matches);
+        assert_eq!(peer.count(PATCH), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_gui_submissions_stop_before_any_request() {
+    let peer = Peer::start("unused", false, Fault::Drop, true).await;
+    // Construct an internal over-budget body to exercise all three entry points.
+    let credentials = GuiCredentials {
+        username: "x".into(),
+        password: "a".repeat(256 * 1024),
+    };
+    let patch = crate::GuiPreferencesPatch::default().theme("a".repeat(129));
+    let timeout = crate::NonZeroTimeout::new(LONG).unwrap();
+    let options = || OperationOptions::new(crate::NonZeroTimeout::new(LONG).unwrap());
+    let client = &peer.client;
+    let temp = tempfile::tempdir().unwrap();
+    let mut owner = fixture_owner(&peer, &temp);
+    for (error, entry, parameter, expected) in [
+        (
+            client
+                .admin()
+                .set_local_gui_credentials(&credentials, timeout)
+                .await
+                .unwrap_err(),
+            "AdminClient::set_local_gui_credentials",
+            "credentials",
+            256 * 1024,
+        ),
+        (
+            client
+                .admin()
+                .change_gui_credentials(&credentials, options())
+                .await
+                .unwrap_err(),
+            "AdminClient::change_gui_credentials",
+            "credentials",
+            256 * 1024,
+        ),
+        (
+            owner
+                .set_local_gui_credentials(&credentials, timeout)
+                .await
+                .unwrap_err(),
+            "ManagedInstance::set_local_gui_credentials",
+            "credentials",
+            256 * 1024,
+        ),
+        (
+            client
+                .admin()
+                .change_preferences(crate::PreferenceChange::Gui(&patch), options())
+                .await
+                .unwrap_err(),
+            "AdminClient::change_preferences",
+            "change",
+            128,
+        ),
+        (
+            owner
+                .change_preferences(crate::PreferenceChange::Gui(&patch), options())
+                .await
+                .unwrap_err(),
+            "ManagedInstance::change_preferences",
+            "change",
+            128,
+        ),
+    ] {
+        assert!(
+            matches!(error, Error::LimitExceeded { resource: crate::LimitResource::InputBytes, limit, .. } if limit == expected),
+            "{error:?}"
+        );
+        assert_eq!(error.location().entry(), entry);
+        assert_eq!(error.location().parameter(), Some(parameter));
+    }
+    assert_eq!(peer.requests.lock().unwrap().as_slice(), [VERSION, STATUS]);
+}
+
+#[tokio::test]
+async fn bounded_native_inputs_do_not_reach_the_peer() {
+    let peer = Peer::start("unused", false, Fault::Drop, true).await;
+    let client = &peer.client;
+    let text = "a".repeat(8193);
+    let browse = crate::TargetPathBrowseOptions::default().filesystem(&text);
+    for (error, entry, parameter, expected) in [
+        (
+            client
+                .admin()
+                .native_wallpaper(Some(&text))
+                .await
+                .unwrap_err(),
+            "AdminClient::native_wallpaper",
+            "if_none_match",
+            1024,
+        ),
+        (
+            client
+                .admin()
+                .native_preferred_languages(&text)
+                .await
+                .unwrap_err(),
+            "AdminClient::native_preferred_languages",
+            "accept_language",
+            8192,
+        ),
+        (
+            client.admin().native_qr_code(&text).await.unwrap_err(),
+            "AdminClient::native_qr_code",
+            "text",
+            4096,
+        ),
+        (
+            client
+                .admin()
+                .browse_target_paths(&browse)
+                .await
+                .unwrap_err(),
+            "AdminClient::browse_target_paths",
+            "options",
+            128,
+        ),
+        (
+            client.admin().core_log(Some(&text)).await.unwrap_err(),
+            "AdminClient::core_log",
+            "since",
+            128,
+        ),
+        (
+            client.admin().core_log_text(Some(&text)).await.unwrap_err(),
+            "AdminClient::core_log_text",
+            "since",
+            128,
+        ),
+        (
+            client.admin().record_core_error(&text).await.unwrap_err(),
+            "AdminClient::record_core_error",
+            "message",
+            8192,
+        ),
+        (
+            client
+                .devices()
+                .normalize_device_id(&text)
+                .await
+                .unwrap_err(),
+            "DevicesClient::normalize_device_id",
+            "value",
+            1024,
+        ),
+    ] {
+        assert!(
+            matches!(error, Error::LimitExceeded {resource: crate::LimitResource::InputBytes, limit, ..} if limit == expected),
+            "{error:?}"
+        );
+        assert_eq!(error.location().entry(), entry);
+        assert_eq!(error.location().parameter(), Some(parameter));
+    }
+    assert_eq!(peer.requests.lock().unwrap().as_slice(), [VERSION, STATUS]);
+}
+
+#[tokio::test]
+async fn repeated_exit_waits_preserve_the_first_native_cleanup_failure() {
+    let peer = Peer::start("unused", false, Fault::Drop, true).await;
+    let temp = tempfile::tempdir().expect("owner fixture");
+    let mut owner = fixture_owner(&peer, &temp);
+    for code in [2, 5] {
+        owner.shutdown_admission.record_cleanup_failure(io_error(
+            "confirm owned process tree exit",
+            std::io::Error::from_raw_os_error(code),
+        ));
+    }
+    owner.exit = watch::channel(Some(ManagedExit {
+        code: Some(0),
+        signal: None,
+        forced: false,
+        tree_stopped: false,
+        state_released: false,
+        diagnostic: ProcessDiagnostic::new(Vec::new()),
+        diagnostic_error: None,
+    }))
+    .1;
+    for _ in 0..2 {
+        let error = owner
+            .wait_for_exit()
+            .await
+            .expect_err("unconfirmed cleanup");
+        assert!(matches!(error, Error::LocalIo { .. }));
+        let source = error.io_error().expect("native cause");
+        assert_eq!(source.raw_os_error(), Some(2));
+        assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
     }
 }

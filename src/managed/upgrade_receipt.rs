@@ -36,7 +36,7 @@ impl UpgradeAction {
 /// The furthest observed operation boundary. Preliminary management status reads
 /// are outside this stage: it records the selected query or upgrade itself.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "stage", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "stage", rename_all = "snake_case", from = "WireUpgradeDispatch")]
 #[non_exhaustive]
 pub enum UpgradeDispatch {
     /// The selected request or native command did not reach its dispatch step.
@@ -60,6 +60,38 @@ pub enum UpgradeDispatch {
         /// Whether the helper and its contained descendants were confirmed out.
         tree_stopped: bool,
     },
+}
+
+// Serde ignores extra fields on internally tagged unit variants. Empty
+// struct variants enforce the same strict field checks as payload variants.
+#[derive(Deserialize)]
+#[serde(tag = "stage", rename_all = "snake_case", deny_unknown_fields)]
+enum WireUpgradeDispatch {
+    Preparing {},
+    Http {
+        status: Option<u16>,
+        complete: bool,
+    },
+    CliSpawnUnconfirmed {},
+    CliStarted {},
+    CliExited {
+        code: Option<i32>,
+        tree_stopped: bool,
+    },
+}
+
+impl From<WireUpgradeDispatch> for UpgradeDispatch {
+    fn from(value: WireUpgradeDispatch) -> Self {
+        match value {
+            WireUpgradeDispatch::Preparing {} => Self::Preparing,
+            WireUpgradeDispatch::Http { status, complete } => Self::Http { status, complete },
+            WireUpgradeDispatch::CliSpawnUnconfirmed {} => Self::CliSpawnUnconfirmed,
+            WireUpgradeDispatch::CliStarted {} => Self::CliStarted,
+            WireUpgradeDispatch::CliExited { code, tree_stopped } => {
+                Self::CliExited { code, tree_stopped }
+            }
+        }
+    }
 }
 
 impl UpgradeDispatch {
@@ -138,16 +170,32 @@ struct UpgradeReceiptData {
 impl UpgradeReceipt {
     /// Encode the versioned, bounded evidence for the application's private storage.
     /// This excludes the original owner handle and its executable location.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EncodingFailed` if the upgrade record cannot be serialized.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        serde_json::to_vec(&self.data).map_err(|_| invalid_receipt())
+        serde_json::to_vec(&self.data).map_err(|source| crate::Error::EncodingFailed {
+            source: crate::OpaqueError::new(source, crate::ErrorCategory::LocalSystem),
+            context: crate::error::context!("UpgradeReceipt::encode", Persist),
+        })
     }
 
     /// Reopen the stored evidence. The original process owner and executable
     /// position cannot be reconstructed from these bytes. A reopened receipt
     /// cannot authorize another installation or claim a same-attempt disk check.
+    ///
+    /// # Errors
+    ///
+    /// Returns `LimitExceeded` for oversized input or `InvalidInput` if the receipt is malformed,
+    /// unsupported or internally inconsistent.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > 8192 {
-            return Err(invalid_receipt());
+        if bytes.len() > crate::internal::limits::MAX_STANDARD_RECEIPT_BYTES {
+            return Err(Error::LimitExceeded {
+                resource: crate::LimitResource::ReceiptBytes,
+                limit: crate::internal::limits::MAX_STANDARD_RECEIPT_BYTES,
+                context: crate::error::context!("UpgradeReceipt::decode", Validate, Some("bytes")),
+            });
         }
         let data: UpgradeReceiptData =
             serde_json::from_slice(bytes).map_err(|_| invalid_receipt())?;
@@ -262,8 +310,10 @@ impl fmt::Debug for UpgradeReceipt {
 }
 
 fn invalid_receipt() -> Error {
-    Error::InvalidConfiguration {
+    Error::InvalidInput {
         reason: "the upgrade receipt format or evidence is invalid",
+        issue: crate::InputIssue::Format,
+        context: crate::error::context!("UpgradeReceipt::decode", Validate, Some("bytes")),
     }
 }
 
@@ -374,12 +424,19 @@ impl UpgradeAttempt {
         let deadline = start
             .checked_add(timeout)
             .filter(|_| !timeout.is_zero())
-            .ok_or(Error::InvalidConfiguration {
+            .ok_or(Error::InvalidInput {
                 reason: "upgrade deadline must be positive and representable",
+                issue: crate::InputIssue::OutOfRange,
+                context: crate::error::context!("UpgradesClient::upload_archive", Validate),
             })?;
         let mut operation_id = [0; 16];
-        getrandom::fill(&mut operation_id).map_err(|_| Error::ManagedFailure {
-            reason: "could not create an upgrade receipt ID",
+        getrandom::fill(&mut operation_id).map_err(|source| Error::RuntimeUnavailable {
+            kind: crate::RuntimeUnavailableKind::Entropy,
+            source: Some(crate::OpaqueError::new(
+                source,
+                crate::ErrorCategory::LocalSystem,
+            )),
+            context: crate::error::context!("UpgradesClient::upload_archive", Dispatch),
         })?;
         Ok(Self {
             deadline,
@@ -432,14 +489,12 @@ impl UpgradeAttempt {
 
     pub(crate) fn upload_error(&self, source: Error) -> Error {
         if matches!(self.dispatch(), UpgradeDispatch::Http { .. })
-            && matches!(
-                source,
-                Error::Timeout { .. } | Error::OperationWaitCancelled { .. }
-            )
+            && matches!(source, Error::Timeout { .. } | Error::Cancelled { .. })
         {
             Error::MutationOutcomeUnknown {
                 operation: "upload fixed kernel upgrade",
                 source: Box::new(source),
+                context: crate::error::context!("UpgradesClient::upload_archive", Dispatch),
             }
         } else {
             source
@@ -530,4 +585,50 @@ impl UpgradeCheckpoint {
 
 fn milliseconds(duration: Duration) -> u64 {
     duration.as_millis().try_into().unwrap_or(u64::MAX)
+}
+
+#[test]
+fn receipt_decode_separates_size_from_format() {
+    let oversized = UpgradeReceipt::decode(&[0; 8193]).unwrap_err();
+    let malformed = UpgradeReceipt::decode(b"[]").unwrap_err();
+    assert!(matches!(
+        oversized,
+        Error::LimitExceeded {
+            resource: crate::LimitResource::ReceiptBytes,
+            limit: 8192,
+            ..
+        }
+    ));
+    assert!(matches!(
+        malformed,
+        Error::InvalidInput {
+            issue: crate::InputIssue::Format,
+            ..
+        }
+    ));
+    for error in [oversized, malformed] {
+        assert_eq!(error.location().entry(), "UpgradeReceipt::decode");
+        assert_eq!(error.location().parameter(), Some("bytes"));
+    }
+}
+
+#[test]
+fn receipt_decode_rejects_extra_fields_on_dispatch_stages() -> Result<()> {
+    let attempt = UpgradeAttempt::new(
+        UpgradeAction::CliCheck,
+        DeviceId::parse(&["AAAAAAA"; 8].join("-"))?,
+        Duration::from_secs(10),
+    )?;
+    let mut wire = serde_json::to_value(&attempt.receipt.data).unwrap();
+    for stage in ["preparing", "cli_spawn_unconfirmed", "cli_started"] {
+        wire["dispatch"] = serde_json::json!({"stage":stage});
+        let receipt = UpgradeReceipt::decode(&serde_json::to_vec(&wire).unwrap())?;
+        assert_eq!(serde_json::to_value(&receipt.data).unwrap(), wire);
+        wire["dispatch"]["status"] = 200.into();
+        let error = UpgradeReceipt::decode(&serde_json::to_vec(&wire).unwrap()).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert_eq!(error.location().entry(), "UpgradeReceipt::decode");
+        assert_eq!(error.location().parameter(), Some("bytes"));
+    }
+    Ok(())
 }

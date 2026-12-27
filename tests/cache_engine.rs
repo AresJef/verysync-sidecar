@@ -237,7 +237,12 @@ async fn shared_preparation_offline_hit_and_corrupt_index_repair_preserve_a_runn
         .tempdir()?
         .keep();
     let cache_root = root.join("private cache");
-    let cache = ProgramCache::new(&cache_root)?.source_url(mirror.url.clone())?;
+    let cache =
+        ProgramCache::new(verysync_sidecar::LocalAbsolutePath::parse(&cache_root).unwrap())?
+            .source_url(
+                verysync_sidecar::releases::DownloadSourceUrl::parse(mirror.url.clone().as_str())
+                    .unwrap(),
+            );
     let (first, second) = tokio::join!(
         cache.resolve(asset.clone(), CachePolicy::DownloadMissing),
         cache.resolve(asset.clone(), CachePolicy::DownloadMissing)
@@ -254,15 +259,21 @@ async fn shared_preparation_offline_hit_and_corrupt_index_repair_preserve_a_runn
     assert_eq!(mirror.requests.load(Ordering::SeqCst), 1);
     let state = root.join("private state");
     #[cfg(unix)]
-    let endpoint = ManagementEndpoint::unix_socket(state.join("gui.sock"))?;
+    let endpoint = ManagementEndpoint::unix_socket(
+        verysync_sidecar::LocalAbsolutePath::parse(state.join("gui.sock")).unwrap(),
+    )?;
     #[cfg(windows)]
     let endpoint = {
         let listener = crate::test_net::bind_loopback_excluding_default()?;
         ManagementEndpoint::http(&format!("http://{}/", listener.local_addr()?))?
     };
     let mut instance = ManagedInstance::start(
-        ManagedOptions::new(first.program().clone(), &state, endpoint)?
-            .startup_timeout(Duration::from_secs(25))?,
+        ManagedOptions::new(
+            first.program().clone(),
+            verysync_sidecar::LocalAbsolutePath::parse(&state).unwrap(),
+            crate::test_net::managed_bind_target(&state, &endpoint)?,
+        )?
+        .startup_timeout(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(25)).unwrap()),
     )
     .await?;
     let old_digest = instance.program_info().sha256;
@@ -276,7 +287,7 @@ async fn shared_preparation_offline_hit_and_corrupt_index_repair_preserve_a_runn
     std::fs::write(&index_path, serde_json::to_vec(&index)?)?;
     assert!(matches!(
         cache.resolve(asset.clone(), CachePolicy::Offline).await,
-        Err(Error::CacheCorrupt { .. })
+        Err(Error::InvalidArtifact { .. })
     ));
     assert_eq!(mirror.requests.load(Ordering::SeqCst), 1);
     let repaired = cache.resolve(asset, CachePolicy::DownloadMissing).await?;
@@ -298,7 +309,10 @@ async fn shared_preparation_offline_hit_and_corrupt_index_repair_preserve_a_runn
         .len();
     let reference = CacheProgramReference::running(&instance).expect("live owned reference");
     let inventory = cache
-        .inventory(vec![reference, CacheProgramReference::rollback(&first)], 64)
+        .inventory(
+            vec![reference, CacheProgramReference::rollback(&first)],
+            verysync_sidecar::managed::InventoryLimit::new(64)?,
+        )
         .await?;
     assert!(inventory.complete);
     assert_eq!(inventory.generations.len(), 3);
@@ -339,7 +353,12 @@ async fn shared_preparation_offline_hit_and_corrupt_index_repair_preserve_a_runn
         .expect("unknown caller directory was retained");
     assert_eq!(external.directory(), unknown);
     assert_eq!(external.logical_bytes, None);
-    let unobserved = cache.inventory(Vec::new(), 64).await?;
+    let unobserved = cache
+        .inventory(
+            Vec::new(),
+            verysync_sidecar::managed::InventoryLimit::new(64)?,
+        )
+        .await?;
     assert!(unobserved
         .generations
         .iter()
@@ -429,7 +448,12 @@ async fn cancelled_preparation_releases_lock_after_native_cleanup_and_waiter_can
         .tempdir()?
         .keep();
     let cache_root = root.join("cache");
-    let cache = ProgramCache::new(&cache_root)?.source_url(mirror.url.clone())?;
+    let cache =
+        ProgramCache::new(verysync_sidecar::LocalAbsolutePath::parse(&cache_root).unwrap())?
+            .source_url(
+                verysync_sidecar::releases::DownloadSourceUrl::parse(mirror.url.clone().as_str())
+                    .unwrap(),
+            );
     let first_cache = cache.clone();
     let first_asset = asset.clone();
     let first = tokio::spawn(async move {
@@ -438,7 +462,9 @@ async fn cancelled_preparation_releases_lock_after_native_cleanup_and_waiter_can
             .await
     });
     actual_partial(&cache_root).await;
-    let limited = cache.clone().timeout(Duration::from_millis(150))?;
+    let limited = cache
+        .clone()
+        .timeout(verysync_sidecar::NonZeroTimeout::new(Duration::from_millis(150)).unwrap());
     assert!(matches!(
         limited
             .resolve(asset.clone(), CachePolicy::DownloadMissing)
@@ -506,7 +532,12 @@ async fn malformed_indices_and_changed_program_bytes_are_never_offline_hits() ->
         .tempdir()?
         .keep();
     let cache_root = root.join("cache");
-    let cache = ProgramCache::new(&cache_root)?.source_url(mirror.url.clone())?;
+    let cache =
+        ProgramCache::new(verysync_sidecar::LocalAbsolutePath::parse(&cache_root).unwrap())?
+            .source_url(
+                verysync_sidecar::releases::DownloadSourceUrl::parse(mirror.url.clone().as_str())
+                    .unwrap(),
+            );
     let ready = cache
         .resolve(asset.clone(), CachePolicy::DownloadMissing)
         .await?;
@@ -537,7 +568,7 @@ async fn malformed_indices_and_changed_program_bytes_are_never_offline_hits() ->
         assert!(
             matches!(
                 cache.resolve(asset.clone(), CachePolicy::Offline).await,
-                Err(Error::CacheCorrupt { .. })
+                Err(Error::InvalidArtifact { .. })
             ),
             "corrupt index case {field}"
         );
@@ -553,7 +584,7 @@ async fn malformed_indices_and_changed_program_bytes_are_never_offline_hits() ->
     drop(program);
     assert!(matches!(
         cache.resolve(asset.clone(), CachePolicy::Offline).await,
-        Err(Error::CacheCorrupt { .. })
+        Err(Error::InvalidArtifact { .. })
     ));
     assert_eq!(mirror.requests.load(Ordering::SeqCst), 1);
     let recovered = cache.resolve(asset, CachePolicy::DownloadMissing).await?;
@@ -588,7 +619,14 @@ fn runtime_shutdown_cleans_cache_files_and_releases_its_native_lease() -> TestRe
     let mirror = runtime.block_on(async {
         let mirror = Mirror::new(bytes).await?;
         mirror.stall_next.store(true, Ordering::SeqCst);
-        let cache = ProgramCache::new(&cache_root)?.source_url(mirror.url.clone())?;
+        let cache =
+            ProgramCache::new(verysync_sidecar::LocalAbsolutePath::parse(&cache_root).unwrap())?
+                .source_url(
+                    verysync_sidecar::releases::DownloadSourceUrl::parse(
+                        mirror.url.clone().as_str(),
+                    )
+                    .unwrap(),
+                );
         let transfer =
             tokio::spawn(async move { cache.resolve(asset, CachePolicy::DownloadMissing).await });
         actual_partial(&cache_root).await;
@@ -646,7 +684,9 @@ async fn persistent_cache_test_child() -> TestResult {
     let pin: [u8; 32] = serde_json::from_str(&std::env::var(PERSISTENT_DIGEST)?)?;
     let state = root.join("persisted");
     #[cfg(unix)]
-    let endpoint = ManagementEndpoint::unix_socket(state.join("gui.sock"))?;
+    let endpoint = ManagementEndpoint::unix_socket(
+        verysync_sidecar::LocalAbsolutePath::parse(state.join("gui.sock")).unwrap(),
+    )?;
     #[cfg(windows)]
     let endpoint = {
         let probe = crate::test_net::bind_loopback_excluding_default()?;
@@ -654,9 +694,10 @@ async fn persistent_cache_test_child() -> TestResult {
     };
     let instance = ManagedInstance::start(
         ManagedOptions::new(
-            LocalProgram::new(program)?.expected_sha256(pin),
-            state,
-            endpoint,
+            LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(program)?)
+                .expected_sha256(pin),
+            verysync_sidecar::LocalAbsolutePath::parse(&state)?,
+            crate::test_net::managed_bind_target(&state, &endpoint)?,
         )?
         .lifetime(ManagedLifetime::Persistent),
     )
@@ -736,7 +777,9 @@ async fn verify_cache_after_owner_exit(
     )?;
     let state = root.join("persisted");
     #[cfg(unix)]
-    let endpoint = ManagementEndpoint::unix_socket(state.join("gui.sock"))?;
+    let endpoint = ManagementEndpoint::unix_socket(
+        verysync_sidecar::LocalAbsolutePath::parse(state.join("gui.sock")).unwrap(),
+    )?;
     #[cfg(windows)]
     let endpoint =
         ManagementEndpoint::http(note["http"].as_str().ok_or("missing private endpoint")?)?;
@@ -763,7 +806,12 @@ async fn verify_cache_after_owner_exit(
     };
     let evidence: TestResult = async {
         assert_eq!(client.system_status().await?.device_id, id);
-        let inventory = cache.inventory(Vec::new(), 64).await?;
+        let inventory = cache
+            .inventory(
+                Vec::new(),
+                verysync_sidecar::managed::InventoryLimit::new(64)?,
+            )
+            .await?;
         let retained = inventory
             .generations
             .iter()

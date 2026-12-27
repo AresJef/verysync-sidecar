@@ -1,13 +1,10 @@
 //! Explicit native Linux file-watch minimum requests and independent observations.
 use super::{command::CliPlan, ManagedInstance};
 use crate::{Error, ProcessDiagnostic, Result};
-use std::{
-    io,
-    time::{Duration, Instant},
-};
+use std::{io, time::Instant};
 
 /// Independently observed local kernel watch limit, not an invented native value.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub enum NativeWatchLimitObservation {
     /// The actual decimal kernel value at one observation.
     Value(u64),
@@ -25,6 +22,7 @@ pub enum NativeWatchLimitObservation {
     /// The caller's total deadline left no completed observation.
     DeadlineExceeded,
 }
+crate::internal::redact::private_debug!(NativeWatchLimitObservation);
 /// Native exit plus an independent post-command kernel observation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NativeWatchLimitOutcome {
@@ -147,25 +145,37 @@ impl ManagedInstance {
     /// Prior clean-backup eligibility is invalidated like other stopped CLI
     /// commands. One total deadline covers the reads and command, with necessary
     /// owned-process cleanup allowed to finish after cancellation/deadline.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Timeout` if the deadline expires or a managed operation error if the program
+    /// cannot run under the required state and ownership constraints.
     pub async fn request_native_file_watch_limit(
         &mut self,
-        minimum: u64,
-        timeout: Duration,
+        minimum: WatchLimitMinimum,
+        timeout: crate::NonZeroTimeout,
     ) -> Result<NativeWatchLimitExit> {
-        if isize::try_from(minimum).is_err() {
-            return Err(Error::InvalidConfiguration {
-                reason: "watch minimum exceeds the local signed native integer range",
-            });
-        }
+        let timeout = timeout.as_duration();
+        let minimum = u64::from(minimum.get());
         let deadline = Instant::now()
             .checked_add(timeout)
             .filter(|_| !timeout.is_zero())
-            .ok_or(Error::InvalidConfiguration {
+            .ok_or(Error::InvalidInput {
                 reason: "host configuration deadline must be positive and representable",
+                issue: crate::InputIssue::OutOfRange,
+                context: crate::error::context!(
+                    "ManagedInstance::request_native_file_watch_limit",
+                    Validate,
+                    Some("timeout")
+                ),
             })?;
         if !self.exit_snapshot().is_some_and(|exit| exit.tree_stopped) {
             return Err(Error::ManagedFailure {
                 reason: "host configuration requires a confirmed stopped owned tree",
+                context: crate::error::context!(
+                    "ManagedInstance::request_native_file_watch_limit",
+                    Dispatch
+                ),
             });
         }
         let tokio_deadline = tokio::time::Instant::from_std(deadline);
@@ -174,10 +184,16 @@ impl ManagedInstance {
         if remaining.is_zero() {
             return Err(Error::Timeout {
                 operation: "observe native file-watch limit before request",
+                source: None,
+                context: crate::error::context!(
+                    "ManagedInstance::request_native_file_watch_limit",
+                    Receive
+                ),
             });
         }
-        let exit = self
-            .run_stopped_cli(
+        let exit = crate::error::at_entry!(
+            "ManagedInstance::request_native_file_watch_limit",
+            self.run_stopped_cli(
                 CliPlan {
                     arguments: vec![
                         "configure-host".to_owned(),
@@ -191,7 +207,8 @@ impl ManagedInstance {
                 },
                 remaining,
             )
-            .await?;
+        )
+        .await?;
         let after = observe_limit(tokio_deadline).await;
         Ok(NativeWatchLimitExit {
             requested_minimum: minimum,
@@ -203,6 +220,37 @@ impl ManagedInstance {
             diagnostic: exit.diagnostic,
         })
     }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+/// Minimum watch count supported by the signed native argument.
+#[non_exhaustive]
+pub struct WatchLimitMinimum(u32);
+impl WatchLimitMinimum {
+    /// Check the portable signed range.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the count exceeds the signed 32-bit range.
+    pub fn new(value: u32) -> Result<Self> {
+        i32::try_from(value).map_err(|_| Error::InvalidInput {
+            reason: "watch limit exceeds signed 32-bit range",
+            issue: crate::InputIssue::OutOfRange,
+            context: crate::error::context!("WatchLimitMinimum::new", Validate, Some("value")),
+        })?;
+        Ok(Self(value))
+    }
+    /// Return the requested count.
+    pub fn get(self) -> u32 {
+        self.0
+    }
+}
+#[test]
+fn watch_limit_is_platform_independent() {
+    for value in [0, i32::MAX as u32] {
+        assert_eq!(WatchLimitMinimum::new(value).unwrap().get(), value);
+    }
+    assert!(WatchLimitMinimum::new(i32::MAX as u32 + 1).is_err());
 }
 
 #[cfg(test)]
@@ -233,3 +281,5 @@ mod tests {
         }
     }
 }
+
+crate::internal::redact::private_debug!(WatchLimitMinimum);

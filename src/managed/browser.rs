@@ -3,7 +3,7 @@ use super::{
     bootstrap, io_error, launcher::LauncherProcess, native, process::ProcessIo, state,
     ManagedInstance, ManagedOptions,
 };
-use crate::{Error, LocalProgram, ProgramInfo, Result};
+use crate::{Error, ProgramInfo, Result};
 use std::{
     fmt, fs,
     io::{Read, Write},
@@ -101,33 +101,59 @@ fn disjoint_helper_path(candidate: &Path, primary: &Path) -> Result<PathBuf> {
             .components()
             .any(|c| matches!(c, Component::ParentDir))
     {
-        return Err(Error::InvalidConfiguration {
+        return Err(Error::InvalidInput {
             reason:
                 "browser helper state must be an absolute path without parent components or NUL",
+            issue: crate::InputIssue::Format,
+            context: crate::error::context!("ManagedInstance::request_native_browser", Validate),
         });
     }
-    candidate.to_str().ok_or(Error::PathEncoding)?;
+    candidate.to_str().ok_or(Error::InvalidInput {
+        reason: "path encoding is not representable",
+        issue: crate::InputIssue::Encoding,
+        context: crate::error::context!("ManagedInstance::request_native_browser", Validate),
+    })?;
     let mut ancestor = candidate;
     let mut missing = Vec::new();
     loop {
         match fs::symlink_metadata(ancestor) {
             Ok(metadata) => {
                 if !metadata.is_dir() || alias(&metadata) {
-                    return Err(Error::UnmanagedState);
+                    return Err(Error::UnmanagedState {
+                        context: crate::error::context!(
+                            "ManagedInstance::request_native_browser",
+                            Preflight
+                        ),
+                    });
                 }
                 break;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if missing.len() >= 256 {
-                    return Err(Error::UnmanagedState);
+                    return Err(Error::UnmanagedState {
+                        context: crate::error::context!(
+                            "ManagedInstance::request_native_browser",
+                            Preflight
+                        ),
+                    });
                 }
                 missing.push(
                     ancestor
                         .file_name()
-                        .ok_or(Error::UnmanagedState)?
+                        .ok_or(Error::UnmanagedState {
+                            context: crate::error::context!(
+                                "ManagedInstance::request_native_browser",
+                                Preflight
+                            ),
+                        })?
                         .to_owned(),
                 );
-                ancestor = ancestor.parent().ok_or(Error::UnmanagedState)?;
+                ancestor = ancestor.parent().ok_or(Error::UnmanagedState {
+                    context: crate::error::context!(
+                        "ManagedInstance::request_native_browser",
+                        Preflight
+                    ),
+                })?;
             }
             Err(error) => return Err(io_error("inspect browser helper ancestor", error)),
         }
@@ -138,7 +164,9 @@ fn disjoint_helper_path(candidate: &Path, primary: &Path) -> Result<PathBuf> {
         resolved.push(part);
     }
     if resolved.starts_with(primary) || primary.starts_with(&resolved) {
-        return Err(Error::UnmanagedState);
+        return Err(Error::UnmanagedState {
+            context: crate::error::context!("ManagedInstance::request_native_browser", Preflight),
+        });
     }
     Ok(resolved)
 }
@@ -146,12 +174,16 @@ fn require_role(path: &Path) -> Result<()> {
     state::existing(path)?;
     let mut bytes = Vec::new();
     native::open_private(&path.join(ROLE), true)
-        .map_err(|_| Error::UnmanagedState)?
+        .map_err(|_| Error::UnmanagedState {
+            context: crate::error::context!("ManagedInstance::request_native_browser", Preflight),
+        })?
         .take(128)
         .read_to_end(&mut bytes)
         .map_err(|e| io_error("read browser helper role", e))?;
     if bytes != ROLE_FORMAT {
-        return Err(Error::UnmanagedState);
+        return Err(Error::UnmanagedState {
+            context: crate::error::context!("ManagedInstance::request_native_browser", Preflight),
+        });
     }
     Ok(())
 }
@@ -171,7 +203,9 @@ fn admit_helper_state(candidate: &Path, primary: &Path) -> Result<PathBuf> {
     }
     let lease = state::StateLease::acquire(&resolved)?;
     if lease.path().starts_with(primary) || primary.starts_with(lease.path()) {
-        return Err(Error::UnmanagedState);
+        return Err(Error::UnmanagedState {
+            context: crate::error::context!("ManagedInstance::request_native_browser", Preflight),
+        });
     }
     if existing {
         require_role(lease.path())?;
@@ -191,12 +225,15 @@ fn active(cancel: &mpsc::Receiver<()>, deadline: Instant) -> Result<()> {
     if Instant::now() >= deadline {
         return Err(Error::Timeout {
             operation: "request native browser",
+            source: None,
+            context: crate::error::context!("ManagedInstance::request_native_browser", Receive),
         });
     }
     match cancel.try_recv() {
         Err(mpsc::TryRecvError::Empty) => Ok(()),
         _ => Err(Error::ManagedFailure {
             reason: "native browser request was cancelled",
+            context: crate::error::context!("ManagedInstance::request_native_browser", Dispatch),
         }),
     }
 }
@@ -225,133 +262,180 @@ impl ManagedInstance {
     /// Standard streams are discarded rather than retained by a desktop process.
     /// Preparation errors preserve existing private metadata diagnostics.
     /// The separate helper profile persists for explicit diagnosis/reuse.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Timeout` if the deadline expires or a managed operation error if the program
+    /// cannot run under the required state and ownership constraints.
     pub async fn request_native_browser(
         &self,
-        helper_state: impl Into<PathBuf>,
+        helper_state: crate::LocalAbsolutePath,
         verify: bool,
-        timeout: Duration,
+        timeout: crate::NonZeroTimeout,
     ) -> Result<NativeBrowserExit> {
-        tokio::runtime::Handle::try_current().map_err(|_| Error::InvalidConfiguration {
-            reason: "native browser request requires Tokio",
-        })?;
-        let deadline = Instant::now()
-            .checked_add(timeout)
-            .filter(|_| !timeout.is_zero())
-            .ok_or(Error::InvalidConfiguration {
-                reason: "browser deadline must be positive and representable",
-            })?;
-        if self.options.endpoint.http_url().is_none() {
-            return Err(Error::UnsupportedTransport {
-                transport: "native browser requires an explicit HTTP(S) management URL",
-            });
-        }
-        let info = self.program_info().clone();
-        let program =
-            LocalProgram::new(self.selected_program().path())?.expected_sha256(info.sha256);
-        let mut options =
-            ManagedOptions::new(program, helper_state, self.options.endpoint.clone())?;
-        options.version_policy = self.options.version_policy;
-        let primary = self.state_directory().to_owned();
-        if verify {
-            tokio::time::timeout_at(
-                tokio::time::Instant::from_std(deadline),
-                self.client().system_status(),
-            )
-            .await
-            .map_err(|_| Error::Timeout {
-                operation: "authenticate native browser target",
-            })??;
-        }
-        let (cancel, cancelled) = mpsc::channel();
-        let (send, receive) = tokio::sync::oneshot::channel();
-        std::thread::Builder::new()
-            .name("verysync-sidecar-browser".into())
-            .spawn(move || {
-                let mut dispatched = false;
-                let result = (|| {
-                    active(&cancelled, deadline)?;
-                    options.state = admit_helper_state(&options.state, &primary)?;
-                    active(&cancelled, deadline)?;
-                    let mut prepared = bootstrap::prepare(&options, &cancelled, deadline)?;
-                    if prepared.info != info {
-                        return Err(Error::ProgramRejected {
-                            reason: "browser program differs from the last ready core",
-                        });
-                    }
-                    require_role(prepared.lease.path())?;
-                    let helper_state = prepared.lease.path().to_owned();
-                    let mut command = bootstrap::command(&prepared.binary, &helper_state);
-                    command.arg("browser").arg("--home").arg(&helper_state);
-                    if verify {
-                        command.arg("--verify");
-                    }
-                    active(&cancelled, deadline)?;
-                    prepared.lease.release_engine_lock_for_spawn();
-                    let mut launcher = LauncherProcess::spawn(
-                        command,
-                        ProcessIo {
-                            stdin_pipe: false,
-                            stdout: None,
-                            stderr: None,
-                        },
-                    )
-                    .map_err(|e| io_error("spawn native browser launcher", e))?;
-                    dispatched = true;
-                    let launcher_pid = launcher.id();
-                    let status = loop {
-                        active(&cancelled, deadline)?;
-                        if let Some(status) = launcher
-                            .try_wait()
-                            .map_err(|e| io_error("observe native browser root", e))?
-                        {
-                            break status;
-                        }
-                        std::thread::sleep(Duration::from_millis(10));
-                    };
-                    let succeeded = status.success();
-                    if succeeded {
-                        launcher
-                            .release_after_success()
-                            .map_err(|e| io_error("release native browser launcher", e))?;
-                    } else {
-                        drop(launcher);
-                    }
-                    prepared.lease.confirm_engine_released(deadline)?;
-                    drop(prepared.lease);
-                    Ok(NativeBrowserExit {
-                        code: status.code(),
-                        outcome: if succeeded {
-                            NativeBrowserOutcome::CommandSucceeded
-                        } else {
-                            NativeBrowserOutcome::NativeFailure
-                        },
-                        launcher_pid,
-                        program: info,
-                        native_verify_requested: verify,
-                        authenticated_identity_checked: verify,
-                        descendants_released: succeeded,
-                        helper_state_released: true,
-                        helper_state,
-                    })
-                })();
-                let result = result.map_err(|source| {
-                    if dispatched {
-                        Error::MutationOutcomeUnknown {
-                            operation: "request native browser",
-                            source: Box::new(source),
-                        }
-                    } else {
-                        source
-                    }
+        crate::error::at_entry!("ManagedInstance::request_native_browser", async move {
+            let timeout = timeout.as_duration();
+            crate::error::require_runtime(crate::error::context!(
+                "ManagedInstance::request_native_browser",
+                Preflight
+            ))?;
+            let deadline = Instant::now()
+                .checked_add(timeout)
+                .filter(|_| !timeout.is_zero())
+                .ok_or(Error::InvalidInput {
+                    reason: "browser deadline must be positive and representable",
+                    issue: crate::InputIssue::OutOfRange,
+                    context: crate::error::context!(
+                        "ManagedInstance::request_native_browser",
+                        Validate,
+                        Some("timeout")
+                    ),
+                })?;
+            if self.options.endpoint.http_url().is_none() {
+                return Err(Error::UnsupportedTransport {
+                    kind: crate::UnsupportedTransportKind::BrowserRequiresHttpUrl,
+                    context: crate::error::context!(
+                        "ManagedInstance::request_native_browser",
+                        Validate
+                    ),
                 });
-                let _ = send.send(result);
-            })
-            .map_err(|e| io_error("create native browser worker", e))?;
-        let result = receive.await.map_err(|_| Error::ManagedFailure {
-            reason: "native browser worker ended without an outcome",
-        })?;
-        drop(cancel);
-        result
+            }
+            let info = self.program_info().clone();
+            let program = self.selected_program().clone().expected_sha256(info.sha256);
+            let mut options = ManagedOptions::new(
+                program,
+                helper_state,
+                super::ManagedBindTarget::LoopbackHttp {
+                    endpoint: super::LoopbackEndpoint::new(self.options.endpoint.clone())?,
+                    local_api: super::HttpLocalApiPolicy::Preserve,
+                },
+            )?;
+            options.version_policy = self.options.version_policy;
+            let primary = self.state_directory().to_owned();
+            if verify {
+                tokio::time::timeout_at(
+                    tokio::time::Instant::from_std(deadline),
+                    self.client().system_status(),
+                )
+                .await
+                .map_err(|_| Error::Timeout {
+                    operation: "authenticate native browser target",
+                    source: None,
+                    context: crate::error::context!(
+                        "ManagedInstance::request_native_browser",
+                        Receive
+                    ),
+                })??;
+            }
+            let (cancel, cancelled) = mpsc::channel();
+            let (send, receive) = tokio::sync::oneshot::channel();
+            super::command::run_worker(
+                deadline,
+                "request native browser",
+                || {},
+                move || {
+                    let mut dispatched = false;
+                    let result = (|| {
+                        active(&cancelled, deadline)?;
+                        options.state = admit_helper_state(&options.state, &primary)?;
+                        active(&cancelled, deadline)?;
+                        let mut prepared = bootstrap::prepare(&options, &cancelled, deadline)?;
+                        if prepared.info != info {
+                            return Err(Error::InvalidArtifact {
+                                reason: "browser program differs from the last ready core",
+                                source: None,
+                                kind: crate::ArtifactKind::Executable,
+                                context: crate::error::context!(
+                                    "ManagedInstance::request_native_browser",
+                                    Verify
+                                ),
+                            });
+                        }
+                        require_role(prepared.lease.path())?;
+                        let helper_state = prepared.lease.path().to_owned();
+                        let mut command = bootstrap::command(&prepared.binary, &helper_state);
+                        command.arg("browser").arg("--home").arg(&helper_state);
+                        if verify {
+                            command.arg("--verify");
+                        }
+                        active(&cancelled, deadline)?;
+                        prepared.lease.release_engine_lock_for_spawn();
+                        let mut launcher = LauncherProcess::spawn(
+                            command,
+                            ProcessIo {
+                                stdin_pipe: false,
+                                stdout: None,
+                                stderr: None,
+                            },
+                        )
+                        .map_err(|e| io_error("spawn native browser launcher", e))?;
+                        dispatched = true;
+                        let launcher_pid = launcher.id();
+                        let status = loop {
+                            active(&cancelled, deadline)?;
+                            if let Some(status) = launcher
+                                .try_wait()
+                                .map_err(|e| io_error("observe native browser root", e))?
+                            {
+                                break status;
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        };
+                        let succeeded = status.success();
+                        if succeeded {
+                            launcher
+                                .release_after_success()
+                                .map_err(|e| io_error("release native browser launcher", e))?;
+                        } else {
+                            drop(launcher);
+                        }
+                        prepared.lease.confirm_engine_released(deadline)?;
+                        drop(prepared.lease);
+                        Ok(NativeBrowserExit {
+                            code: status.code(),
+                            outcome: if succeeded {
+                                NativeBrowserOutcome::CommandSucceeded
+                            } else {
+                                NativeBrowserOutcome::NativeFailure
+                            },
+                            launcher_pid,
+                            program: info,
+                            native_verify_requested: verify,
+                            authenticated_identity_checked: verify,
+                            descendants_released: succeeded,
+                            helper_state_released: true,
+                            helper_state,
+                        })
+                    })();
+                    let result = result.map_err(|source| {
+                        if dispatched {
+                            Error::MutationOutcomeUnknown {
+                                operation: "request native browser",
+                                source: Box::new(source),
+                                context: crate::error::context!(
+                                    "ManagedInstance::request_native_browser",
+                                    Dispatch
+                                ),
+                            }
+                        } else {
+                            source
+                        }
+                    });
+                    let _ = send.send(result);
+                },
+            )
+            .await?;
+            let result = receive.await.map_err(|_| Error::ManagedFailure {
+                reason: "native browser worker ended without an outcome",
+                context: crate::error::context!(
+                    "ManagedInstance::request_native_browser",
+                    Dispatch
+                ),
+            })?;
+            drop(cancel);
+            result
+        })
+        .await
     }
 }
 
@@ -372,7 +456,7 @@ mod tests {
         drop(other);
         assert!(matches!(
             admit_helper_state(&other_path, primary.path()),
-            Err(Error::UnmanagedState)
+            Err(Error::UnmanagedState { .. })
         ));
         assert!(!other_path.join(ROLE).exists());
         Ok(())
@@ -389,7 +473,7 @@ mod tests {
         ] {
             assert!(matches!(
                 admit_helper_state(&path, primary.path()),
-                Err(Error::UnmanagedState)
+                Err(Error::UnmanagedState { .. })
             ));
         }
         let ordinary = root.path().join("ordinary");
@@ -402,7 +486,7 @@ mod tests {
         assert_eq!(fs::read(ordinary.join("data"))?, b"not adopted");
         assert!(matches!(
             disjoint_helper_path(Path::new("relative"), primary.path()),
-            Err(Error::InvalidConfiguration { .. })
+            Err(Error::InvalidInput { .. })
         ));
         Ok(())
     }
@@ -415,7 +499,7 @@ mod tests {
         fs::write(helper.join("retained"), b"retained bytes")?;
         assert!(matches!(
             admit_helper_state(&helper, primary.path()),
-            Err(Error::UnmanagedState)
+            Err(Error::UnmanagedState { .. })
         ));
         assert_eq!(fs::read(helper.join(ROLE))?, b"unrecognized role");
         assert_eq!(fs::read(helper.join("retained"))?, b"retained bytes");

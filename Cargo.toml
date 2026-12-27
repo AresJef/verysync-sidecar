@@ -1,6 +1,6 @@
 [package]
 name = "verysync-sidecar"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.89"
 resolver = "3"
@@ -146,6 +146,7 @@ missing_docs = "deny"
 unsafe_code = "deny"
 
 [lints.clippy]
+missing_errors_doc = "warn"
 all = "warn"
 
 [[test]]

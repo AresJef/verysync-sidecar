@@ -101,7 +101,10 @@ async fn public_stopped_database_commands_capture_counts_metadata_and_reset_effe
     let folder = core
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(key, TargetPath::local(&path)))
+        .join(&JoinFolderOptions::new(
+            key,
+            TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&path).unwrap()),
+        ))
         .await?
         .configuration;
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -118,8 +121,11 @@ async fn public_stopped_database_commands_capture_counts_metadata_and_reset_effe
     })
     .await??;
     assert!(matches!(
-        core.run_database_command(DatabaseCommand::Statistics, Duration::from_secs(10))
-            .await,
+        core.run_database_command(
+            DatabaseCommand::Statistics,
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap()
+        )
+        .await,
         Err(verysync_sidecar::Error::ManagedFailure { .. })
     ));
     assert_eq!(core.client().system_status().await?.device_id, id);
@@ -127,12 +133,14 @@ async fn public_stopped_database_commands_capture_counts_metadata_and_reset_effe
     let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
     assert!(matches!(
-        core.run_database_command(DatabaseCommand::ResetAll, Duration::ZERO)
-            .await,
-        Err(verysync_sidecar::Error::InvalidConfiguration { .. })
+        verysync_sidecar::NonZeroTimeout::new(Duration::ZERO),
+        Err(verysync_sidecar::Error::InvalidInput { .. })
     ));
     assert!(core
-        .run_database_command(DatabaseCommand::Statistics, Duration::from_nanos(1))
+        .run_database_command(
+            DatabaseCommand::Statistics,
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_nanos(1)).unwrap()
+        )
         .await
         .is_err());
     #[cfg(unix)]
@@ -142,9 +150,12 @@ async fn public_stopped_database_commands_capture_counts_metadata_and_reset_effe
         let alias = core.state_directory().join("unexpected-alias");
         std::os::unix::fs::symlink(&sentinel, &alias)?;
         assert!(matches!(
-            core.run_database_command(DatabaseCommand::ResetAll, Duration::from_secs(10))
-                .await,
-            Err(verysync_sidecar::Error::UnmanagedState)
+            core.run_database_command(
+                DatabaseCommand::ResetAll,
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap()
+            )
+            .await,
+            Err(verysync_sidecar::Error::UnmanagedState { .. })
         ));
         assert_eq!(
             std::fs::read(&sentinel)?,
@@ -154,14 +165,17 @@ async fn public_stopped_database_commands_capture_counts_metadata_and_reset_effe
         eprintln!("public Unix database state boundary evidence: {{\"actual_state_alias_refused_without_touching_outside_file\":true}}");
     }
     let stats = core
-        .run_database_command(DatabaseCommand::Statistics, Duration::from_secs(10))
+        .run_database_command(
+            DatabaseCommand::Statistics,
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+        )
         .await?;
     assert_eq!(stats.outcome, DatabaseCommandOutcome::Success);
     assert!(stats.tree_stopped && !stats.diagnostic.body_bytes().is_empty());
     let counts = core
         .run_database_command(
             DatabaseCommand::Counts(folder.id.clone()),
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         )
         .await?;
     if counts.outcome != DatabaseCommandOutcome::Success {
@@ -185,9 +199,9 @@ async fn public_stopped_database_commands_capture_counts_metadata_and_reset_effe
         .run_database_command(
             DatabaseCommand::File {
                 folder: folder.id.clone(),
-                path: TargetPath::local(std::path::Path::new("--home")),
+                path: TargetPath::remote(verysync_sidecar::PathStyle::Unix, "--home")?,
             },
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         )
         .await?;
     assert_eq!(file.outcome, DatabaseCommandOutcome::Success);
@@ -195,20 +209,23 @@ async fn public_stopped_database_commands_capture_counts_metadata_and_reset_effe
     let injected = core
         .run_database_command(
             DatabaseCommand::Counts(FolderId::parse("--home")?),
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         )
         .await?;
     assert!(injected.outcome != DatabaseCommandOutcome::Success && injected.code != Some(0));
     assert!(!format!("{file:?}").contains(path.to_str().ok_or("test path UTF-8")?));
     let reset = core
-        .run_database_command(DatabaseCommand::ResetAll, Duration::from_secs(10))
+        .run_database_command(
+            DatabaseCommand::ResetAll,
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+        )
         .await?;
     assert_eq!(reset.outcome, DatabaseCommandOutcome::Success);
     assert!(reset.tree_stopped && reset.code == Some(0));
     let empty = core
         .run_database_command(
             DatabaseCommand::Counts(folder.id.clone()),
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         )
         .await?;
     if empty.outcome != DatabaseCommandOutcome::FolderNotIndexed {
@@ -405,7 +422,10 @@ async fn public_scoped_and_all_index_resets_preserve_data_identity_and_configura
         let folder = core
             .client()
             .folders()
-            .join(&JoinFolderOptions::new(key, TargetPath::local(&path)))
+            .join(&JoinFolderOptions::new(
+                key,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&path).unwrap()),
+            ))
             .await?
             .configuration;
         tokio::time::timeout(Duration::from_secs(15), async {
@@ -430,7 +450,7 @@ async fn public_scoped_and_all_index_resets_preserve_data_identity_and_configura
         RawRequest::new(RawMethod::Get, ["rest", "config"], RequestEffect::ReadOnly)?;
     let before: serde_json::Value = serde_json::from_slice(
         core.client()
-            .raw_request(&config_request)
+            .raw_request(config_request.clone())
             .await?
             .body_bytes(),
     )?;
@@ -459,7 +479,7 @@ async fn public_scoped_and_all_index_resets_preserve_data_identity_and_configura
     crate::lifecycle::restart(&mut core).await?;
     let after: serde_json::Value = serde_json::from_slice(
         core.client()
-            .raw_request(&config_request)
+            .raw_request(config_request.clone())
             .await?
             .body_bytes(),
     )?;
@@ -482,7 +502,7 @@ async fn public_scoped_and_all_index_resets_preserve_data_identity_and_configura
     crate::lifecycle::restart(&mut core).await?;
     let after: serde_json::Value = serde_json::from_slice(
         core.client()
-            .raw_request(&config_request)
+            .raw_request(config_request.clone())
             .await?
             .body_bytes(),
     )?;
@@ -662,7 +682,7 @@ async fn public_profiles_metrics_and_clone_serialization_preserve_the_owned_core
     assert_eq!(core.client().system_status().await?.device_id, identity);
     let gui = core
         .client()
-        .raw_request(&RawRequest::new(
+        .raw_request(RawRequest::new(
             RawMethod::Get,
             ["rest", "config", "gui"],
             RequestEffect::ReadOnly,
@@ -744,7 +764,11 @@ async fn public_core_errors_logs_levels_and_owned_diagnostics() -> TestResult {
     use verysync_sidecar::{
         admin::CoreLogChange, admin::CoreLogObservation, OperationCompletion, OperationOptions,
     };
-    let bounded = || OperationOptions::new(Duration::from_secs(12));
+    let bounded = || {
+        OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(12)).unwrap(),
+        )
+    };
     let record = || CoreLogChange::Record {
         message: "synthetic correlated report",
         correlation: "native-acceptance-record-1",
@@ -854,7 +878,10 @@ async fn public_core_errors_logs_levels_and_owned_diagnostics() -> TestResult {
         assert!(path.local_path().is_none());
         assert_eq!(
             path.style(),
-            verysync_sidecar::TargetPath::local(&state).style()
+            verysync_sidecar::TargetPath::local(
+                verysync_sidecar::LocalAbsolutePath::parse(&state).unwrap()
+            )
+            .style()
         );
         assert_eq!(std::fs::canonicalize(path.to_protocol()?)?, actual_state);
     }
@@ -897,8 +924,10 @@ async fn actual_stopped_native_storage_paths_preserve_owned_state_and_identity()
         .user_home_directory;
     let expected_default = std::path::PathBuf::from(native_home.to_protocol()?).join("Sync");
     assert!(matches!(
-        core.inspect_native_storage_paths(Duration::from_secs(10))
-            .await,
+        core.inspect_native_storage_paths(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap()
+        )
+        .await,
         Err(Error::ManagedFailure { .. })
     ));
     assert_eq!(core.client().system_status().await?.device_id, id);
@@ -917,15 +946,19 @@ async fn actual_stopped_native_storage_paths_preserve_owned_state_and_identity()
         .map(|name| std::fs::read(state.join(name)))
         .collect::<Result<Vec<_>, _>>()?;
     assert!(matches!(
-        core.inspect_native_storage_paths(Duration::ZERO).await,
-        Err(Error::InvalidConfiguration { .. })
+        verysync_sidecar::NonZeroTimeout::new(Duration::ZERO),
+        Err(Error::InvalidInput { .. })
     ));
     assert!(core
-        .inspect_native_storage_paths(Duration::from_nanos(1))
+        .inspect_native_storage_paths(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_nanos(1)).unwrap()
+        )
         .await
         .is_err());
     let exit = core
-        .inspect_native_storage_paths(Duration::from_secs(10))
+        .inspect_native_storage_paths(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+        )
         .await?;
     if exit.outcome != NativeStoragePathsOutcome::Success {
         eprintln!(
@@ -967,7 +1000,9 @@ async fn actual_stopped_native_storage_paths_preserve_owned_state_and_identity()
     assert_eq!(std::fs::read(&sentinel)?, sample);
     core.restart(
         None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(10)),
+        verysync_sidecar::OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+        ),
     )
     .await?
     .transition
@@ -1003,24 +1038,27 @@ async fn actual_native_completion_instructions_keep_private_text_and_owned_profi
     std::fs::copy(selected.program().path(), &program)?;
     let digest: [u8; 32] = Sha256::digest(std::fs::read(&program)?).into();
     #[cfg(unix)]
-    let endpoint = verysync_sidecar::ManagementEndpoint::unix_socket(state.join("gui.sock"))?;
+    let endpoint = verysync_sidecar::ManagementEndpoint::unix_socket(
+        verysync_sidecar::LocalAbsolutePath::parse(state.join("gui.sock")).unwrap(),
+    )?;
     #[cfg(windows)]
     let endpoint = {
         let listener = crate::test_net::bind_loopback_excluding_default()?;
         verysync_sidecar::ManagementEndpoint::http(&format!("http://{}/", listener.local_addr()?))?
     };
     let opts = ManagedOptions::new(
-        LocalProgram::new(&program)?.expected_sha256(digest),
-        &state,
-        endpoint,
+        LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(&program)?)
+            .expected_sha256(digest),
+        verysync_sidecar::LocalAbsolutePath::parse(&state).unwrap(),
+        crate::test_net::managed_bind_target(&state, &endpoint)?,
     )?
-    .startup_timeout(Duration::from_secs(25))?;
+    .startup_timeout(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(25)).unwrap());
     let mut core = ManagedInstance::start(opts).await?;
     let id = core.client().instance().device_id.clone();
     assert!(matches!(
         core.native_completion_instructions(
             NativeCompletionAction::Install,
-            Duration::from_secs(10)
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap()
         )
         .await,
         Err(verysync_sidecar::Error::ManagedFailure { .. })
@@ -1042,9 +1080,8 @@ async fn actual_native_completion_instructions_keep_private_text_and_owned_profi
     let bytes = b"synthetic shell customization must remain unchanged\n";
     std::fs::write(&sentinel, bytes)?;
     assert!(matches!(
-        core.native_completion_instructions(NativeCompletionAction::Install, Duration::ZERO)
-            .await,
-        Err(verysync_sidecar::Error::InvalidConfiguration { .. })
+        verysync_sidecar::NonZeroTimeout::new(Duration::ZERO),
+        Err(verysync_sidecar::Error::InvalidInput { .. })
     ));
     #[cfg(unix)]
     {
@@ -1058,10 +1095,10 @@ async fn actual_native_completion_instructions_keep_private_text_and_owned_profi
         assert!(matches!(
             core.native_completion_instructions(
                 NativeCompletionAction::Install,
-                Duration::from_secs(10)
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap()
             )
             .await,
-            Err(verysync_sidecar::Error::UnmanagedState)
+            Err(verysync_sidecar::Error::UnmanagedState { .. })
         ));
         assert_eq!(std::fs::read(&outside)?, b"outside owned-state boundary");
         assert_eq!(std::fs::read(&sentinel)?, bytes);
@@ -1074,7 +1111,10 @@ async fn actual_native_completion_instructions_keep_private_text_and_owned_profi
         NativeCompletionAction::Uninstall,
     ] {
         let exit = core
-            .native_completion_instructions(action, Duration::from_secs(10))
+            .native_completion_instructions(
+                action,
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+            )
             .await?;
         assert_eq!(exit.action, action);
         if exit.outcome != NativeCompletionOutcome::InstructionText {
@@ -1112,7 +1152,9 @@ async fn actual_native_completion_instructions_keep_private_text_and_owned_profi
     }
     core.restart(
         None,
-        verysync_sidecar::OperationOptions::new(Duration::from_secs(10)),
+        verysync_sidecar::OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+        ),
     )
     .await?
     .transition

@@ -4,6 +4,8 @@ mod auxiliary_control;
 mod auxiliary_maintenance;
 mod configuration_control;
 mod control_identity;
+#[cfg(feature = "tls")]
+pub(crate) use control_identity::certificate_rejection;
 mod control_preflight;
 mod control_preview;
 mod control_recovery;
@@ -51,7 +53,6 @@ mod upgrade_control;
 mod verified_download;
 
 use std::collections::BTreeMap;
-use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -66,7 +67,7 @@ use crate::{
     Result, SystemStatus, BASELINE_ENGINE_VERSION,
 };
 use crate::{RawRequest, RawResponse, RequestEffect};
-pub(crate) use control_identity::recovery_read_error as classify_control_read_trust;
+
 pub use control_identity::ControlIdentityObservation;
 pub use control_preview::{
     SettingsChange, SettingsCommit, SettingsField, SettingsFieldChange, SettingsFieldResult,
@@ -99,7 +100,7 @@ pub enum VersionCompatibility {
 }
 
 /// Build metadata returned by the official version endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineVersion {
     /// The exact upstream version string, including its `v` prefix.
@@ -117,11 +118,12 @@ pub struct EngineVersion {
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
+crate::internal::redact::private_debug!(EngineVersion);
 
 /// Identity and version observed during a connection handshake.
 ///
 /// This is a snapshot, not a live status or evidence that any transfer finished.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct InstanceInfo {
     /// The identity read from the selected channel's status endpoint.
     pub device_id: DeviceId,
@@ -130,6 +132,7 @@ pub struct InstanceInfo {
     /// The version policy outcome, independent of feature/platform acceptance.
     pub compatibility: VersionCompatibility,
 }
+crate::internal::redact::private_debug!(InstanceInfo);
 
 /// Explicit inputs for connecting to an already running management endpoint.
 ///
@@ -185,33 +188,29 @@ impl ConnectOptions {
     }
 
     /// Set a nonzero deadline covering each complete management response.
-    pub fn request_timeout(mut self, timeout: Duration) -> Result<Self> {
-        if timeout.is_zero() {
-            return Err(Error::InvalidConfiguration {
-                reason: "request timeout must be nonzero",
-            });
-        }
-        self.timeout = timeout;
-        Ok(self)
+    pub fn request_timeout(mut self, timeout: crate::NonZeroTimeout) -> Self {
+        self.timeout = timeout.as_duration();
+        self
     }
 
     /// Set a nonzero maximum size for a buffered management response.
-    pub fn response_limit(mut self, bytes: usize) -> Result<Self> {
-        if bytes == 0 {
-            return Err(Error::InvalidConfiguration {
-                reason: "response limit must be nonzero",
-            });
-        }
-        self.response_limit = bytes;
-        Ok(self)
+    pub fn response_limit(mut self, limit: crate::ResponseLimit) -> Self {
+        self.response_limit = limit.get();
+        self
     }
 }
 
 trait RequestAuthorization: Clone {
+    fn preview_secret(&self) -> Option<&str> {
+        None
+    }
     fn authorize(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder;
 }
 
 impl RequestAuthorization for ApiKey {
+    fn preview_secret(&self) -> Option<&str> {
+        self.secret()
+    }
     fn authorize(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         request.header("X-API-Key", self.header())
     }
@@ -309,20 +308,41 @@ impl Client {
             return Err(Error::IdentityMismatch {
                 expected: share.device_id.clone(),
                 actual: self.instance.device_id.clone(),
+                context: crate::error::context!("FoldersClient::join", Verify),
             });
         }
         if matches!(share.permission, SharePermission::Unknown(_)) {
-            return Err(Error::InvalidConfiguration {
+            return Err(Error::InvalidInput {
                 reason: "cannot register an unknown sharing permission",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!("FoldersClient::join", Validate),
             });
         }
-        validate_folder_item_id(&share.registration_id)?;
+        validate_folder_item_id(
+            &share.registration_id,
+            crate::error::context!("FoldersClient::join", Validate, Some("options")),
+        )?;
         if options.path.style() != self.folder_path_style()? {
-            return Err(Error::InvalidPath {
+            return Err(Error::InvalidInput {
                 reason: "path syntax differs from the connected engine",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!("FoldersClient::join", Validate),
             });
         }
         options.path.to_protocol()
+    }
+
+    async fn folder_registration_defaults(
+        &self,
+    ) -> Result<serde_json::Map<String, serde_json::Value>> {
+        self.connection
+            .read_json(
+                "read folder defaults",
+                "rest/config/defaults/folder",
+                &[],
+                None,
+            )
+            .await
     }
 
     async fn prepare_folder_join(
@@ -337,6 +357,7 @@ impl Client {
             if folder.id == share.registration_id {
                 return Err(Error::FolderAlreadyExists {
                     id: folder.id.clone(),
+                    context: crate::error::context!("FoldersClient::join", Preflight),
                 });
             }
             let known_key = ["secretKey", "readOnlySecret", "readWriteSecret"]
@@ -358,18 +379,17 @@ impl Client {
             if known_key {
                 return Err(Error::ShareAlreadyConfigured {
                     id: folder.id.clone(),
+                    context: crate::error::context!("FoldersClient::join", Preflight),
                 });
             }
             if !options.allow_shared_path && folder.path.to_protocol().is_ok_and(|p| p == path) {
                 return Err(Error::FolderPathAlreadyConfigured {
                     id: folder.id.clone(),
+                    context: crate::error::context!("FoldersClient::join", Preflight),
                 });
             }
         }
-        let mut defaults: serde_json::Map<String, serde_json::Value> = self
-            .connection
-            .get_json("read folder defaults", "rest/config/defaults/folder")
-            .await?;
+        let mut defaults = self.folder_registration_defaults().await?;
         defaults.insert(
             "id".to_owned(),
             serde_json::json!(share.registration_id.as_str()),
@@ -427,6 +447,7 @@ impl Client {
         source: &crate::EventSource,
         since: u64,
         limit: usize,
+        max_bytes: usize,
     ) -> Result<Vec<crate::events::WireEvent>> {
         let since = since.to_string();
         let limit_text = limit.to_string();
@@ -443,8 +464,10 @@ impl Client {
                 crate::EventSource::Standard | crate::EventSource::Filtered(_) => "rest/events",
                 crate::EventSource::Disk => "rest/events/disk",
                 crate::EventSource::LocalIndex(_) => {
-                    return Err(Error::InvalidConfiguration {
+                    return Err(Error::InvalidInput {
                         reason: "Local-API event cursors require a LocalApiClient",
+                        issue: crate::InputIssue::Format,
+                        context: crate::error::context!("SyncClient::subscribe_events", Validate),
                     })
                 }
             },
@@ -454,16 +477,13 @@ impl Client {
             .connection
             .request_bytes("read engine events", reqwest::Method::GET, url, None, false)
             .await?;
-        let invalid = || Error::InvalidResponse {
-            operation: "read bounded ordered engine events",
-            response: ResponseDiagnostic::new(status, bytes.clone()),
-        };
-        let events: Vec<crate::events::WireEvent> =
-            serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-        if !crate::events::validate_wire(&events, limit) {
-            return Err(invalid());
-        }
-        Ok(events)
+        crate::events::decode_wire(
+            "read bounded ordered engine events",
+            status,
+            bytes,
+            limit,
+            max_bytes,
+        )
     }
 
     pub(crate) async fn request_owned_shutdown(
@@ -492,17 +512,25 @@ impl Client {
             if tokio::time::Instant::now() >= deadline {
                 return Err(Error::Timeout {
                     operation: "gracefully stop owned program",
+                    source: None,
+                    context: crate::error::context!("ManagedInstance::shutdown", Receive),
                 });
             }
             tokio::time::timeout_at(deadline, client.send_shutdown(tracking.as_ref()))
                 .await
                 .map_err(|_| Error::Timeout {
                     operation: "gracefully stop owned program",
+                    source: None,
+                    context: crate::error::context!("ManagedInstance::shutdown", Receive),
                 })?
         })
         .await
-        .map_err(|_| Error::ManagedFailure {
-            reason: "owned shutdown request ended without a result",
+        .map_err(|source| Error::TaskFailed {
+            source: Some(crate::OpaqueError::new(
+                source,
+                crate::ErrorCategory::LocalSystem,
+            )),
+            context: crate::error::context!("ManagedInstance::shutdown", Dispatch),
         })?
     }
 
@@ -523,7 +551,10 @@ impl Client {
     ) -> Result<()> {
         let operation = crate::error::GRACEFUL_SHUTDOWN_OPERATION;
         if tracking.is_some_and(crate::managed::ShutdownRequestTracking::cancelled) {
-            return Err(Error::OperationWaitCancelled { operation });
+            return Err(Error::Cancelled {
+                operation,
+                context: crate::error::context!("ManagedInstance::shutdown", Dispatch),
+            });
         }
         #[cfg(all(test, feature = "engine-tests"))]
         self.shutdown_calls
@@ -537,7 +568,7 @@ impl Client {
         let Some(tracking) = tracking else {
             return self
                 .connection
-                .request_prepared_response(operation, request, true)
+                .request_selected_response(operation, request, true, HeaderSelection::None)
                 .await
                 .map(|_| ());
         };
@@ -560,11 +591,21 @@ impl Client {
     /// are connected, data has synchronized, or all optional features apply.
     /// Poll this future inside a Tokio runtime with I/O and timers enabled.
     /// A missing runtime is reported before any request is attempted.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Transport` or `Timeout` if negotiation fails, `IncompatibleVersion` for a
+    /// rejected engine version or `IdentityMismatch` for a different device.
     pub async fn connect(options: ConnectOptions) -> Result<Self> {
+        crate::error::at_entry!("Client::connect", async move {
+            Self::connect_with_secrets(options, &[]).await
+        })
+        .await
+    }
+
+    async fn connect_with_secrets(options: ConnectOptions, additional: &[&str]) -> Result<Self> {
         let endpoint_kind = options.endpoint.kind();
-        tokio::runtime::Handle::try_current().map_err(|_| Error::InvalidConfiguration {
-            reason: "a Tokio runtime with I/O and timers enabled is required",
-        })?;
+        crate::error::require_runtime(crate::error::context!("Client::connect", Preflight))?;
         let (http, base) = crate::internal::http::EndpointClientConfig {
             endpoint: &options.endpoint,
             timeout: options.timeout,
@@ -583,8 +624,12 @@ impl Client {
             version_policy: options.version_policy,
             transport: options.transport,
         };
+        let mut keys = additional.to_vec();
+        keys.extend(connection.key.secret());
+        let secrets = (!connection.transport.private_proxy() && !crate::error::nested_request())
+            .then_some(keys.as_slice());
         let version: EngineVersion = connection
-            .get_json("read version", "rest/system/version")
+            .read_json("read version", "rest/system/version", &[], secrets)
             .await?;
         let compatibility = if version.version == BASELINE_ENGINE_VERSION {
             VersionCompatibility::ValidatedBaseline
@@ -592,9 +637,10 @@ impl Client {
             VersionCompatibility::Unverified
         } else {
             return Err(Error::IncompatibleVersion {
-                actual: connection
-                    .transport
-                    .version_diagnostic(&connection.key.redact(&version.version)),
+                actual: connection.transport.version_diagnostic(
+                    &crate::internal::redact::redact_secrets(&version.version, &keys),
+                ),
+                context: crate::error::context!("Client::connect", Verify),
             });
         };
         #[derive(Deserialize)]
@@ -603,7 +649,7 @@ impl Client {
             my_id: DeviceId,
         }
         let status: StatusIdentity = connection
-            .get_json("read identity", "rest/system/status")
+            .read_json("read identity", "rest/system/status", &[], secrets)
             .await?;
         let device_id = status.my_id;
         if let Some(expected) = options.expected_device_id {
@@ -611,6 +657,7 @@ impl Client {
                 return Err(Error::IdentityMismatch {
                     expected,
                     actual: device_id,
+                    context: crate::error::context!("Client::connect", Verify),
                 });
             }
         }
@@ -633,36 +680,55 @@ impl Client {
     /// This does not replace the handshake snapshot or reclassify its version
     /// policy result. Reconnect after an engine replacement or upgrade to apply
     /// connection version/identity policy to that new instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Transport` or `Timeout` if the request fails, `Http` for an unsuccessful HTTP
+    /// response or `InvalidResponse` if the reply cannot be decoded.
     pub async fn version(&self) -> Result<EngineVersion> {
-        self.connection
-            .get_json("read current version", "rest/system/version")
-            .await
+        crate::error::at_entry!("Client::version", async move {
+            self.connection
+                .get_json("read current version", "rest/system/version")
+                .await
+        })
+        .await
     }
 
     /// Read fresh system status and require the handshake identity to match.
     ///
     /// Missing metrics remain unknown. This read does not own the process or
     /// establish that any particular file batch finished synchronizing.
+    ///
+    /// # Errors
+    ///
+    /// Returns `IdentityMismatch` if the responding device differs from the connected device.
+    /// Transport and response decoding errors also propagate.
     pub async fn system_status(&self) -> Result<SystemStatus> {
-        let status: SystemStatus = self
-            .connection
-            .get_json("read system status", "rest/system/status")
-            .await?;
-        if status.device_id != self.instance.device_id {
-            return Err(Error::IdentityMismatch {
-                expected: self.instance.device_id.clone(),
-                actual: status.device_id,
-            });
-        }
-        Ok(status)
+        crate::error::at_entry!("Client::system_status", async move {
+            let status: SystemStatus = self
+                .connection
+                .get_json("read system status", "rest/system/status")
+                .await?;
+            if status.device_id != self.instance.device_id {
+                return Err(Error::IdentityMismatch {
+                    expected: self.instance.device_id.clone(),
+                    actual: status.device_id,
+                    context: crate::error::context!("Client::system_status", Verify),
+                });
+            }
+            Ok(status)
+        })
+        .await
     }
 
     fn folder_path_style(&self) -> Result<PathStyle> {
         match self.instance.version.os.as_str() {
             "windows" => Ok(PathStyle::Windows),
             "linux" | "darwin" => Ok(PathStyle::Unix),
-            _ => Err(Error::InvalidConfiguration {
+            _ => Err(Error::InvalidInput {
                 reason: "engine path syntax is unknown; no host-based guess is made",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!("Client::system_status", Validate),
             }),
         }
     }
@@ -671,7 +737,10 @@ impl Client {
         &self,
         options: &'a CreateFolderOptions,
     ) -> Result<(&'a str, Option<serde_json::Value>)> {
-        validate_folder_item_id(&options.id)?;
+        validate_folder_item_id(
+            &options.id,
+            crate::error::context!("FoldersClient::create", Validate, Some("options")),
+        )?;
         let advanced = options
             .advanced
             .as_ref()
@@ -679,8 +748,10 @@ impl Client {
             .transpose()?;
         let style = self.folder_path_style()?;
         if options.path.style() != style {
-            return Err(Error::InvalidPath {
+            return Err(Error::InvalidInput {
                 reason: "path syntax differs from the connected engine",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!("Client::system_status", Validate),
             });
         }
         Ok((options.path.to_protocol()?, advanced))
@@ -697,6 +768,7 @@ impl Client {
         if configured.iter().any(|folder| folder.id == options.id) {
             return Err(Error::FolderAlreadyExists {
                 id: options.id.clone(),
+                context: crate::error::context!("Client::system_status", Preflight),
             });
         }
         if !options.allow_shared_path {
@@ -708,20 +780,20 @@ impl Client {
             }) {
                 return Err(Error::FolderPathAlreadyConfigured {
                     id: folder.id.clone(),
+                    context: crate::error::context!("Client::system_status", Preflight),
                 });
             }
         }
-        let mut defaults: serde_json::Map<String, serde_json::Value> = self
-            .connection
-            .get_json("read folder defaults", "rest/config/defaults/folder")
-            .await?;
+        let mut defaults = self.folder_registration_defaults().await?;
         defaults.insert("id".to_owned(), serde_json::json!(options.id.as_str()));
         defaults.insert("path".to_owned(), serde_json::json!(path));
         if let Some(body) = advanced {
             defaults.extend(
                 body.as_object()
-                    .ok_or(Error::InvalidConfiguration {
+                    .ok_or(Error::InvalidInput {
                         reason: "initial folder settings must be an object",
+                        issue: crate::InputIssue::Format,
+                        context: crate::error::context!("Client::system_status", Validate),
                     })?
                     .clone(),
             );
@@ -736,8 +808,10 @@ impl Client {
     }
 
     fn folder_patch_body(patch: &FolderPatch) -> Result<serde_json::Value> {
-        serde_json::to_value(patch).map_err(|_| Error::InvalidConfiguration {
-            reason: "folder patch cannot be encoded",
+        patch.validate_for_write()?;
+        serde_json::to_value(patch).map_err(|source| crate::Error::EncodingFailed {
+            source: crate::OpaqueError::new(source, crate::ErrorCategory::LocalSystem),
+            context: crate::error::context!("Client::system_status", Validate),
         })
     }
 
@@ -766,48 +840,55 @@ impl Client {
     /// All HTTP statuses, headers and body bytes are retained. A returned raw
     /// response is not a typed business-success or capability-support claim.
     /// Transport/body failures after a possible write remain unknown outcomes.
-    pub async fn raw_request(&self, request: &RawRequest) -> Result<RawResponse> {
-        let mutation = request.effect == RequestEffect::MayModify;
-        let _guard = if mutation {
-            Some(self.connection.mutation_lock.lock().await)
-        } else {
-            None
-        };
-        if mutation {
-            self.system_status().await?;
-        }
-        let mut url = self.connection.base.clone();
-        if !request.components.is_empty() {
-            let mut path = url
-                .path_segments_mut()
-                .map_err(|_| Error::InvalidEndpoint {
-                    reason: "management URL cannot contain path components",
-                })?;
-            path.pop_if_empty();
-            for component in &request.components {
-                path.push(component);
+    ///
+    /// # Errors
+    ///
+    /// Read and preflight failures can return `Transport`, `Timeout` or `LimitExceeded` directly.
+    /// Inspect returned HTTP statuses, including refusals. For `MayModify`, a failed exchange
+    /// after dispatch can return [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown).
+    pub async fn raw_request(&self, request: RawRequest) -> Result<RawResponse> {
+        crate::error::at_entry!("Client::raw_request", async move {
+            let mutation = request.effect == RequestEffect::MayModify;
+            let _guard = if mutation {
+                Some(self.connection.mutation_lock.lock().await)
+            } else {
+                None
+            };
+            if mutation {
+                self.system_status().await?;
             }
-        }
-        if !request.query.is_empty() {
-            url.query_pairs_mut().extend_pairs(
-                request
-                    .query
-                    .iter()
-                    .map(|(name, value)| (name.as_str(), value.as_str())),
-            );
-        }
-        let mut outgoing = self
-            .connection
-            .http
-            .request(request.method.http(), url)
-            .headers(request.headers.clone())
-            .header("X-API-Key", self.connection.key.header());
-        if let Some(body) = &request.body {
-            outgoing = outgoing.body(body.clone());
-        }
-        self.connection
-            .receive_response("raw management request", outgoing, mutation)
-            .await
+            let mut url = crate::internal::validate::append_segments(
+                &self.connection.base,
+                request.components.iter().map(String::as_str),
+            )
+            .map_err(|failure| {
+                Error::invalid_input(
+                    failure.detail,
+                    crate::error::context!("Client::raw_request", Validate, Some("request")),
+                )
+            })?;
+            if !request.query.is_empty() {
+                url.query_pairs_mut().extend_pairs(
+                    request
+                        .query
+                        .iter()
+                        .map(|(name, value)| (name.as_str(), value.as_str())),
+                );
+            }
+            let mut outgoing = self
+                .connection
+                .http
+                .request(request.method.http(), url)
+                .headers(request.headers)
+                .header("X-API-Key", self.connection.key.header());
+            if let Some(body) = request.body {
+                outgoing = outgoing.body(body);
+            }
+            self.connection
+                .receive_response("raw management request", outgoing, mutation)
+                .await
+        })
+        .await
     }
 
     /// Inspect code/evidence, target-scope match and unprobed instance conditions.
@@ -831,49 +912,78 @@ impl Client {
 impl crate::folders::FoldersClient<'_> {
     /// Explicitly ask this engine to generate a fresh read/write and read-only pair.
     /// Generation registers no folder; these credentials are not management keys.
+    ///
+    /// # Errors
+    ///
+    /// Decoding a malformed success body returns `InvalidResponse` directly. Preflight failures
+    /// and explicit access refusals also return directly. A lost reply after dispatch can return
+    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown).
     pub async fn generate_share(self) -> Result<crate::GeneratedShare> {
-        let _guard = self.0.connection.mutation_lock.lock().await;
-        self.0.system_status().await?;
-        let (status, bytes) = self
-            .0
-            .connection
-            .request_bytes(
-                "generate sharing keys",
-                reqwest::Method::GET,
-                self.0
-                    .connection
-                    .management_url("rest/svc/folder/secret", &[])?,
-                None,
-                true,
-            )
-            .await?;
-        crate::sharing::generated(status, bytes)
+        crate::error::at_entry!("FoldersClient::generate_share", async move {
+            let _guard = self.0.connection.mutation_lock.lock().await;
+            self.0.system_status().await?;
+            let (status, bytes) = self
+                .0
+                .connection
+                .request_bytes(
+                    "generate sharing keys",
+                    reqwest::Method::GET,
+                    self.0
+                        .connection
+                        .management_url("rest/svc/folder/secret", &[])?,
+                    None,
+                    true,
+                )
+                .await?;
+            crate::sharing::generated(status, bytes)
+        })
+        .await
     }
 
     /// Validate a sharing key on this authenticated target and prepare its local ID.
     /// No key-format permission guess, cross-node ID equality or folder registration.
+    ///
+    /// # Errors
+    ///
+    /// Returns a request error if the native operation fails or `InvalidResponse` for malformed
+    /// output. A lost reply cannot establish whether the engine performed the operation.
     pub async fn validate_share_key(self, key: &crate::ShareKey) -> Result<crate::ValidatedShare> {
-        self.0.system_status().await?;
-        let (status, bytes) = self
-            .0
-            .connection
-            .request_bytes(
+        crate::error::at_entry!("FoldersClient::validate_share_key", async move {
+            self.0.system_status().await?;
+            let connection = &self.0.connection;
+            let url = connection.management_url(
+                "rest/svc/folder/secret_validate",
+                &[("key", key.expose_secret())],
+            )?;
+            let request = connection.authorized_request(reqwest::Method::GET, url, None);
+            let secrets = connection
+                .preview_secrets()
+                .map(|[api_key]| [api_key, key.expose_secret()]);
+            let response = send_bounded(
                 "validate sharing key",
-                reqwest::Method::GET,
-                self.0.connection.management_url(
-                    "rest/svc/folder/secret_validate",
-                    &[("key", key.expose_secret())],
-                )?,
-                None,
+                request,
                 false,
+                connection.response_limit,
             )
             .await?;
-        crate::sharing::validated(
-            self.0.instance.device_id.clone(),
-            key.clone(),
-            status,
-            bytes,
-        )
+            let RawResponse {
+                status,
+                body: bytes,
+                ..
+            } = checked_with_secrets(
+                "validate sharing key",
+                response,
+                false,
+                secrets.as_ref().map(|keys| keys.as_slice()),
+            )?;
+            crate::sharing::validated(
+                self.0.instance.device_id.clone(),
+                key.clone(),
+                status,
+                bytes,
+            )
+        })
+        .await
     }
 
     /// Register an engine-validated sharing key, then read the actual local configuration.
@@ -883,22 +993,52 @@ impl crate::folders::FoldersClient<'_> {
     /// establish peer association, remote acceptance or file synchronization.
     /// A proposed dot-segment ID is rejected before the registration POST.
     /// Reconcile folder_id after cancellation/unknown outcome before retrying.
+    ///
+    /// # Errors
+    ///
+    /// Preflight failures and explicit access refusals can return directly. If dispatch leaves the
+    /// outcome uncertain, keep [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// and check the affected state before retrying.
     pub async fn join(self, options: &crate::JoinFolderOptions) -> Result<crate::JoinFolderResult> {
-        let path = self.0.join_folder_path(options)?;
-        let _guard = self.0.connection.mutation_lock.lock().await;
-        let body = self.0.prepare_folder_join(options, path).await?;
-        self.0
-            .connection
-            .post_json("register sharing key", "rest/config/folders", &body)
-            .await?;
-        let configuration = self
-            .get(&options.share.registration_id)
-            .await
-            .map_err(|source| Error::MutationOutcomeUnknown {
-                operation: "read back sharing registration",
-                source: Box::new(source),
+        crate::error::at_entry!("FoldersClient::join", async move {
+            let style = self.0.folder_path_style()?;
+            let at_options = |error| {
+                crate::core::validation_at(
+                    error,
+                    crate::error::context!("FoldersClient::join", Validate, Some("options")),
+                )
+            };
+            options.validate_for_target(style).map_err(at_options)?;
+            let path = self.0.join_folder_path(options)?;
+            let _guard = self.0.connection.mutation_lock.lock().await;
+            let body = self.0.prepare_folder_join(options, path).await?;
+            crate::folders::validate_merged_registration(
+                options.folder_id(),
+                &options.path,
+                &body,
+                style,
+            )
+            .map_err(|error| {
+                crate::core::validation_at(
+                    error,
+                    crate::error::context!("FoldersClient::join", Validate),
+                )
             })?;
-        Ok(Client::joined_folder_result(options, configuration))
+            self.0
+                .connection
+                .post_json("register sharing key", "rest/config/folders", &body)
+                .await?;
+            let configuration =
+                self.get(&options.share.registration_id)
+                    .await
+                    .map_err(|source| Error::MutationOutcomeUnknown {
+                        operation: "read back sharing registration",
+                        source: Box::new(source),
+                        context: crate::error::context!("FoldersClient::join", Dispatch),
+                    })?;
+            Ok(Client::joined_folder_result(options, configuration))
+        })
+        .await
     }
 
     /// Request one whole-folder scan, with fresh identity/existence checks.
@@ -906,68 +1046,113 @@ impl crate::folders::FoldersClient<'_> {
     /// This response alone is not a scan-completion receipt. Establish
     /// observe_next_scan first to observe an actual cycle. A failed modifying
     /// response can be an unknown outcome and is never automatically retried.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for a malformed folder ID (including `.` or `..`),
+    /// `LimitExceeded` for an ID over 256 bytes, or `ScanNotIdle` if the folder is not ready.
+    /// Preflight failures and explicit access refusals can return directly. If dispatch leaves the
+    /// outcome uncertain, keep [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// and check the affected state before retrying.
     pub async fn request_scan(self, folder: &FolderId) -> Result<()> {
-        let _guard = self.0.connection.mutation_lock.lock().await;
-        self.0.system_status().await?;
-        if self.get(folder).await?.paused {
-            return Err(Error::ScanNotIdle);
-        }
-        let url = self
-            .0
-            .connection
-            .management_url("rest/db/scan", &[("folder", folder.as_str())])?;
-        self.0
-            .connection
-            .request_bytes(
-                "request folder scan",
-                reqwest::Method::POST,
-                url,
-                None,
-                true,
-            )
-            .await
-            .map(|_| ())
+        crate::error::at_entry!("FoldersClient::request_scan", async move {
+            crate::folders::validate_write_id(
+                folder,
+                crate::error::context!("FoldersClient::request_scan", Validate, Some("folder")),
+            )?;
+            let _guard = self.0.connection.mutation_lock.lock().await;
+            self.0.system_status().await?;
+            if self.get(folder).await?.paused {
+                return Err(Error::ScanNotIdle {
+                    context: crate::error::context!("FoldersClient::request_scan", Observe),
+                });
+            }
+            let url = self
+                .0
+                .connection
+                .management_url("rest/db/scan", &[("folder", folder.as_str())])?;
+            self.0
+                .connection
+                .request_bytes(
+                    "request folder scan",
+                    reqwest::Method::POST,
+                    url,
+                    None,
+                    true,
+                )
+                .await
+                .map(|_| ())
+        })
+        .await
     }
 
     /// Read current synchronization state for one configured folder.
     ///
     /// The opaque identifier is encoded as one query value. Activity and
     /// counters are a snapshot, not a transfer or business-batch guarantee.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Transport` or `Timeout` if the request fails, `Http` for an unsuccessful HTTP
+    /// response or `InvalidResponse` if the reply cannot be decoded.
     pub async fn status(self, folder: &FolderId) -> Result<FolderStatus> {
-        self.0
-            .connection
-            .get_json_with_query(
-                "read folder status",
-                "rest/db/status",
-                &[("folder", folder.as_str())],
-            )
-            .await
+        crate::error::at_entry!("FoldersClient::status", async move {
+            self.0
+                .connection
+                .get_json_with_query(
+                    "read folder status",
+                    "rest/db/status",
+                    &[("folder", folder.as_str())],
+                )
+                .await
+        })
+        .await
     }
 
     /// Read configured folders while retaining their target paths and extra fields.
     ///
     /// This reads the configuration snapshot and extracts its folders. It does
     /// not expose other configuration values or access the caller's filesystem.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Transport` or `Timeout` if the request fails, `Http` for an unsuccessful HTTP
+    /// response or `InvalidResponse` if the reply cannot be decoded.
     pub async fn list(self) -> Result<Vec<FolderConfig>> {
-        let style = self.0.folder_path_style()?;
-        let wire: crate::folders::WireFolderIndex = self
-            .0
-            .connection
-            .get_json("read configured folders", "rest/config")
-            .await?;
-        wire.folders
-            .into_iter()
-            .map(|folder| folder.into_config(style))
-            .collect()
+        crate::error::at_entry!("FoldersClient::list", async move {
+            let style = self.0.folder_path_style()?;
+            const OPERATION: &str = "read configured folders";
+            let wire: crate::folders::WireFolderIndex = self
+                .0
+                .connection
+                .read_json(OPERATION, "rest/config", &[], None)
+                .await?;
+            wire.folders
+                .into_iter()
+                .map(|folder| folder.into_response_config(style, OPERATION))
+                .collect()
+        })
+        .await
     }
 
     /// Find one exact opaque ID in the current folder configuration snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns `FolderNotFound` if the selected folder is absent or propagates the configuration
+    /// read failure.
     pub async fn get(self, id: &FolderId) -> Result<FolderConfig> {
-        self.list()
-            .await?
-            .into_iter()
-            .find(|folder| folder.id == *id)
-            .ok_or_else(|| Error::FolderNotFound { id: id.clone() })
+        crate::error::at_entry!("FoldersClient::get", async move {
+            self.list()
+                .await?
+                .into_iter()
+                .find(|folder| folder.id == *id)
+                .ok_or_else(|| Error::FolderNotFound {
+                    id: id.clone(),
+                    context: crate::error::context!("FoldersClient::get", Preflight),
+                })
+        })
+        .await
     }
 
     /// Register a new folder from upstream defaults, then read its configuration.
@@ -981,33 +1166,59 @@ impl crate::folders::FoldersClient<'_> {
     /// Success means configuration was accepted and read back. Directory setup,
     /// scanning and synchronization can continue afterward; inspect folder status.
     /// After cancellation or MutationOutcomeUnknown, read the ID before retrying.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for incompatible settings.
+    /// Preflight failures and explicit access refusals can return directly. If dispatch leaves the
+    /// outcome uncertain, keep [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// and check the affected state before retrying.
     pub async fn create(self, options: &CreateFolderOptions) -> Result<FolderConfig> {
-        let (path, advanced) = self.0.created_folder_inputs(options)?;
-        let _guard = self.0.connection.mutation_lock.lock().await;
-        let body = self
-            .0
-            .prepare_folder_creation(options, path, advanced.as_ref())
-            .await?;
-        self.0
-            .connection
-            .post_json("create folder", "rest/config/folders", &body)
-            .await?;
-        let configuration =
-            self.get(&options.id)
-                .await
-                .map_err(|source| Error::MutationOutcomeUnknown {
-                    operation: "read back created folder",
-                    source: Box::new(source),
-                })?;
-        if options.advanced.is_some() {
-            configuration.advanced_configuration().map_err(|source| {
-                Error::MutationOutcomeUnknown {
-                    operation: "read back created folder",
-                    source: Box::new(source),
-                }
+        crate::error::at_entry!("FoldersClient::create", async move {
+            let style = self.0.folder_path_style()?;
+            let at_options = |error| {
+                crate::core::validation_at(
+                    error,
+                    crate::error::context!("FoldersClient::create", Validate, Some("options")),
+                )
+            };
+            options.validate_for_target(style).map_err(at_options)?;
+            let (path, advanced) = self.0.created_folder_inputs(options)?;
+            let _guard = self.0.connection.mutation_lock.lock().await;
+            let body = self
+                .0
+                .prepare_folder_creation(options, path, advanced.as_ref())
+                .await?;
+            options.validate_merged(&body, style).map_err(|error| {
+                crate::core::validation_at(
+                    error,
+                    crate::error::context!("FoldersClient::create", Validate),
+                )
             })?;
-        }
-        Ok(configuration)
+            self.0
+                .connection
+                .post_json("create folder", "rest/config/folders", &body)
+                .await?;
+            let configuration =
+                self.get(&options.id)
+                    .await
+                    .map_err(|source| Error::MutationOutcomeUnknown {
+                        operation: "read back created folder",
+                        source: Box::new(source),
+                        context: crate::error::context!("FoldersClient::create", Dispatch),
+                    })?;
+            if options.advanced.is_some() {
+                configuration.advanced_configuration().map_err(|source| {
+                    Error::MutationOutcomeUnknown {
+                        operation: "read back created folder",
+                        source: Box::new(source),
+                        context: crate::error::context!("FoldersClient::create", Dispatch),
+                    }
+                })?;
+            }
+            Ok(configuration)
+        })
+        .await
     }
 
     /// Change only the requested fields, then return actual configuration readback.
@@ -1019,12 +1230,34 @@ impl crate::folders::FoldersClient<'_> {
     /// independent writers still need coordination. No mutation is retried.
     /// Empty patches and literal dot-segment IDs are rejected before requests;
     /// the latter cannot be addressed without URL path normalization.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for incompatible settings.
+    /// Preflight failures and explicit access refusals can return directly. If dispatch leaves the
+    /// outcome uncertain, keep [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// and check the affected state before retrying.
     pub async fn update(self, id: &FolderId, patch: &FolderPatch) -> Result<FolderUpdate> {
-        if patch.is_empty() {
-            return Err(Error::InvalidConfiguration {
-                reason: "folder patch must contain at least one field",
-            });
-        }
+        crate::error::at_entry!("FoldersClient::update", async move {
+            let id_context = crate::error::context!("FoldersClient::update", Validate, Some("id"));
+            self.update_folder(id, patch, id_context).await
+        })
+        .await
+    }
+
+    async fn update_folder(
+        self,
+        id: &FolderId,
+        patch: &FolderPatch,
+        id_context: crate::ErrorContext,
+    ) -> Result<FolderUpdate> {
+        crate::folders::validate_write_id(id, id_context)?;
+        patch.validate_for_write().map_err(|error| {
+            crate::core::validation_at(
+                error,
+                crate::error::context!("FoldersClient::update", Validate, Some("patch")),
+            )
+        })?;
         let url = self.0.connection.folder_url(id)?;
         let body = Client::folder_patch_body(patch)?;
         let _guard = self.0.connection.mutation_lock.lock().await;
@@ -1037,6 +1270,7 @@ impl crate::folders::FoldersClient<'_> {
             .map_err(|source| Error::MutationOutcomeUnknown {
                 operation: "read back updated folder",
                 source: Box::new(source),
+                context: crate::error::context!("FoldersClient::update", Dispatch),
             })?;
         Ok(FolderUpdate {
             requested_fields_match: patch.matches(&configuration),
@@ -1048,9 +1282,23 @@ impl crate::folders::FoldersClient<'_> {
     ///
     /// This does not pause the instance or its devices. Runtime shutdown of
     /// folder activity can follow configuration application asynchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for incompatible settings.
+    /// Preflight failures and explicit access refusals can return directly. If dispatch leaves the
+    /// outcome uncertain, keep [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// and check the affected state before retrying.
     pub async fn set_paused(self, id: &FolderId, paused: bool) -> Result<FolderUpdate> {
-        self.update(id, &FolderPatch::default().paused(paused))
+        crate::error::at_entry!("FoldersClient::set_paused", async move {
+            self.update_folder(
+                id,
+                &FolderPatch::default().paused(paused),
+                crate::error::context!("FoldersClient::set_paused", Validate, Some("id")),
+            )
             .await
+        })
+        .await
     }
 
     /// Unregister one exact folder ID without requesting deletion of its files.
@@ -1063,37 +1311,51 @@ impl crate::folders::FoldersClient<'_> {
     /// the change with callers. The controller leaves local paths untouched.
     /// If readback fails, check the folder list on the intended instance before
     /// removing another registration. The client sends DELETE once.
+    ///
+    /// # Errors
+    ///
+    /// Preflight failures and explicit access refusals can return directly. If dispatch leaves the
+    /// outcome uncertain, keep [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// and check the affected state before retrying.
     pub async fn remove_keep_files(self, id: &FolderId) -> Result<FolderRemoval> {
-        let url = self.0.connection.folder_url(id)?;
-        let _guard = self.0.connection.mutation_lock.lock().await;
-        self.0.system_status().await?;
-        let previous_configuration = self.get(id).await?;
-        self.0
-            .connection
-            .request_bytes(
-                "unregister folder",
-                reqwest::Method::DELETE,
-                url,
-                None,
-                true,
-            )
-            .await?;
-        let readback = async {
+        crate::error::at_entry!("FoldersClient::remove_keep_files", async move {
+            crate::folders::validate_write_id(
+                id,
+                crate::error::context!("FoldersClient::remove_keep_files", Validate, Some("id")),
+            )?;
+            let url = self.0.connection.folder_url(id)?;
+            let _guard = self.0.connection.mutation_lock.lock().await;
             self.0.system_status().await?;
-            let configured = self.list().await?;
-            self.0.system_status().await?;
-            Ok::<_, Error>(configured)
-        };
-        let configured = readback
-            .await
-            .map_err(|source| Error::MutationOutcomeUnknown {
-                operation: "read back unregistered folder",
-                source: Box::new(source),
-            })?;
-        Ok(FolderRemoval {
-            previous_configuration,
-            configuration_absent: !configured.iter().any(|folder| folder.id == *id),
+            let previous_configuration = self.get(id).await?;
+            self.0
+                .connection
+                .request_bytes(
+                    "unregister folder",
+                    reqwest::Method::DELETE,
+                    url,
+                    None,
+                    true,
+                )
+                .await?;
+            let readback = async {
+                self.0.system_status().await?;
+                let configured = self.list().await?;
+                self.0.system_status().await?;
+                Ok::<_, Error>(configured)
+            };
+            let configured = readback
+                .await
+                .map_err(|source| Error::MutationOutcomeUnknown {
+                    operation: "read back unregistered folder",
+                    source: Box::new(source),
+                    context: crate::error::context!("FoldersClient::remove_keep_files", Dispatch),
+                })?;
+            Ok(FolderRemoval {
+                previous_configuration,
+                configuration_absent: !configured.iter().any(|folder| folder.id == *id),
+            })
         })
+        .await
     }
 }
 
@@ -1104,10 +1366,19 @@ impl crate::admin::AdminClient<'_> {
     /// [crate::ManagedInstance::shutdown] to observe exit for an owned process.
     /// If the outcome is unknown, check whether the selected instance is still
     /// running before sending another request. The client attempts shutdown once.
+    ///
+    /// # Errors
+    ///
+    /// Preflight failures and explicit access refusals can return directly. If dispatch leaves the
+    /// outcome uncertain, keep [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// and check the affected state before retrying.
     pub async fn request_shutdown(self) -> Result<()> {
-        let _guard = self.0.connection.mutation_lock.lock().await;
-        self.0.system_status().await?;
-        self.0.send_shutdown(None).await
+        crate::error::at_entry!("AdminClient::request_shutdown", async move {
+            let _guard = self.0.connection.mutation_lock.lock().await;
+            self.0.system_status().await?;
+            self.0.send_shutdown(None).await
+        })
+        .await
     }
 
     /// Request the native restart action once after checking the current identity.
@@ -1118,68 +1389,66 @@ impl crate::admin::AdminClient<'_> {
     /// use [`crate::ManagedInstance::restart`] for explicit owned stop/start.
     /// An uncertain write or invalid acknowledgement is never retried. Observe
     /// a fresh identity and changed start time separately when reconciling it.
+    ///
+    /// # Errors
+    ///
+    /// Preflight failures and explicit access refusals can return directly. If dispatch leaves the
+    /// outcome uncertain, keep [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
+    /// and check the affected state before retrying.
     pub async fn request_restart(self) -> Result<()> {
-        #[derive(Deserialize)]
-        struct Acknowledgement {
-            ok: String,
-        }
-        let _guard = self.0.connection.mutation_lock.lock().await;
-        self.0.system_status().await?;
-        let (status, bytes) = self
-            .0
-            .connection
-            .request_bytes(
-                "request native restart",
-                reqwest::Method::POST,
-                self.0
-                    .connection
-                    .management_url("rest/system/restart", &[])?,
-                None,
-                true,
-            )
-            .await?;
-        let uncertain = || Error::MutationOutcomeUnknown {
-            operation: "validate native restart acknowledgement",
-            source: Box::new(Error::InvalidResponse {
-                operation: "request native restart",
-                response: ResponseDiagnostic::new(status, bytes.clone()),
-            }),
-        };
-        let acknowledgement: Acknowledgement =
-            serde_json::from_slice(&bytes).map_err(|_| uncertain())?;
-        if acknowledgement.ok != "restarting" {
-            return Err(uncertain());
-        }
-        Ok(())
+        crate::error::at_entry!("AdminClient::request_restart", async move {
+            #[derive(Deserialize)]
+            struct Acknowledgement {
+                ok: String,
+            }
+            let _guard = self.0.connection.mutation_lock.lock().await;
+            self.0.system_status().await?;
+            let (status, bytes) = self
+                .0
+                .connection
+                .request_bytes(
+                    "request native restart",
+                    reqwest::Method::POST,
+                    self.0
+                        .connection
+                        .management_url("rest/system/restart", &[])?,
+                    None,
+                    true,
+                )
+                .await?;
+            let uncertain = || Error::MutationOutcomeUnknown {
+                operation: "validate native restart acknowledgement",
+                source: Box::new(Error::InvalidResponse {
+                    operation: "request native restart",
+                    response: Some(ResponseDiagnostic::new(status, &bytes)),
+                    issue: crate::ResponseIssue::Decode,
+                    source: None,
+                    context: crate::error::context!("Client::connect", Receive),
+                }),
+                context: crate::error::context!("AdminClient::request_restart", Dispatch),
+            };
+            if !json_object(&bytes) {
+                return Err(uncertain());
+            }
+            let acknowledgement: Acknowledgement =
+                serde_json::from_slice(&bytes).map_err(|_| uncertain())?;
+            if acknowledgement.ok != "restarting" {
+                return Err(uncertain());
+            }
+            Ok(())
+        })
+        .await
     }
 }
 
-impl fmt::Debug for Client {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Client")
-            .field(
-                "base",
-                &self.connection.key.redact(self.connection.base.as_str()),
-            )
-            .field(
-                "device_id",
-                &self.connection.key.redact(self.instance.device_id.as_str()),
-            )
-            .field(
-                "version",
-                &self.connection.transport.version_diagnostic(
-                    &self.connection.key.redact(&self.instance.version.version),
-                ),
-            )
-            .finish_non_exhaustive()
-    }
-}
+crate::internal::redact::private_debug!(Client);
 
-fn validate_folder_item_id(id: &FolderId) -> Result<()> {
+fn validate_folder_item_id(id: &FolderId, context: crate::ErrorContext) -> Result<()> {
     if matches!(id.as_str(), "." | "..") {
-        return Err(Error::InvalidConfiguration {
+        return Err(Error::InvalidInput {
             reason: "dot-segment folder IDs cannot be addressed by an item URL",
+            issue: crate::InputIssue::Format,
+            context,
         });
     }
     Ok(())
@@ -1188,22 +1457,41 @@ fn validate_folder_item_id(id: &FolderId) -> Result<()> {
 pub(crate) use crate::internal::http::{
     send_bounded, send_bounded_reporting_headers, send_bounded_with_status,
 };
-use crate::internal::http::{send_bounded_observing_headers, transport_error};
+use crate::internal::http::{
+    send_bounded_observing_headers, send_with_headers, transport_error, HeaderSelection,
+    ResponseMode,
+};
 
 impl<Authorization: RequestAuthorization> Connection<Authorization> {
+    fn preview_secrets(&self) -> Option<[&str; 1]> {
+        if self.transport.private_proxy() || crate::error::nested_request() {
+            return None;
+        }
+        Some([self.key.preview_secret()?])
+    }
+    fn json_preview<'a>(&'a self, body: &'a serde_json::Value) -> Option<Vec<&'a str>> {
+        let mut keys = self.preview_secrets()?.to_vec();
+        crate::internal::redact::json_secrets(body, &mut keys)?;
+        Some(keys)
+    }
+
     async fn send_workflow_write(
         &self,
         operation: &'static str,
         request: reqwest::RequestBuilder,
         context: &crate::operation_options::OperationContext,
         evidence: &mut crate::ManagementWriteEvidence,
+        body: Option<&serde_json::Value>,
     ) -> Result<RawResponse> {
+        // An opaque prepared request cannot prove which credentials it carries.
+        let secrets = body.and_then(|value| self.json_preview(value));
         crate::internal::workflow::submit(
             operation,
             request,
             self.response_limit,
             context,
             evidence,
+            secrets.as_deref(),
         )
         .await
     }
@@ -1222,13 +1510,48 @@ impl<Authorization: RequestAuthorization> Connection<Authorization> {
         route: &'static str,
         query: &[(&str, &str)],
     ) -> Result<T> {
-        let url = self.management_url(route, query)?;
-        let (status, bytes) = self
-            .request_bytes(operation, reqwest::Method::GET, url, None, false)
-            .await?;
-        serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse {
+        self.read_json(
             operation,
-            response: ResponseDiagnostic::new(status, bytes),
+            route,
+            query,
+            self.preview_secrets().as_ref().map(|keys| keys.as_slice()),
+        )
+        .await
+    }
+
+    async fn read_json<T: DeserializeOwned>(
+        &self,
+        operation: &'static str,
+        route: &'static str,
+        query: &[(&str, &str)],
+        secrets: Option<&[&str]>,
+    ) -> Result<T> {
+        let url = self.management_url(route, query)?;
+        self.read_json_url(operation, url, secrets).await
+    }
+
+    async fn read_json_url<T: DeserializeOwned>(
+        &self,
+        operation: &'static str,
+        url: Url,
+        secrets: Option<&[&str]>,
+    ) -> Result<T> {
+        let request = self.authorized_request(reqwest::Method::GET, url, None);
+        let response = send_bounded(operation, request, false, self.response_limit).await?;
+        let RawResponse {
+            status,
+            body: bytes,
+            ..
+        } = checked_with_secrets(operation, response, false, secrets)?;
+        serde_json::from_slice(&bytes).map_err(|source| Error::InvalidResponse {
+            operation,
+            response: Some(ResponseDiagnostic::capture(status, &bytes, secrets)),
+            issue: crate::ResponseIssue::Decode,
+            source: Some(crate::OpaqueError::new(
+                source,
+                crate::ErrorCategory::Transport,
+            )),
+            context: crate::ErrorContext::request(operation, crate::ErrorStage::Receive),
         })
     }
     async fn post_json(
@@ -1248,9 +1571,13 @@ impl<Authorization: RequestAuthorization> Connection<Authorization> {
         .map(|_| ())
     }
     fn management_url(&self, route: &str, query: &[(&str, &str)]) -> Result<Url> {
-        let mut url = self.base.join(route).map_err(|_| Error::InvalidEndpoint {
-            reason: "management route cannot be joined to base URL",
-        })?;
+        let mut url = crate::internal::validate::append_segments(&self.base, route.split('/'))
+            .map_err(|failure| {
+                Error::invalid_input(
+                    failure.detail,
+                    crate::error::context!("Client::connect", Validate),
+                )
+            })?;
         if !query.is_empty() {
             url.query_pairs_mut().extend_pairs(query.iter().copied());
         }
@@ -1258,11 +1585,13 @@ impl<Authorization: RequestAuthorization> Connection<Authorization> {
     }
 
     fn folder_url(&self, id: &FolderId) -> Result<Url> {
-        validate_folder_item_id(id)?;
+        validate_folder_item_id(id, crate::error::context!("FoldersClient::get", Validate))?;
         let mut url = self.management_url("rest/config/folders/", &[])?;
         url.path_segments_mut()
-            .map_err(|_| Error::InvalidEndpoint {
+            .map_err(|_| Error::InvalidInput {
                 reason: "management URL cannot contain path segments",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!("FoldersClient::get", Validate),
             })?
             .pop_if_empty()
             .push(id.as_str());
@@ -1278,6 +1607,12 @@ impl<Authorization: RequestAuthorization> Connection<Authorization> {
         mutation: bool,
     ) -> Result<(u16, Vec<u8>)> {
         let request = self.authorized_request(method, url, body);
+        if let Some(body) = body {
+            let response = send_bounded(operation, request, mutation, self.response_limit).await?;
+            let secrets = self.json_preview(body);
+            let response = checked_with_secrets(operation, response, mutation, secrets.as_deref())?;
+            return Ok((response.status, response.body));
+        }
         self.request_prepared(operation, request, mutation).await
     }
 
@@ -1302,7 +1637,7 @@ impl<Authorization: RequestAuthorization> Connection<Authorization> {
         mutation: bool,
     ) -> Result<(u16, Vec<u8>)> {
         let response = self
-            .request_prepared_response(operation, request, mutation)
+            .request_selected_response(operation, request, mutation, HeaderSelection::None)
             .await?;
         Ok((response.status, response.body))
     }
@@ -1313,7 +1648,37 @@ impl<Authorization: RequestAuthorization> Connection<Authorization> {
         request: reqwest::RequestBuilder,
         mutation: bool,
     ) -> Result<RawResponse> {
-        send_checked(operation, request, mutation, self.response_limit).await
+        self.request_selected_response(operation, request, mutation, HeaderSelection::ContentType)
+            .await
+    }
+
+    async fn request_selected_response(
+        &self,
+        operation: &'static str,
+        request: reqwest::RequestBuilder,
+        mutation: bool,
+        selection: HeaderSelection,
+    ) -> Result<RawResponse> {
+        let response = send_with_headers(
+            operation,
+            request,
+            mutation,
+            self.response_limit,
+            ResponseMode::Checked(selection),
+            |_| {},
+        )
+        .await?;
+        let secrets = if mutation {
+            None
+        } else {
+            self.preview_secrets()
+        };
+        checked_with_secrets(
+            operation,
+            response,
+            mutation,
+            secrets.as_ref().map(|v| v.as_slice()),
+        )
     }
 
     async fn receive_response(
@@ -1322,18 +1687,38 @@ impl<Authorization: RequestAuthorization> Connection<Authorization> {
         request: reqwest::RequestBuilder,
         mutation: bool,
     ) -> Result<RawResponse> {
-        send_bounded(operation, request, mutation, self.response_limit).await
+        send_with_headers(
+            operation,
+            request,
+            mutation,
+            self.response_limit,
+            ResponseMode::Raw,
+            |_| {},
+        )
+        .await
     }
 }
 
-pub(crate) async fn send_checked(
+pub(crate) async fn send_checked_cookie(
     operation: &'static str,
     request: reqwest::RequestBuilder,
     mutation: bool,
     response_limit: usize,
 ) -> Result<RawResponse> {
-    let response = send_bounded(operation, request, mutation, response_limit).await?;
+    let response = send_with_headers(
+        operation,
+        request,
+        mutation,
+        response_limit,
+        ResponseMode::Checked(HeaderSelection::SetCookie),
+        |_| {},
+    )
+    .await?;
     checked_response(operation, response, mutation)
+}
+
+fn json_object(bytes: &[u8]) -> bool {
+    bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{')
 }
 
 pub(crate) fn checked_response(
@@ -1341,23 +1726,37 @@ pub(crate) fn checked_response(
     response: RawResponse,
     mutation: bool,
 ) -> Result<RawResponse> {
+    checked_with_secrets(operation, response, mutation, None)
+}
+
+pub(crate) fn checked_with_secrets(
+    operation: &'static str,
+    response: RawResponse,
+    mutation: bool,
+    secrets: Option<&[&str]>,
+) -> Result<RawResponse> {
     let RawResponse {
         status,
         body: bytes,
         headers,
     } = response;
     if status == 401 {
-        return Err(Error::Authentication { status });
+        return Err(Error::Authentication {
+            status,
+            context: crate::ErrorContext::request(operation, crate::ErrorStage::Receive),
+        });
     }
     let uncertain = |source| mutation_error(operation, mutation, source);
     if status == 403 {
         return Err(Error::AccessDenied {
-            response: ResponseDiagnostic::new(status, bytes),
+            response: ResponseDiagnostic::capture(status, &bytes, secrets),
+            context: crate::ErrorContext::request(operation, crate::ErrorStage::Receive),
         });
     }
     if !(200..300).contains(&status) {
         return Err(uncertain(Error::Http {
-            response: ResponseDiagnostic::new(status, bytes),
+            response: ResponseDiagnostic::capture(status, &bytes, secrets),
+            context: crate::ErrorContext::request(operation, crate::ErrorStage::Receive),
         }));
     }
     #[derive(Deserialize)]
@@ -1370,23 +1769,23 @@ pub(crate) fn checked_response(
     // Serde can deserialize structs from JSON sequences. Only an actual JSON
     // object can be a native error envelope; a one/two-element data array must
     // never become Api or LicenseRequired because it fits those struct fields.
-    if bytes
-        .iter()
-        .copied()
-        .find(|byte| !byte.is_ascii_whitespace())
-        == Some(b'{')
-    {
+    if json_object(&bytes) {
         if let Ok(envelope) = serde_json::from_slice::<ErrorEnvelope>(&bytes) {
             if !envelope.error.is_empty() {
                 if envelope.code == Some(3000) {
                     return Err(Error::LicenseRequired {
                         code: 3000,
-                        response: ResponseDiagnostic::new(status, bytes),
+                        response: ResponseDiagnostic::capture(status, &bytes, secrets),
+                        context: crate::ErrorContext::request(
+                            operation,
+                            crate::ErrorStage::Receive,
+                        ),
                     });
                 }
                 return Err(uncertain(Error::Api {
                     operation,
-                    response: ResponseDiagnostic::new(status, bytes),
+                    response: ResponseDiagnostic::capture(status, &bytes, secrets),
+                    context: crate::ErrorContext::request(operation, crate::ErrorStage::Receive),
                 }));
             }
         }
@@ -1403,6 +1802,7 @@ pub(crate) fn mutation_error(operation: &'static str, mutation: bool, source: Er
         Error::MutationOutcomeUnknown {
             operation,
             source: Box::new(source),
+            context: crate::ErrorContext::request(operation, crate::ErrorStage::Dispatch),
         }
     } else {
         source
@@ -1475,10 +1875,7 @@ async fn save_checkpoint(
     receipt: crate::ControlOperationReceipt,
 ) -> Result<()> {
     if let Some(save) = sink {
-        save(receipt).await.map_err(|source| Error::LocalIo {
-            operation: "save private control operation checkpoint",
-            source,
-        })?;
+        save.persist(receipt).await?;
     }
     Ok(())
 }

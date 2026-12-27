@@ -15,7 +15,7 @@ use verysync_sidecar::{
     sync::LocalSyncOperationControl, sync::LocalSyncOperationId, sync::LocalSyncPreview,
     sync::LocalSyncRun, sync::LocalSyncRunControlOutcome, sync::LocalSyncRunId,
     sync::LocalSyncRunOutcome, sync::LocalSyncRunReceipt, sync::LocalSyncSelection,
-    sync::LocalSyncWorkflowOptions, sync::StorageEndpoint, sync::StorageProtocol, *,
+    sync::LocalSyncWorkflowOptions, sync::StorageProtocol, *,
 };
 
 #[tokio::test]
@@ -94,19 +94,27 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
     std::fs::write(peer.share.join("sentinel.bin"), b"runtime destination-only")?;
     let mut core = ManagedInstance::start(options(&root.join("core"))?).await?;
     let identity = core.client().instance().device_id.clone();
-    let mut events = core
-        .client()
-        .local_sync()
-        .subscribe_events(LocalSyncEventOptions::default().wait_seconds(0)?)?;
+    let mut events = core.client().local_sync().subscribe_events(
+        LocalSyncEventOptions::default()
+            .wait(verysync_sidecar::sync::LocalSyncEventWait::ImmediateZero)?,
+    )?;
     let job = core
         .client()
         .local_sync()
         .create_job(
             &CreateLocalSyncJob::new(
                 "explicit inflight run",
-                StorageEndpoint::local(TargetPath::local(&source))?,
+                verysync_sidecar::sync::StorageTarget::new(
+                    verysync_sidecar::sync::StorageBackend::Basic(TargetPath::local(
+                        verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap(),
+                    )),
+                    1,
+                    verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+                )?,
                 peer.endpoint.clone(),
-                LocalSyncMode::MirrorAToB,
+                LocalSyncMode::MirrorAToB {
+                    delete_extraneous: false,
+                },
             )?
             .ignore_permissions(true),
         )
@@ -131,7 +139,11 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
     let actions = core
         .client()
         .local_sync()
-        .preview_actions(&job.job_id, &preview.id, 0, 100)
+        .preview_actions(
+            &job.job_id,
+            &preview.id,
+            verysync_sidecar::sync::OffsetPage::new(0, verysync_sidecar::PageSize::new(100)?)?,
+        )
         .await?;
     let unselected_id = actions
         .iter()
@@ -153,7 +165,10 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
                 &selection,
                 LocalSyncWorkflowOptions::new(
                     32,
-                    OperationOptions::new(Duration::from_secs(45)).report_progress_to(progress),
+                    OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(45)).unwrap(),
+                    )
+                    .report_progress_to(progress),
                 ),
             )
             .await
@@ -189,7 +204,7 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
             .local_sync()
             .control_operation(&job.job_id, &wrong, LocalSyncOperationControl::Stop)
             .await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     let pause = core
         .client()
@@ -199,7 +214,9 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
             &operation,
             &run.id,
             LocalSyncOperationControl::Pause,
-            OperationOptions::new(Duration::from_secs(10)),
+            OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+            ),
         )
         .await?;
     assert_eq!(
@@ -255,7 +272,9 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
             &operation,
             &run.id,
             LocalSyncOperationControl::Resume,
-            OperationOptions::new(Duration::from_secs(10)),
+            OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+            ),
         )
         .await?;
     assert_eq!(
@@ -291,7 +310,9 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
             &operation,
             &run.id,
             LocalSyncOperationControl::Stop,
-            OperationOptions::new(Duration::from_secs(10)),
+            OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+            ),
         )
         .await?;
     assert!(stopped.write.dispatched && stopped.write.response_complete);
@@ -350,11 +371,11 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
             match events.next().await.ok_or("event stream ended")?? {
                 LocalSyncEventStreamItem::Event { event, cursor } => {
                     assert!(event.sequence > prior);
-                    assert_eq!(cursor.last_sequence, event.sequence);
+                    assert_eq!(cursor.last_sequence(), event.sequence);
                     prior = event.sequence;
                     if !buffered_cursor_checked {
                         assert!(events.buffered_items() > 0);
-                        assert_eq!(events.cursor().last_sequence, event.sequence);
+                        assert_eq!(events.cursor().last_sequence(), event.sequence);
                         buffered_cursor_checked = true;
                     }
                     if event.job_id.as_ref() == Some(&job.job_id) {
@@ -388,13 +409,16 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
     let future = core
         .client()
         .local_sync()
-        .events(cursor.last_sequence + 100, 0)
+        .events(
+            cursor.last_sequence() + 100,
+            verysync_sidecar::sync::LocalSyncEventWait::ImmediateZero,
+        )
         .await?;
     assert!(future.reset);
     let mut pending = core.client().local_sync().subscribe_events(
         LocalSyncEventOptions::default()
-            .resume(cursor.clone())
-            .wait_seconds(55)?,
+            .resume_from(cursor.clone())?
+            .wait(verysync_sidecar::sync::LocalSyncEventWait::Seconds(55))?,
     )?;
     assert!(
         matches!(pending.next().await,Some(Ok(LocalSyncEventStreamItem::Gap(g)))if g.reason==EventGapReason::ResumedContinuityUnverified)
@@ -410,19 +434,19 @@ async fn runtime(protocol: StorageProtocol) -> TestResult {
     assert_eq!(core.client().system_status().await?.device_id, identity);
     let mut resumed_stream = core.client().local_sync().subscribe_events(
         LocalSyncEventOptions::default()
-            .resume(cursor.clone())
-            .wait_seconds(0)?,
+            .resume_from(cursor.clone())?
+            .wait(verysync_sidecar::sync::LocalSyncEventWait::ImmediateZero)?,
     )?;
     assert!(
         matches!(resumed_stream.next().await,Some(Ok(LocalSyncEventStreamItem::Gap(g))) if g.reason==EventGapReason::ResumedContinuityUnverified)
     );
-    assert!(cursor.engine_started_at.is_some());
+    assert!(cursor.engine_started_at().is_some());
     crate::lifecycle::restart(&mut core).await?;
     let gap = tokio::time::timeout(Duration::from_secs(3), resumed_stream.next())
         .await?
         .ok_or("resumed stream ended")??;
     assert!(
-        matches!(gap,LocalSyncEventStreamItem::Gap(g) if g.reason==EventGapReason::EngineStartTimeChanged && g.resume_from.last_sequence==0 && g.resume_from.engine_started_at!=cursor.engine_started_at)
+        matches!(gap,LocalSyncEventStreamItem::Gap(g) if g.reason==EventGapReason::EngineStartTimeChanged && g.resume_from.last_sequence()==0 && g.resume_from.engine_started_at()!=cursor.engine_started_at())
     );
     assert_eq!(core.client().system_status().await?.device_id, identity);
     let source_after_restart = snapshot(&source)?;
@@ -530,7 +554,7 @@ fn completed_stop_reply(status: u16, body: &[u8]) -> bool {
 }
 fn completed_stop_error(error: &Error) -> bool {
     matches!(error, Error::MutationOutcomeUnknown { source, .. }
-        if matches!(source.as_ref(), Error::Http { response }
+        if matches!(source.as_ref(), Error::Http { response, .. }
             if completed_stop_reply(response.status(), response.body_bytes())))
 }
 #[test]
@@ -577,9 +601,17 @@ async fn disconnected(protocol: StorageProtocol, terminal_before_stop: bool) -> 
         .create_job(
             &CreateLocalSyncJob::new(
                 "explicit disconnect",
-                StorageEndpoint::local(TargetPath::local(&source))?,
+                verysync_sidecar::sync::StorageTarget::new(
+                    verysync_sidecar::sync::StorageBackend::Basic(TargetPath::local(
+                        verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap(),
+                    )),
+                    1,
+                    verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+                )?,
                 peer.endpoint.clone(),
-                LocalSyncMode::MirrorAToB,
+                LocalSyncMode::MirrorAToB {
+                    delete_extraneous: false,
+                },
             )?
             .ignore_permissions(true),
         )
@@ -728,7 +760,11 @@ async fn disconnected(protocol: StorageProtocol, terminal_before_stop: bool) -> 
         saved_results = core
             .client()
             .local_sync()
-            .run_results(&job.job_id, &failed.id, 0, 100)
+            .run_results(
+                &job.job_id,
+                &failed.id,
+                verysync_sidecar::sync::OffsetPage::new(0, verysync_sidecar::PageSize::new(100)?)?,
+            )
             .await?;
         assert!(saved_results.iter().any(|result| result
             .extra
@@ -746,12 +782,16 @@ async fn disconnected(protocol: StorageProtocol, terminal_before_stop: bool) -> 
         // Capture a real run receipt. Action pages can still be unavailable
         // while their results have not been published; no empty page is invented.
         saved_results = Vec::new();
-        let terminated = core.force_stop(Duration::from_secs(10)).await?;
+        let terminated = core
+            .force_stop(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap())
+            .await?;
         assert!(terminated.tree_stopped && terminated.state_released && terminated.forced);
         let refused = match core
             .restart(
                 None,
-                verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
+                ),
             )
             .await
         {
@@ -797,7 +837,7 @@ async fn disconnected(protocol: StorageProtocol, terminal_before_stop: bool) -> 
         .local_sync()
         .update_job(
             &job.job_id,
-            &LocalSyncJobPatch::default().side_b(recovered_peer.endpoint.clone()),
+            &LocalSyncJobPatch::default().target_b(recovered_peer.endpoint.clone()),
         )
         .await?;
     assert!(updated.requested_fields_match);
@@ -821,7 +861,11 @@ async fn disconnected(protocol: StorageProtocol, terminal_before_stop: bool) -> 
         let results = core
             .client()
             .local_sync()
-            .run_results(&job.job_id, &next.id, 0, 100)
+            .run_results(
+                &job.job_id,
+                &next.id,
+                verysync_sidecar::sync::OffsetPage::new(0, verysync_sidecar::PageSize::new(100)?)?,
+            )
             .await?;
         let mut private = vec![root.to_string_lossy().into_owned()];
         fn collect(value: &serde_json::Value, out: &mut Vec<String>) {
@@ -841,7 +885,7 @@ async fn disconnected(protocol: StorageProtocol, terminal_before_stop: bool) -> 
             }
         }
         for endpoint in [&peer.endpoint, &recovered_peer.endpoint] {
-            collect(&serde_json::to_value(endpoint)?, &mut private);
+            collect(&serde_json::to_value(endpoint.endpoint())?, &mut private);
         }
         private.sort_by_key(|s| std::cmp::Reverse(s.len()));
         let redact = |text: &str| {
@@ -881,7 +925,7 @@ async fn disconnected(protocol: StorageProtocol, terminal_before_stop: bool) -> 
     // return the current run's results or be retried under another identity.
     assert!(recovered_by_force || !saved_results.is_empty());
     assert!(
-        matches!(core.client().local_sync().run_results(&job.job_id, &receipt.id, 0, 100).await, Err(Error::Http{response}) if response.status()==409)
+        matches!(core.client().local_sync().run_results(&job.job_id,&receipt.id,verysync_sidecar::sync::OffsetPage::new(0,verysync_sidecar::PageSize::new(100)?)?).await, Err(Error::Http { response, .. }) if response.status()==409)
     );
     assert_eq!(core.client().system_status().await?.device_id, identity);
     let exit = crate::lifecycle::shutdown(&mut core).await?;

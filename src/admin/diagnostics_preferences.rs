@@ -1,5 +1,5 @@
 //! Native diagnostic preferences, separate from actual report transmission.
-use crate::{Error, Result};
+
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
 
@@ -78,31 +78,9 @@ impl CrashReportingPatch {
     }
     /// Select an HTTP(S) destination for a separately occurring native report.
     /// Query tokens remain private. Userinfo, fragments and control text are rejected.
-    pub fn url(mut self, value: impl Into<String>) -> Self {
-        self.url = Some(value.into());
+    pub fn url(mut self, value: HttpUrl) -> Self {
+        self.url = Some(value.0);
         self
-    }
-    pub(crate) fn validate(&self) -> Result<()> {
-        let invalid = || Error::InvalidConfiguration {
-            reason:
-                "crash report URL must be bounded HTTP(S) without userinfo, fragments or controls",
-        };
-        if let Some(value) = &self.url {
-            if value.len() > 32768 || value.chars().any(char::is_control) {
-                return Err(invalid());
-            }
-            let url = url::Url::parse(value).map_err(|_| invalid())?;
-            if !matches!(url.scheme(), "http" | "https")
-                || url.host_str().is_none()
-                || url.port() == Some(0)
-                || !url.username().is_empty()
-                || url.password().is_some()
-                || url.fragment().is_some()
-            {
-                return Err(invalid());
-            }
-        }
-        Ok(())
     }
 }
 impl fmt::Debug for CrashReportingPatch {
@@ -112,4 +90,73 @@ impl fmt::Debug for CrashReportingPatch {
             .field("changes_url", &self.url.is_some())
             .finish()
     }
+}
+
+impl CrashReportingPatch {
+    /// Count selected wire fields, including explicit clears.
+    pub fn selected_field_count(&self) -> usize {
+        usize::from(self.enabled.is_some()) + usize::from(self.url.is_some())
+    }
+    /// Whether no fields were selected.
+    pub fn is_empty(&self) -> bool {
+        self.selected_field_count() == 0
+    }
+    /// Validate all selected fields before submission.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for an invalid field selection or incompatible values. Returns
+    /// `LimitExceeded` when selected data exceeds a patch budget.
+    pub fn validate(&self) -> crate::Result<()> {
+        crate::admin::preferences::validate_patch_budget(self).map_err(|error| {
+            crate::core::validation_at(
+                error,
+                crate::error::context!("CrashReportingPatch::validate", Validate),
+            )
+        })
+    }
+}
+
+/// An HTTP or HTTPS destination without credentials or a fragment.
+#[non_exhaustive]
+#[derive(Clone, Eq, PartialEq)]
+pub struct HttpUrl(String);
+impl HttpUrl {
+    /// Validate the supplied value without performing I/O.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for a malformed HTTP(S) URL or `LimitExceeded` above 4,096 bytes.
+    pub fn parse(value: &str) -> crate::Result<Self> {
+        let url = crate::core::validated_url(
+            value,
+            &["http", "https"],
+            crate::error::context!("HttpUrl::parse", Validate, Some("value")),
+        )?;
+        if url.fragment().is_some() {
+            return Err(crate::Error::InvalidInput {
+                reason: "HTTP destination cannot contain a fragment",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!("HttpUrl::parse", Validate, Some("value")),
+            });
+        }
+        Ok(Self(value.to_owned()))
+    }
+    /// Borrow the validated representation.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+impl std::fmt::Debug for HttpUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HttpUrl({})", crate::internal::redact::REDACTED_MARKER)
+    }
+}
+#[test]
+fn http_url_guards_destination_and_debug() {
+    let value = HttpUrl::parse("https://example.invalid/path").unwrap();
+    assert_eq!(value.as_str(), "https://example.invalid/path");
+    assert_eq!(format!("{value:?}"), "HttpUrl([REDACTED])");
+    assert!(HttpUrl::parse("http://example.invalid:0").is_err());
+    assert!(HttpUrl::parse(&"a".repeat(4097)).is_err());
 }

@@ -193,11 +193,15 @@ async fn actual_native_browser_preserves_primary_and_releases_only_successful_la
     let helper = root.path().join("browser-helper");
     let mut core = ManagedInstance::start(
         ManagedOptions::new(
-            LocalProgram::new(&program)?.expected_sha256(expected),
-            &state,
-            endpoint,
+            LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(&program)?)
+                .expected_sha256(expected),
+            verysync_sidecar::LocalAbsolutePath::parse(&state).unwrap(),
+            verysync_sidecar::managed::ManagedBindTarget::LoopbackHttp {
+                endpoint: verysync_sidecar::managed::LoopbackEndpoint::new(endpoint).unwrap(),
+                local_api: verysync_sidecar::managed::HttpLocalApiPolicy::Preserve,
+            },
         )?
-        .startup_timeout(Duration::from_secs(25))?,
+        .startup_timeout(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(25)).unwrap()),
     )
     .await?;
     let identity = core.client().instance().device_id.clone();
@@ -210,20 +214,27 @@ async fn actual_native_browser_preserves_primary_and_releases_only_successful_la
         root.path().to_path_buf(),
     ] {
         assert!(matches!(
-            core.request_native_browser(invalid, false, Duration::from_secs(10))
-                .await,
-            Err(Error::UnmanagedState)
+            core.request_native_browser(
+                verysync_sidecar::LocalAbsolutePath::parse(invalid).unwrap(),
+                false,
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap()
+            )
+            .await,
+            Err(Error::UnmanagedState { .. })
         ));
     }
     assert!(matches!(
-        core.request_native_browser(&helper, false, Duration::ZERO)
-            .await,
-        Err(Error::InvalidConfiguration { .. })
+        verysync_sidecar::NonZeroTimeout::new(Duration::ZERO),
+        Err(Error::InvalidInput { .. })
     ));
     assert!(!helper.exists());
     assert_eq!(capture.calls()?.len(), 0);
     let first = core
-        .request_native_browser(&helper, true, Duration::from_secs(15))
+        .request_native_browser(
+            verysync_sidecar::LocalAbsolutePath::parse(&helper).unwrap(),
+            true,
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
+        )
         .await?;
     assert_eq!(first.outcome, NativeBrowserOutcome::CommandSucceeded);
     assert_eq!(first.code, Some(0));
@@ -249,7 +260,7 @@ async fn actual_native_browser_preserves_primary_and_releases_only_successful_la
     let helper_before = snapshot(&helper)?;
     let stopped = core
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
@@ -257,20 +268,32 @@ async fn actual_native_browser_preserves_primary_and_releases_only_successful_la
     assert!(stopped.tree_stopped && !stopped.forced);
     let unreachable_helper = root.path().join("unreachable-target-helper");
     assert!(core
-        .request_native_browser(&unreachable_helper, true, Duration::from_secs(3))
+        .request_native_browser(
+            verysync_sidecar::LocalAbsolutePath::parse(&unreachable_helper).unwrap(),
+            true,
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap()
+        )
         .await
         .is_err());
     assert!(!unreachable_helper.exists());
     assert_eq!(capture.calls()?.len(), 1);
     let expired_helper = root.path().join("expired-helper");
     assert!(matches!(
-        core.request_native_browser(&expired_helper, false, Duration::from_nanos(1))
-            .await,
+        core.request_native_browser(
+            verysync_sidecar::LocalAbsolutePath::parse(&expired_helper).unwrap(),
+            false,
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_nanos(1)).unwrap()
+        )
+        .await,
         Err(Error::Timeout { .. })
     ));
     assert!(!expired_helper.exists());
     let second = core
-        .request_native_browser(&helper, false, Duration::from_secs(15))
+        .request_native_browser(
+            verysync_sidecar::LocalAbsolutePath::parse(&helper).unwrap(),
+            false,
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
+        )
         .await?;
     assert_eq!(second.outcome, NativeBrowserOutcome::CommandSucceeded);
     assert!(second.descendants_released && second.helper_state_released);
@@ -283,7 +306,11 @@ async fn actual_native_browser_preserves_primary_and_releases_only_successful_la
     )?;
     let invalid_opener = InvalidOwnedOpener::install()?;
     let failed = core
-        .request_native_browser(&helper, false, Duration::from_secs(10))
+        .request_native_browser(
+            verysync_sidecar::LocalAbsolutePath::parse(&helper).unwrap(),
+            false,
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+        )
         .await?;
     assert_eq!(failed.outcome, NativeBrowserOutcome::NativeFailure);
     assert_eq!(failed.code, Some(1));
@@ -294,9 +321,13 @@ async fn actual_native_browser_preserves_primary_and_releases_only_successful_la
     let original_role = fs::read(&role)?;
     fs::write(&role, b"corrupted test role")?;
     let refused = core
-        .request_native_browser(&helper, false, Duration::from_secs(10))
+        .request_native_browser(
+            verysync_sidecar::LocalAbsolutePath::parse(&helper).unwrap(),
+            false,
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+        )
         .await;
-    assert!(matches!(refused, Err(Error::UnmanagedState)));
+    assert!(matches!(refused, Err(Error::UnmanagedState { .. })));
     assert_eq!(fs::read(&role)?, b"corrupted test role");
     fs::write(&role, original_role)?;
     assert_eq!(capture.calls()?.len(), 2);
@@ -307,10 +338,14 @@ async fn actual_native_browser_preserves_primary_and_releases_only_successful_la
         b"deliberately corrupted owned program copy; must never execute",
     )?;
     let rejected = core
-        .request_native_browser(&helper, false, Duration::from_secs(10))
+        .request_native_browser(
+            verysync_sidecar::LocalAbsolutePath::parse(&helper).unwrap(),
+            false,
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+        )
         .await;
     fs::write(&program, original)?;
-    assert!(matches!(rejected, Err(Error::ProgramRejected { .. })));
+    assert!(matches!(rejected, Err(Error::InvalidArtifact { .. })));
     assert_eq!(capture.calls()?.len(), 2);
     private_match::require(snapshot(&state)? == before, "primary snapshot mismatch")?;
     private_match::require(
@@ -324,9 +359,9 @@ async fn actual_native_browser_preserves_primary_and_releases_only_successful_la
         )?;
         let cancelled_helper = root.path().join("cancelled-helper");
         let mut request = Box::pin(core.request_native_browser(
-            &cancelled_helper,
+            verysync_sidecar::LocalAbsolutePath::parse(&cancelled_helper).unwrap(),
             false,
-            Duration::from_secs(15),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
         ));
         tokio::select! {
             _=&mut request => return Err("native request finished before the controlled cancellation point".into()),
@@ -502,7 +537,8 @@ async fn actual_windows_native_browser_preserves_data_and_cancels_observed_owned
     let helper = root.path().join("browser-helper");
     let mut core = ManagedInstance::start(
         ManagedOptions::new(
-            LocalProgram::new(&program)?.expected_sha256(expected),
+            LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(&program)?)
+                .expected_sha256(expected),
             &state,
             ManagementEndpoint::http(&url)?,
         )?

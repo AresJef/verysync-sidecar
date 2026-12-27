@@ -5,7 +5,7 @@ running instance with its management address and API key, read its status and
 confirm the device identity before making changes. Start an isolated instance
 with its own files only when your application should manage its lifetime.
 
-See the [0.1 to 0.2 migration guide](docs/public/migration-0.1-to-0.2.md) for import paths and changes to operation results.
+See the [0.2 to 0.3 migration guide](docs/public/migration-0.2-to-0.3.md) for breaking changes and [error handling](docs/public/error-handling.md) for recovery decisions.
 
 ## Production risks in VerySync v2.33.2
 
@@ -22,10 +22,11 @@ Add the published crate to your application's `Cargo.toml`.
 
 ```toml
 [dependencies]
-verysync-sidecar = "0.2.0"
+verysync-sidecar = "0.3.0"
 ```
 
-Cargo can select a compatible 0.2.x release. To reproduce 0.2.0, check the
+Cargo can select a compatible 0.3.x release. To reproduce 0.3.0, run
+`cargo update -p verysync-sidecar --precise 0.3.0`, then check the
 resolved version in your application's `Cargo.lock` and build with `--locked`.
 Start with [three tasks for an empty Rust project](docs/public/first-success.md),
 choose a [host integration](docs/public/host-integration.md), or look up an
@@ -102,7 +103,7 @@ The [program cache](docs/public/program-cache.md) adds explicit
 offline resolution, cross-process preparation and immutable generations that
 preserve previously returned or running program paths.
 
-The examples here use the 0.2.0 API. The [changelog](CHANGELOG.md)
+The examples here use the 0.3.0 API. The [changelog](CHANGELOG.md)
 covers both the published release and the changes on `main`. The verified official program is VerySync v2.33.2.
 See the [release checks](docs/public/release-checklist.md) for tested native
 conditions, platform boundaries and deferred positive cases.
@@ -352,9 +353,9 @@ fn main() -> verysync_sidecar::Result<()> {
 }
 ```
 
-For local filesystem paths use `TargetPath::local(path_buf)`, composing paths
+For local filesystem paths use `TargetPath::local(LocalAbsolutePath::new(path_buf)?)`, composing paths
 with native `Path::join` operations. Native encoding is retained until the
-protocol boundary, where unrepresentable paths return `Error::PathEncoding`.
+protocol boundary, where unrepresentable paths return `Error::InvalidInput`.
 Remote paths require an explicit target style and are preserved without host
 normalization. These values do not access files or start a management request.
 
@@ -382,7 +383,7 @@ arguments. `ResponseDiagnostic::body_bytes()` explicitly exposes bounded
 upstream data that may contain secrets; review it before logging. The crate
 does not install a logger, signal handler or process-exit policy.
 
-For an unmodeled operation, `client.raw_request(&request)` uses the same selected
+For an unmodeled operation, `client.raw_request(request)` uses the same selected
 endpoint, authentication, per-request deadline, response-body bound and disabled
 redirect/retry policy. Build a `RawRequest` from `RawMethod`, path components and
 an explicit `RequestEffect`; components and query values are encoded under the
@@ -398,7 +399,7 @@ async fn read_raw_version(client: &Client) -> verysync_sidecar::Result<RawRespon
         ["rest", "system", "version"],
         RequestEffect::ReadOnly,
     )?;
-    client.raw_request(&request).await
+    client.raw_request(request).await
 }
 ```
 
@@ -446,9 +447,9 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before running engine integration tests.
 
 ## API stability
 
-The 0.1.x series preserves the stable public Rust API introduced in 0.1.0.
-The 0.2.0 release introduces breaking changes and includes a complete
-0.1 → 0.2 migration guide. Updates within 0.2.x will maintain SemVer compatibility.
+The [0.3.0 migration guide](docs/public/migration-0.2-to-0.3.md) covers changes
+since 0.2.0. The [earlier migration guide](docs/public/migration-0.1-to-0.2.md)
+covers 0.1 to 0.2. Updates within 0.3.x maintain SemVer compatibility.
 See the [API compatibility guide](docs/public/api-compatibility.md).
 
 ## Licensing

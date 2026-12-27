@@ -238,9 +238,9 @@ fn options(
     key: ApiKey,
     expected: DeviceId,
 ) -> verysync_sidecar::Result<ConnectOptions> {
-    ConnectOptions::new(endpoint(address)?, key)
+    Ok(ConnectOptions::new(endpoint(address)?, key)
         .expected_device_id(expected)
-        .request_timeout(Duration::from_secs(2))
+        .request_timeout(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(2)).unwrap()))
 }
 
 fn private_tree() -> TestResult<tempfile::TempDir> {
@@ -268,10 +268,13 @@ async fn owned_core(root: &Path, address: SocketAddr) -> TestResult<ManagedInsta
     let fixture = managed_fixture::options(&root.join("core"))?;
     let options = ManagedOptions::new(
         fixture.program().clone(),
-        fixture.state_directory(),
-        endpoint(address)?,
+        verysync_sidecar::LocalAbsolutePath::parse(fixture.state_directory()).unwrap(),
+        verysync_sidecar::managed::ManagedBindTarget::LoopbackHttp {
+            endpoint: verysync_sidecar::managed::LoopbackEndpoint::new(endpoint(address)?).unwrap(),
+            local_api: verysync_sidecar::managed::HttpLocalApiPolicy::Preserve,
+        },
     )?
-    .startup_timeout(PROGRAM_WAIT)?;
+    .startup_timeout(verysync_sidecar::NonZeroTimeout::new(PROGRAM_WAIT).unwrap());
     Ok(ManagedInstance::start(options).await?)
 }
 
@@ -297,7 +300,9 @@ async fn await_listener(
 
 async fn confirmed_exit(core: &mut ManagedInstance) -> TestResult {
     let exit = core
-        .shutdown(verysync_sidecar::OperationOptions::new(SHORT_WAIT))
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(SHORT_WAIT).unwrap(),
+        ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
     assert_eq!(exit.code, Some(0));
@@ -340,7 +345,13 @@ async fn native_migration_keeps_one_submission_and_new_process_recovers_read_onl
     let folder = FolderId::parse("control-migration-fixture")?;
     core.client()
         .folders()
-        .create(&CreateFolderOptions::new(folder.clone(), TargetPath::local(&data)).paused(true))
+        .create(
+            &CreateFolderOptions::new(
+                folder.clone(),
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&data).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     assert!(core.client().folders().get(&folder).await?.paused);
 
@@ -982,10 +993,15 @@ async fn native_old_owner_generation_cannot_shutdown_restarted_same_device() -> 
         .await?
         .api_key()?;
     let old_generation = core.control_generation();
-    core.restart(None, verysync_sidecar::OperationOptions::new(PROGRAM_WAIT))
-        .await?
-        .transition
-        .expect("authenticated restart");
+    core.restart(
+        None,
+        verysync_sidecar::OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(PROGRAM_WAIT).unwrap(),
+        ),
+    )
+    .await?
+    .transition
+    .expect("authenticated restart");
     let restarted_pid = core.process_id();
     assert_ne!(original_pid, restarted_pid);
     assert_eq!(core.client().endpoint(), &endpoint(address)?);
@@ -1018,7 +1034,10 @@ async fn native_old_owner_generation_cannot_shutdown_restarted_same_device() -> 
             ManagedGenerationStatus::Current
         );
         assert!(core
-            .shutdown_control_generation(&old_generation, SHORT_WAIT)
+            .shutdown_control_generation(
+                &old_generation,
+                verysync_sidecar::NonZeroTimeout::new(SHORT_WAIT).unwrap()
+            )
             .await
             .is_err());
         let current = core.client().observe_control_identity().await?;
@@ -1098,7 +1117,11 @@ async fn native_delete_reply_loss_and_reregistration_are_separate_facts() -> Tes
             .client()
             .folders()
             .create(
-                &CreateFolderOptions::new(folder.clone(), TargetPath::local(&data)).paused(true),
+                &CreateFolderOptions::new(
+                    folder.clone(),
+                    TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&data).unwrap()),
+                )
+                .paused(true),
             )
             .await?;
         let mut devices = created.extra["devices"]
@@ -1113,7 +1136,7 @@ async fn native_delete_reply_loss_and_reregistration_are_separate_facts() -> Tes
         )?
         .json_body(&json!({"devices":devices}))?;
         stage.set("attach_fixture_peer");
-        let result = owner.client().raw_request(&attach).await?;
+        let result = owner.client().raw_request(attach).await?;
         assert!((200..300).contains(&result.status()));
 
         let journal = journal_path(root.path())?;
@@ -1154,7 +1177,12 @@ async fn native_delete_reply_loss_and_reregistration_are_separate_facts() -> Tes
 
         stage.set("restart_original_owner");
         owner
-            .restart(None, verysync_sidecar::OperationOptions::new(PROGRAM_WAIT))
+            .restart(
+                None,
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(PROGRAM_WAIT).unwrap(),
+                ),
+            )
             .await?
             .transition
             .expect("authenticated restart");
@@ -1365,7 +1393,9 @@ async fn native_shutdown_once_observes_late_exit_or_expiry_of_the_same_generatio
                 .reconnect_management(options(address, key, device)?)
                 .await?;
             let exit = owner
-                .shutdown(verysync_sidecar::OperationOptions::new(SHORT_WAIT))
+                .shutdown(verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(SHORT_WAIT).unwrap(),
+                ))
                 .await
                 .and_then(crate::lifecycle::confirmed_exit)?;
             assert!(

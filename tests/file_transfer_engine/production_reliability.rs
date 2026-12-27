@@ -20,7 +20,8 @@ use verysync_sidecar::{
     files::ResourcePath, files::VerifiedDownloadOptions, managed::apply_state_copy_cleanup,
     managed::preview_state_copy_cleanup, managed::StateBackup, managed::StateBackupOptions,
     managed::StateCopyPolicy, operation::OperationDiagnostics, raw::RawMethod, raw::RawRequest,
-    raw::RequestEffect, sync::EventOptions, ApiKey, DeviceId, ManagedInstance, OperationOptions,
+    raw::RequestEffect, sync::EventStreamPolicy, ApiKey, DeviceId, ManagedInstance,
+    OperationOptions,
 };
 
 type TestResult<T = ()> = super::TestResult<T>;
@@ -119,7 +120,7 @@ async fn production_reliability_continuous() -> TestResult {
     }
     let exit = core
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(20),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(20)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
@@ -373,8 +374,14 @@ async fn active_work(
     }
     for _ in 0..2 {
         let (first, second) = tokio::try_join!(
-            core.client().subscribe_events(EventOptions::default()),
-            core.client().subscribe_events(EventOptions::default()),
+            core.client().sync().subscribe_events(
+                verysync_sidecar::sync::ManagementEventSource::default(),
+                EventStreamPolicy::default()
+            ),
+            core.client().sync().subscribe_events(
+                verysync_sidecar::sync::ManagementEventSource::default(),
+                EventStreamPolicy::default()
+            ),
         )?;
         first.close().await?;
         second.close().await?;
@@ -382,7 +389,11 @@ async fn active_work(
     let mut downloads = tokio::task::JoinSet::new();
     for ((&name, size), (pattern, hash)) in NAMES.iter().zip(SIZES).zip(fixtures) {
         let client = core.client().clone();
-        let remote = remote.clone().child(format!("stability-{name}.bin"))?;
+        let remote = remote
+            .clone()
+            .child(&verysync_sidecar::files::PathSegment::parse(&format!(
+                "stability-{name}.bin"
+            ))?)?;
         let output = root.join("staging").join(name);
         let pattern = pattern.clone();
         let expected = *hash;
@@ -400,10 +411,10 @@ async fn active_work(
             let result = client
                 .files().download_file_and_verify(
                     &remote,
-                    &output,
-                    VerifiedDownloadOptions::new(
-                        size.max(1),
-                        OperationOptions::new(budget).with_diagnostics(diagnostics.clone()),
+                    &verysync_sidecar::LocalAbsolutePath::parse(&output).unwrap(),
+                    VerifiedDownloadOptions::with_operation(
+                        verysync_sidecar::ByteLimit::new(size.max(1)).unwrap(),
+                        OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(budget).unwrap()).with_diagnostics(diagnostics.clone()),
                     )
                     .expected_sha256(expected),
                 )
@@ -417,7 +428,7 @@ async fn active_work(
                 != Some((size, expected))
             {
                 let error = report.error.as_ref().map(|error| {
-                    if let verysync_sidecar::Error::LocalIo { operation, source } = error {
+                    if let verysync_sidecar::Error::LocalIo { operation, source, .. } = error {
                         format!("{operation} ({:?}, code {:?})", source.kind(), source.raw_os_error())
                     } else {
                         error.to_string()
@@ -457,7 +468,7 @@ async fn active_work(
 async fn owned_key(core: &ManagedInstance) -> TestResult<ApiKey> {
     let response = core
         .client()
-        .raw_request(&RawRequest::new(
+        .raw_request(RawRequest::new(
             RawMethod::Get,
             ["rest", "config", "gui"],
             RequestEffect::ReadOnly,
@@ -489,29 +500,53 @@ async fn backup_round(
     let sentinel = state.join("isolated-backup-sentinel");
     fs::write(&sentinel, b"fixed production resource fixture")?;
     let exit = second
-        .shutdown(verysync_sidecar::OperationOptions::new(timeout))
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(timeout).unwrap(),
+        ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
     assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
     let backups = root.join("backups");
     let newest = backups.join(format!("round-{round:02}"));
     let saved = second
-        .backup_state(StateBackupOptions::new(&newest)?)
+        .backup_state(StateBackupOptions::new(
+            verysync_sidecar::LocalAbsolutePath::parse(&newest).unwrap(),
+        )?)
         .await?;
     let pin = saved.info().manifest_sha256;
-    let reopened = StateBackup::open(&newest, pin, timeout).await?;
+    let reopened = StateBackup::open(
+        verysync_sidecar::LocalAbsolutePath::parse(&newest).unwrap(),
+        pin,
+        verysync_sidecar::NonZeroTimeout::new(timeout).unwrap(),
+    )
+    .await?;
     let restore_path = root.join("witnesses").join(format!("round-{round:02}"));
-    let verified = reopened.verify_recovery(&restore_path, timeout).await?;
+    let verified = reopened
+        .verify_recovery(
+            verysync_sidecar::LocalAbsolutePath::parse(&restore_path).unwrap(),
+            verysync_sidecar::NonZeroTimeout::new(timeout).unwrap(),
+        )
+        .await?;
     assert_eq!(verified.device_id(), &id);
     assert_eq!(
         fs::read(verified.restored().join("isolated-backup-sentinel"))?,
         fs::read(sentinel)?
     );
     let mut policy = StateCopyPolicy::new();
-    policy.max_copies = Some(2);
-    let preview =
-        preview_state_copy_cleanup(&backups, policy, Some(&verified), 32, timeout).await?;
-    let cleaned = apply_state_copy_cleanup(preview, timeout).await?;
+    policy = policy.max_copies(2);
+    let preview = preview_state_copy_cleanup(
+        verysync_sidecar::LocalAbsolutePath::parse(&backups).unwrap(),
+        policy,
+        Some(&verified),
+        verysync_sidecar::managed::InventoryLimit::new(32)?,
+        verysync_sidecar::NonZeroTimeout::new(timeout).unwrap(),
+    )
+    .await?;
+    let cleaned = apply_state_copy_cleanup(
+        preview,
+        verysync_sidecar::NonZeroTimeout::new(timeout).unwrap(),
+    )
+    .await?;
     assert!(cleaned.error.is_none() && cleaned.preserved == 0);
     let mut retained = Vec::new();
     for entry in fs::read_dir(&backups)? {

@@ -94,7 +94,7 @@ async fn actual_native_temporary_cleanup_and_paths_preserve_other_data_and_resta
         .folders()
         .create(&CreateFolderOptions::new(
             id.clone(),
-            TargetPath::local(&data),
+            TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&data).unwrap()),
         ))
         .await?;
     let marker = data.join(".verysync");
@@ -170,7 +170,9 @@ async fn actual_native_temporary_cleanup_and_paths_preserve_other_data_and_resta
     owner
         .restart(
             None,
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?
         .transition

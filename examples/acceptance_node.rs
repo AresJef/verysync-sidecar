@@ -130,7 +130,8 @@ async fn main() -> Result {
     if !root.is_absolute() || root.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err("Use a new absolute test directory without parent path components.".into());
     }
-    let program = LocalProgram::new(program)?.expected_sha256(hash);
+    let program = LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(program)?)
+        .expected_sha256(hash);
     let builder = fs::DirBuilder::new();
     #[cfg(unix)]
     let mut builder = builder;
@@ -153,7 +154,14 @@ async fn main() -> Result {
     let listener = bind_loopback_excluding_default()?;
     let port = listener.local_addr()?.port();
     let endpoint = ManagementEndpoint::http(&format!("http://127.0.0.1:{port}"))?;
-    let options = ManagedOptions::new(program, root.join("state"), endpoint)?;
+    let options = ManagedOptions::new(
+        program,
+        verysync_sidecar::LocalAbsolutePath::parse(root.join("state"))?,
+        verysync_sidecar::managed::ManagedBindTarget::LoopbackHttp {
+            endpoint: verysync_sidecar::managed::LoopbackEndpoint::new(endpoint)?,
+            local_api: verysync_sidecar::managed::HttpLocalApiPolicy::Preserve,
+        },
+    )?;
     // The SDK authenticates the selected fresh identity after binding; a port
     // race is a startup failure, never permission to adopt another instance.
     drop(listener);
@@ -164,7 +172,7 @@ async fn main() -> Result {
     // Always request normal shutdown, including receipt/stdout/input failures.
     let exit = instance
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(30),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30))?,
         ))
         .await?
         .original?;

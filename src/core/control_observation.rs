@@ -18,6 +18,7 @@ use crate::{
 /// address. Resuming requires a connection to the same device, and reports
 /// uncertainty about updates missed since the saved position.
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct FolderObservationPosition {
     folder: FolderId,
     peer: Option<DeviceId>,
@@ -25,6 +26,36 @@ pub struct FolderObservationPosition {
 }
 
 impl FolderObservationPosition {
+    /// Bind a folder and optional peer to a standard management cursor.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the cursor is invalid or selects a source other than standard
+    /// management events. Returns `LimitExceeded` when input exceeds its size budget.
+    pub fn new(folder: FolderId, peer: Option<DeviceId>, cursor: EventCursor) -> Result<Self> {
+        crate::events::validate_cursor(&cursor).map_err(|error| {
+            crate::core::validation_at(
+                error,
+                crate::error::context!("FolderObservationPosition::new", Validate, Some("cursor")),
+            )
+        })?;
+        if cursor.source() != &crate::EventSource::Standard {
+            return Err(Error::InvalidInput {
+                reason: "folder observation requires standard events",
+                issue: crate::InputIssue::Incompatible,
+                context: crate::error::context!(
+                    "FolderObservationPosition::new",
+                    Validate,
+                    Some("cursor")
+                ),
+            });
+        }
+        Ok(Self {
+            folder,
+            peer,
+            cursor,
+        })
+    }
     /// The selected folder.
     pub fn folder_id(&self) -> &FolderId {
         &self.folder
@@ -41,15 +72,7 @@ impl FolderObservationPosition {
     }
 }
 
-impl fmt::Debug for FolderObservationPosition {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("FolderObservationPosition")
-            .field("selected_peer", &self.peer.is_some())
-            .field("last_id", &self.cursor.last_id)
-            .finish_non_exhaustive()
-    }
-}
+crate::internal::redact::private_debug!(FolderObservationPosition);
 
 /// The last successful native folder reads, taken in a finite observation window.
 ///
@@ -91,7 +114,7 @@ impl fmt::Debug for FolderObservationSnapshot {
             .field("has_peer_completion", &self.peer_completion.is_some())
             .field("started_at", &self.started_at)
             .field("observed_at", &self.observed_at)
-            .field("trigger_id", &self.trigger_cursor.last_id)
+            .field("trigger_id", &self.trigger_cursor.last_id())
             .field("engine_start_reported", &self.engine_started_at.is_some())
             .finish_non_exhaustive()
     }
@@ -118,6 +141,8 @@ pub struct FolderObservationUpdate {
     /// Whether a fresh folder snapshot was read.
     pub refresh: FolderObservationRefresh,
 }
+
+crate::internal::redact::private_debug!(FolderObservation);
 
 /// Caller-owned observation of one selected folder, with optional peer completion.
 ///
@@ -149,7 +174,13 @@ impl Client {
         };
         // A reopened consumer position can refer to an older engine. Associate
         // this initial snapshot with the fresh head without advancing the saved cursor.
-        let snapshot = read_folder_snapshot(self, &position, &head).await?;
+        let snapshot = match read_folder_snapshot(self, &position, &head).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                events.close().await?;
+                return Err(error);
+            }
+        };
         Ok(FolderObservation {
             client: self.clone(),
             events,
@@ -167,42 +198,47 @@ impl crate::folders::FoldersClient<'_> {
     /// while the reads are in flight. The event stream and the native snapshots
     /// cannot be read atomically. No file is opened or operation requested.
     /// To resume a saved observation, use [Self::resume_observation].
+    ///
+    /// # Errors
+    ///
+    /// Returns a request error if subscription or snapshot reads fail, or `StateChanged` if the
+    /// engine generation changes.
     pub async fn observe(
         self,
         folder: &FolderId,
         peer: Option<&DeviceId>,
-        events: EventOptions,
+        events: crate::EventStreamPolicy,
     ) -> Result<FolderObservation> {
-        reject_unscoped_cursor(&events)?;
-        self.0
-            .open_folder_observation(folder.clone(), peer.cloned(), events)
-            .await
+        crate::error::at_entry!("FoldersClient::observe", async move {
+            self.0
+                .open_folder_observation(folder.clone(), peer.cloned(), events.into_options())
+                .await
+        })
+        .await
     }
 
     /// Continue watching the folder and optional peer in a saved position.
     ///
     /// Pass an ordinary event policy without another resume cursor. The stream
     /// reports that continuity across the saved position is uncertain.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an incompatible cursor, a failed initial read or `StateChanged` if
+    /// the engine generation changes during the snapshot.
     pub async fn resume_observation(
         self,
         position: FolderObservationPosition,
-        events: EventOptions,
+        events: crate::EventStreamPolicy,
     ) -> Result<FolderObservation> {
-        reject_unscoped_cursor(&events)?;
-        let events = events.resume_from(position.cursor)?;
-        self.0
-            .open_folder_observation(position.folder, position.peer, events)
-            .await
+        crate::error::at_entry!("FoldersClient::resume_observation", async move {
+            let events = events.into_options().resume_from(position.cursor)?;
+            self.0
+                .open_folder_observation(position.folder, position.peer, events)
+                .await
+        })
+        .await
     }
-}
-
-fn reject_unscoped_cursor(events: &EventOptions) -> Result<()> {
-    if events.has_resume_cursor() {
-        return Err(Error::InvalidConfiguration {
-            reason: "folder observation requires a folder observation position to resume",
-        });
-    }
-    Ok(())
 }
 
 impl FolderObservation {
@@ -234,56 +270,79 @@ impl FolderObservation {
     /// wait preserves its pending item and leaves the subscription open.
     /// A failed snapshot read still delivers its event or gap and leaves the
     /// last successful snapshot intact. Closing ends all subsequent polls.
+    ///
+    /// # Errors
+    ///
+    /// Propagates terminal stream errors. A gap is an update and a failed refresh remains in the
+    /// update's `refresh` result.
     pub async fn next(&mut self) -> Option<Result<FolderObservationUpdate>> {
-        if self.pending.is_none() {
-            self.pending = match self.events.next().await? {
-                Ok(item) => Some(item),
-                Err(error) => return Some(Err(error)),
-            };
-        }
-
-        let pending = self.pending.as_ref().expect("a received update is pending");
-        let cursor = self.events.cursor();
-        let refresh = triggers_refresh(pending, |id| id == self.position.folder.as_str());
-        let refresh = if refresh {
-            match read_folder_snapshot(&self.client, &self.position, cursor).await {
-                Ok(snapshot) => {
-                    self.snapshot = snapshot;
-                    FolderObservationRefresh::Read
-                }
-                Err(error) => FolderObservationRefresh::Failed(error),
+        crate::error::at_entry!("FolderObservation::next", async move {
+            if self.pending.is_none() {
+                self.pending = match self.events.next().await? {
+                    Ok(item) => Some(item),
+                    Err(error) => return Some(Err(error)),
+                };
             }
-        } else {
-            FolderObservationRefresh::NotNeeded
-        };
 
-        let item = self
-            .pending
-            .take()
-            .expect("the completed update is pending");
-        if let EventStreamItem::Gap(gap) = &item {
-            self.last_gap = Some(gap.reason);
-        }
-        self.position.cursor = cursor.clone();
-        Some(Ok(FolderObservationUpdate { item, refresh }))
+            let pending = self.pending.as_ref().expect("a received update is pending");
+            let cursor = self.events.cursor();
+            let refresh = triggers_refresh(pending, |id| id == self.position.folder.as_str());
+            let refresh = if refresh {
+                match read_folder_snapshot(&self.client, &self.position, cursor).await {
+                    Ok(snapshot) => {
+                        self.snapshot = snapshot;
+                        FolderObservationRefresh::Read
+                    }
+                    Err(error) => FolderObservationRefresh::Failed(error),
+                }
+            } else {
+                FolderObservationRefresh::NotNeeded
+            };
+
+            let item = self
+                .pending
+                .take()
+                .expect("the completed update is pending");
+            if let EventStreamItem::Gap(gap) = &item {
+                self.last_gap = Some(gap.reason);
+            }
+            self.position.cursor = cursor.clone();
+            Some(Ok(FolderObservationUpdate { item, refresh }))
+        })
+        .await
     }
 
     /// Wait up to a caller-selected duration without consuming undelivered updates.
     ///
     /// A timeout ends this wait only. Call [Self::close] to stop reading.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Timeout` if no update arrives in time. Stream failures propagate as errors.
+    /// Inspect each update for a failed snapshot refresh.
     pub async fn next_within(
         &mut self,
-        limit: Duration,
+        limit: crate::NonZeroTimeout,
     ) -> Result<Option<FolderObservationUpdate>> {
-        tokio::time::timeout(limit, self.next())
-            .await
-            .map_err(|_| Error::Timeout {
-                operation: "wait for a folder observation update",
-            })?
-            .transpose()
+        crate::error::at_entry!("FolderObservation::next_within", async move {
+            tokio::time::timeout(limit.as_duration(), self.next())
+                .await
+                .map_err(|_| Error::Timeout {
+                    operation: "wait for a folder observation update",
+                    source: None,
+                    context: crate::error::context!("FolderObservation::next_within", Receive),
+                })?
+                .transpose()
+        })
+        .await
     }
 
     /// Stop and await cancellation of this subscription's read task.
+    ///
+    /// # Errors
+    ///
+    /// Returns `TaskFailed` if the background task cannot be joined normally. Closing the reader
+    /// does not stop the engine.
     pub async fn close(self) -> Result<()> {
         self.events.close().await
     }
@@ -296,8 +355,11 @@ async fn read_folder_snapshot(
 ) -> Result<FolderObservationSnapshot> {
     let started_at = SystemTime::now();
     let before = client.system_status().await?;
-    if before.start_time != cursor.engine_started_at {
-        return Err(Error::EventGenerationChanged);
+    if before.start_time.as_deref() != cursor.engine_started_at() {
+        return Err(Error::StateChanged {
+            kind: crate::ChangeKind::Generation,
+            context: crate::error::context!("FolderObservation::close", Observe),
+        });
     }
     let status = client.folders().status(&position.folder).await?;
     let peer_completion = match &position.peer {
@@ -310,7 +372,10 @@ async fn read_folder_snapshot(
     };
     let after = client.system_status().await?;
     if before.start_time != after.start_time {
-        return Err(Error::EventGenerationChanged);
+        return Err(Error::StateChanged {
+            kind: crate::ChangeKind::Generation,
+            context: crate::error::context!("FolderObservation::close", Observe),
+        });
     }
     Ok(FolderObservationSnapshot {
         status,

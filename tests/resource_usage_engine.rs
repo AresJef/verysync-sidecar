@@ -74,17 +74,19 @@ async fn explicit_native_resource_workload() -> TestResult {
     }
     let warm = profile.join("resource-warm.bin");
     let (_, warm_hash) = resource_faults::write_pattern(&warm, 8192)?;
-    let limits = ResourceTransferOptions {
-        max_bytes: bytes.max(8192),
-        deadline: Duration::from_secs(30),
-    };
+    let limits = ResourceTransferOptions::new(
+        verysync_sidecar::ByteLimit::new(bytes.max(8192)).unwrap(),
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
+    );
     let warm_output = root.join("warm-output.bin");
     let receipt = core
         .client()
         .files()
         .download_resource(
-            &remote.clone().child("resource-warm.bin")?,
-            &warm_output,
+            &remote.clone().child(
+                &verysync_sidecar::files::PathSegment::parse("resource-warm.bin").unwrap(),
+            )?,
+            &verysync_sidecar::LocalAbsolutePath::parse(&warm_output).unwrap(),
             None,
             &limits,
         )
@@ -123,7 +125,14 @@ async fn explicit_native_resource_workload() -> TestResult {
                     let receipt = core
                         .client()
                         .files()
-                        .download_resource(&remote.clone().child(name)?, &output, None, &limits)
+                        .download_resource(
+                            &remote.clone().child(
+                                &verysync_sidecar::files::PathSegment::parse(name).unwrap(),
+                            )?,
+                            &verysync_sidecar::LocalAbsolutePath::parse(&output).unwrap(),
+                            None,
+                            &limits,
+                        )
                         .await?;
                     assert_eq!((receipt.bytes, receipt.sha256), (bytes, *hash));
                     assert_eq!(std::fs::metadata(&output)?.len(), bytes);

@@ -19,7 +19,9 @@ async fn upgrade_metadata_requires_flags_and_redacts_unknown_values() -> TestRes
     assert!(matches!(
         client
             .upgrades()
-            .query_provider_once(std::time::Duration::from_secs(30))
+            .query_provider_once(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap()
+            )
             .await
             .and_then(|report| report.result),
         Err(Error::InvalidResponse { .. })
@@ -27,14 +29,18 @@ async fn upgrade_metadata_requires_flags_and_redacts_unknown_values() -> TestRes
     assert!(matches!(
         client
             .upgrades()
-            .query_provider_once(std::time::Duration::from_secs(30))
+            .query_provider_once(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap()
+            )
             .await
             .and_then(|report| report.result),
         Err(Error::InvalidResponse { .. })
     ));
     let result = client
         .upgrades()
-        .query_provider_once(std::time::Duration::from_secs(30))
+        .query_provider_once(
+            verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+        )
         .await
         .and_then(|report| report.result)?;
     assert_eq!(result.extra["private"], KEY);
@@ -57,21 +63,36 @@ async fn kernel_upgrade_unknown_ack_is_not_retried_and_fixed_ack_is_recognized()
         identity(),
         Reply::json(serde_json::json!({"ok":KEY})),
         identity(),
+        Reply::json(serde_json::json!(["restarting"])),
+        identity(),
         Reply::json(serde_json::json!({"ok":"restarting"})),
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
-    let error = client
-        .upgrades()
-        .request_provider_upgrade(std::time::Duration::from_secs(30))
-        .await
-        .and_then(|report| report.result)
-        .unwrap_err();
-    assert!(matches!(error, Error::MutationOutcomeUnknown { .. }));
-    assert!(!format!("{error:?} {error}").contains(KEY));
+    for _ in 0..2 {
+        let error = client
+            .upgrades()
+            .request_provider_upgrade(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            )
+            .await
+            .and_then(|report| report.result)
+            .unwrap_err();
+        assert!(matches!(error, Error::MutationOutcomeUnknown { .. }));
+        assert!(matches!(
+            error.operation_cause(),
+            Error::InvalidResponse {
+                issue: verysync_sidecar::operation::ResponseIssue::Decode,
+                ..
+            }
+        ));
+        assert!(!format!("{error:?} {error}").contains(KEY));
+    }
     client
         .upgrades()
-        .request_provider_upgrade(std::time::Duration::from_secs(30))
+        .request_provider_upgrade(
+            verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+        )
         .await
         .and_then(|report| report.result)?;
     let requests = server.finish().await?;
@@ -80,7 +101,7 @@ async fn kernel_upgrade_unknown_ack_is_not_retried_and_fixed_ack_is_recognized()
             .iter()
             .filter(|r| r.starts_with("POST /prefix/rest/system/upgrade "))
             .count(),
-        2
+        3
     );
     Ok(())
 }
@@ -101,22 +122,18 @@ async fn invalid_fixed_archive_is_rejected_before_any_modifying_or_identity_requ
     assert!(matches!(
         client
             .upgrades()
-            .upload_archive(&path, &asset, std::time::Duration::from_secs(30))
-            .await
-            .and_then(|report| report.result),
-        Err(Error::ProgramRejected { .. })
-    ));
-    assert!(matches!(
-        client
-            .upgrades()
             .upload_archive(
-                "relative-archive",
+                verysync_sidecar::LocalAbsolutePath::parse(&path).unwrap(),
                 &asset,
-                std::time::Duration::from_secs(30)
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap()
             )
             .await
             .and_then(|report| report.result),
-        Err(Error::InvalidPath { .. })
+        Err(Error::InvalidArtifact { .. })
+    ));
+    assert!(matches!(
+        verysync_sidecar::LocalAbsolutePath::parse("relative-archive"),
+        Err(Error::InvalidInput { .. })
     ));
     assert_eq!(server.finish().await?.len(), 2);
     Ok(())

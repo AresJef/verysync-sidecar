@@ -1,5 +1,5 @@
 //! Official VerySync accounts, separate from local GUI authentication.
-use crate::{Error, ManagementWriteEvidence, OperationCompletion, ResponseDiagnostic, Result};
+use crate::{Error, ManagementWriteEvidence, OperationCompletion, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
 
@@ -15,19 +15,53 @@ impl OfficialAccountCredentials {
     /// Preserve a nonblank username of at most 1024 bytes and a nonempty password
     /// of at most 4096 bytes. Usernames cannot contain controls; passwords cannot
     /// contain NUL. No trimming, hashing, login, registration or consent occurs.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the supplied account credentials are empty or malformed. Returns
+    /// `LimitExceeded` when input exceeds its size budget.
     pub fn new(username: impl Into<String>, password: impl Into<String>) -> Result<Self> {
         let (username, password) = (username.into(), password.into());
-        if username.is_empty()
-            || username.len() > 1024
-            || username.chars().all(char::is_whitespace)
-            || username.chars().any(char::is_control)
-            || password.is_empty()
-            || password.len() > 4096
-            || password.contains('\0')
-        {
-            return Err(Error::InvalidConfiguration {
-                reason: "official account credentials exceed the documented input bounds",
-            });
+        for (value, limit, invalid, context) in [
+            (
+                &username,
+                1024,
+                username.trim().is_empty() || username.chars().any(char::is_control),
+                crate::error::context!(
+                    "OfficialAccountCredentials::new",
+                    Validate,
+                    Some("username")
+                ),
+            ),
+            (
+                &password,
+                4096,
+                password.is_empty() || password.contains('\0'),
+                crate::error::context!(
+                    "OfficialAccountCredentials::new",
+                    Validate,
+                    Some("password")
+                ),
+            ),
+        ] {
+            if value.len() > limit {
+                return Err(Error::LimitExceeded {
+                    resource: crate::LimitResource::CredentialBytes,
+                    limit,
+                    context,
+                });
+            }
+            if invalid {
+                return Err(Error::InvalidInput {
+                    reason: "official account credentials are blank or contain invalid controls",
+                    issue: if value.is_empty() {
+                        crate::InputIssue::Missing
+                    } else {
+                        crate::InputIssue::Format
+                    },
+                    context,
+                });
+            }
         }
         Ok(Self { username, password })
     }
@@ -53,28 +87,33 @@ pub enum OfficialAccountState {
 
 /// A fresh identity-checked account object reported by the native core.
 /// Personal identifiers and unmodeled session values require explicit access.
-#[derive(Clone, Deserialize)]
-#[serde(try_from = "BTreeMap<String, serde_json::Value>")]
+#[derive(Clone)]
 pub struct OfficialAccountStatus {
     user_id: Option<i64>,
     extra: BTreeMap<String, serde_json::Value>,
 }
 impl TryFrom<BTreeMap<String, serde_json::Value>> for OfficialAccountStatus {
-    type Error = &'static str;
+    type Error = crate::Error;
     fn try_from(
         mut value: BTreeMap<String, serde_json::Value>,
     ) -> std::result::Result<Self, Self::Error> {
+        let invalid = || crate::Error::InvalidInput {
+            issue: crate::InputIssue::Format,
+            reason: "VerySync did not provide a valid numeric account ID.",
+            context: crate::error::context!(
+                "OfficialAccountStatus::try_from",
+                Validate,
+                Some("value")
+            ),
+        };
         let user_id = match value.remove("uid") {
             None => None,
             Some(serde_json::Value::Null) => {
                 value.insert("uid".to_owned(), serde_json::Value::Null);
                 None
             }
-            Some(serde_json::Value::Number(n)) => Some(
-                n.as_i64()
-                    .ok_or("VerySync did not provide a valid numeric account ID.")?,
-            ),
-            Some(_) => return Err("VerySync did not provide a valid numeric account ID."),
+            Some(serde_json::Value::Number(n)) => Some(n.as_i64().ok_or_else(invalid)?),
+            Some(_) => return Err(invalid()),
         };
         Ok(Self {
             user_id,
@@ -120,7 +159,7 @@ pub struct OfficialAccountChange {
     /// Whether readback reports LoggedIn for login or LoggedOut for logout.
     pub expected_state_matches: bool,
     /// Bounded private native response bytes, omitted by ordinary formatting.
-    pub acknowledgement: ResponseDiagnostic,
+    pub acknowledgement: crate::ResponseReceipt,
 }
 
 /// The result of changing the account reported by the selected VerySync device.
@@ -154,7 +193,7 @@ pub struct OfficialAccountWorkflowReport {
     /// Dispatch and response facts about the one optional native request.
     pub write: ManagementWriteEvidence,
     /// Preflight failure, complete acknowledgement or original dispatch error.
-    pub original: Option<Result<ResponseDiagnostic>>,
+    pub original: Option<Result<crate::ResponseReceipt>>,
     /// Device account snapshot before any request.
     pub before: Option<OfficialAccountStatus>,
     /// Authenticated account readback after the request, if available.
@@ -213,5 +252,71 @@ impl fmt::Display for OfficialAccountWorkflowReport {
             }
         }
         Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct WireOfficialAccountStatus(BTreeMap<String, serde_json::Value>);
+impl<'de> Deserialize<'de> for OfficialAccountStatus {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let wire = WireOfficialAccountStatus::deserialize(deserializer)?;
+        Self::try_from(wire.0).map_err(serde::de::Error::custom)
+    }
+}
+impl OfficialAccountStatus {
+    /// Parse an object returned by the engine.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the supplied status document cannot be decoded.
+    pub fn parse_status(text: &str) -> crate::Result<Self> {
+        serde_json::from_str(text).map_err(|_| crate::Error::InvalidInput {
+            reason: "invalid native status object",
+            issue: crate::InputIssue::Format,
+            context: crate::error::context!(
+                "OfficialAccountStatus::parse_status",
+                Validate,
+                Some("text")
+            ),
+        })
+    }
+}
+#[test]
+fn status_parser_requires_an_object() {
+    assert!(OfficialAccountStatus::parse_status("{}").is_ok());
+    for (error, entry) in [
+        (
+            OfficialAccountStatus::parse_status("[]").unwrap_err(),
+            "OfficialAccountStatus::parse_status",
+        ),
+        (
+            "[]".parse::<OfficialAccountStatus>().unwrap_err(),
+            "OfficialAccountStatus::from_str",
+        ),
+    ] {
+        assert!(matches!(
+            error,
+            crate::Error::InvalidInput {
+                issue: crate::InputIssue::Format,
+                ..
+            }
+        ));
+        assert_eq!(error.location().entry(), entry);
+        assert_eq!(error.location().parameter(), Some("text"));
+    }
+}
+
+impl std::str::FromStr for OfficialAccountStatus {
+    type Err = crate::Error;
+    fn from_str(text: &str) -> crate::Result<Self> {
+        Self::parse_status(text).map_err(|error| {
+            crate::core::validation_at(
+                error,
+                crate::error::context!("OfficialAccountStatus::from_str", Validate, Some("text")),
+            )
+        })
     }
 }

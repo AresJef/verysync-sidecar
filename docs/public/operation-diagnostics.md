@@ -5,11 +5,10 @@ stopped. The capture stays in memory. It does not add requests, start a
 program or write a log file.
 
 ```rust
-use std::time::Duration;
 use verysync_sidecar::{operation::OperationDiagnostics, OperationOptions};
 
 let trace = OperationDiagnostics::new();
-let options = OperationOptions::new(Duration::from_secs(15))
+let options = OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(15)?)
     .with_diagnostics(trace.clone());
 // Pass options to the operation that needs diagnosis.
 let snapshot = trace.snapshot();

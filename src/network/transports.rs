@@ -83,8 +83,8 @@ impl TransportPatch {
         self
     }
     /// Select a nonzero UDP port independently of listener and management ports.
-    pub fn udp_port(mut self, port: u16) -> Self {
-        self.udp_port = Some(port);
+    pub fn udp_port(mut self, port: crate::NonZeroPort) -> Self {
+        self.udp_port = Some(port.get());
         self
     }
     /// Explicitly enable or disable NAT mapping.
@@ -108,8 +108,13 @@ impl TransportPatch {
         self
     }
     /// Replace relay addresses without enabling relay client transport.
-    pub fn relay_addresses(mut self, values: Vec<String>) -> Self {
-        self.custom_relay_addresses = Some(values);
+    pub fn relay_addresses(mut self, values: Vec<crate::network::RelayUrl>) -> Self {
+        self.custom_relay_addresses = Some(
+            values
+                .into_iter()
+                .map(|url| url.as_str().to_owned())
+                .collect(),
+        );
         self
     }
     /// Select the NAT lease duration in whole minutes.
@@ -127,26 +132,12 @@ impl TransportPatch {
         self.nat_timeout_seconds = Some(value);
         self
     }
-    pub(crate) fn validate(&self) -> Result<()> {
-        if self.tracker_enabled.is_none()
-            && self.udp_enabled.is_none()
-            && self.udp_port.is_none()
-            && self.nat_enabled.is_none()
-            && self.relays_enabled.is_none()
-            && self.tcp_punch_enabled.is_none()
-            && self.stun_servers.is_none()
-            && self.custom_relay_addresses.is_none()
-            && self.nat_lease_minutes.is_none()
-            && self.nat_renewal_minutes.is_none()
-            && self.nat_timeout_seconds.is_none()
-        {
-            return Err(Error::InvalidConfiguration {
+    pub(super) fn validate_fields(&self) -> Result<()> {
+        if self.is_empty() {
+            return Err(Error::InvalidInput {
                 reason: "transport patch must contain at least one field",
-            });
-        }
-        if self.udp_port == Some(0) {
-            return Err(Error::InvalidConfiguration {
-                reason: "UDP port must be nonzero",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!("TransportPatch::validate", Validate),
             });
         }
         for value in self
@@ -156,8 +147,10 @@ impl TransportPatch {
             .flatten()
         {
             if value.is_empty() || value.chars().any(char::is_control) {
-                return Err(Error::InvalidConfiguration {
+                return Err(Error::InvalidInput {
                     reason: "transport addresses must be nonempty without controls",
+                    issue: crate::InputIssue::Missing,
+                    context: crate::error::context!("TransportPatch::validate", Validate),
                 });
             }
         }
@@ -209,5 +202,51 @@ impl fmt::Debug for TransportStatus {
         f.debug_struct("TransportStatus")
             .field("tracker", &self.tracker)
             .finish_non_exhaustive()
+    }
+}
+
+impl TransportPatch {
+    /// Count selected wire fields, including explicit clears.
+    pub fn selected_field_count(&self) -> usize {
+        usize::from(self.tracker_enabled.is_some())
+            + usize::from(self.udp_enabled.is_some())
+            + usize::from(self.udp_port.is_some())
+            + usize::from(self.nat_enabled.is_some())
+            + usize::from(self.relays_enabled.is_some())
+            + usize::from(self.tcp_punch_enabled.is_some())
+            + usize::from(self.stun_servers.is_some())
+            + usize::from(self.custom_relay_addresses.is_some())
+            + usize::from(self.nat_lease_minutes.is_some())
+            + usize::from(self.nat_renewal_minutes.is_some())
+            + usize::from(self.nat_timeout_seconds.is_some())
+    }
+    /// Whether no fields were selected.
+    pub fn is_empty(&self) -> bool {
+        self.selected_field_count() == 0
+    }
+    /// Explicitly clear the selected setting.
+    pub fn clear_stun_servers(self) -> Self {
+        self.stun_servers(Vec::new())
+    }
+    /// Explicitly clear the selected setting.
+    pub fn clear_relay_addresses(self) -> Self {
+        self.relay_addresses(Vec::new())
+    }
+    /// Validate all selected fields before submission.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for an invalid field selection or incompatible values.
+    pub fn validate(&self) -> crate::Result<()> {
+        self.validate_submission().map_err(|error| {
+            crate::core::validation_at(
+                error,
+                crate::error::context!("TransportPatch::validate", Validate),
+            )
+        })
+    }
+    fn validate_submission(&self) -> crate::Result<()> {
+        crate::admin::preferences::validate_patch(self)?;
+        self.validate_fields()
     }
 }

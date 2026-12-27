@@ -14,13 +14,13 @@ const CUT: usize = 1536 * 1024;
 const TOTAL: usize = 2 * CUT;
 
 fn budget() -> OperationOptions {
-    OperationOptions::new(Duration::from_secs(15))
+    OperationOptions::new(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap())
 }
 
 fn item() -> TestResult<ResourcePath> {
     Ok(
         ResourcePath::root(ResourceVolumeId::parse("test-volume")?, PathStyle::Unix)
-            .child("item")?,
+            .child(&verysync_sidecar::files::PathSegment::parse("item").unwrap())?,
     )
 }
 
@@ -58,8 +58,11 @@ async fn prepare(output: &Path, data: &[u8]) -> TestResult<DownloadCheckpoint> {
         .files()
         .prepare_resumable_download(
             &item()?,
-            output,
-            VerifiedDownloadOptions::new(TOTAL as u64, budget()),
+            &verysync_sidecar::LocalAbsolutePath::parse(output).unwrap(),
+            verysync_sidecar::files::ResumableDownloadOptions::with_operation(
+                verysync_sidecar::ByteLimit::new(TOTAL as u64).unwrap(),
+                budget(),
+            ),
         )
         .await?;
     assert!(server.wire.snapshot().bodies.is_empty());
@@ -86,7 +89,12 @@ async fn resume(
     let client = Client::connect(server.options()?).await?;
     client
         .files()
-        .download_from_checkpoint(&item().unwrap(), output, receipt, options)
+        .download_from_checkpoint(
+            &item().unwrap(),
+            &verysync_sidecar::LocalAbsolutePath::parse(output).unwrap(),
+            receipt,
+            options,
+        )
         .await
 }
 
@@ -126,7 +134,7 @@ async fn complete_suffix(root: &Path, receipt: &DownloadCheckpoint) -> TestResul
     let bytes = data();
     assert!(!output.try_exists()?);
     assert_eq!(
-        fs::read(staged_file(root, &one_entry(root)?.id))?,
+        fs::read(staged_file(root, &one_entry(root).await?.id))?,
         bytes[..CUT]
     );
     let mut replies = attempt(&bytes);
@@ -142,7 +150,13 @@ async fn complete_suffix(root: &Path, receipt: &DownloadCheckpoint) -> TestResul
     assert!(report.completed.is_some() && report.cleanup_error.is_none());
     check_range(server, CUT, TOTAL, TOTAL - CUT).await?;
     assert_eq!(fs::read(output)?, bytes);
-    assert!(inspect_download_staging(root)?.is_empty());
+    assert!(inspect_download_staging(
+        verysync_sidecar::LocalAbsolutePath::parse(root).unwrap(),
+        Default::default()
+    )
+    .await?
+    .entries
+    .is_empty());
     Ok(())
 }
 
@@ -192,7 +206,7 @@ async fn source_drift_preserves_the_prefix_and_replacement_is_rechecked() -> Tes
     save_prefix(root.path()).await?;
     let output = root.path().join("output");
     let receipt = DownloadCheckpoint::from_bytes(&fs::read(root.path().join("ticket"))?)?;
-    let part = staged_file(root.path(), &one_entry(root.path())?.id);
+    let part = staged_file(root.path(), &one_entry(root.path()).await?.id);
     let original = data();
     let mut replacement = original.clone();
     replacement[CUT..].fill(9);
@@ -216,7 +230,7 @@ async fn source_drift_preserves_the_prefix_and_replacement_is_rechecked() -> Tes
         .await?;
         assert!(matches!(
             resume(&server, &output, &receipt, budget()).await,
-            Err(Error::DownloadSourceChanged { staging_id, data_requests: 0 }) if staging_id == receipt.staging_id()
+            Err(Error::DownloadSourceChanged { staging_id, data_requests: 0, .. }) if staging_id == receipt.staging_id()
         ));
         assert!(server.wire.snapshot().bodies.is_empty());
         assert_eq!(server.finish().await?.len(), 5);
@@ -234,13 +248,17 @@ async fn source_drift_preserves_the_prefix_and_replacement_is_rechecked() -> Tes
     let server = ScriptedServer::start(replies).await?;
     assert!(matches!(
         resume(&server, &output, &receipt, budget()).await,
-        Err(Error::DownloadSourceChanged { staging_id, data_requests: 1 }) if staging_id == receipt.staging_id()
+        Err(Error::DownloadSourceChanged { staging_id, data_requests: 1, .. }) if staging_id == receipt.staging_id()
     ));
     check_range(server, CUT, TOTAL, TOTAL - CUT).await?;
     assert_eq!(fs::read(part)?, replacement);
     assert!(!output.try_exists()?);
     assert_eq!(
-        discard_download_checkpoint(&output, &receipt)?,
+        discard_download_checkpoint(
+            verysync_sidecar::LocalAbsolutePath::parse(&output).unwrap(),
+            &receipt
+        )
+        .await?,
         DownloadStagingReclaim::Reclaimed
     );
     Ok(())
@@ -276,14 +294,18 @@ async fn invalid_intervals_and_framing_never_publish() -> TestResult {
             .await
             .unwrap_err();
         match status {
-            416 => assert!(matches!(error,Error::Http{response} if response.status()==416)),
+            416 => assert!(matches!(error,Error::Http { response, .. } if response.status()==416)),
             _ if payload == "abc" => assert!(matches!(error, Error::Transport { .. })),
-            _ => assert!(matches!(error, Error::ResourceTransferRejected { .. })),
+            _ => assert!(matches!(error, Error::PreconditionFailed { .. })),
         }
         check_range(server, 0, bytes.len(), payload.len()).await?;
         assert!(!output.try_exists()?);
         assert_eq!(
-            discard_download_checkpoint(&output, &receipt)?,
+            discard_download_checkpoint(
+                verysync_sidecar::LocalAbsolutePath::parse(&output).unwrap(),
+                &receipt
+            )
+            .await?,
             DownloadStagingReclaim::Reclaimed
         );
     }
@@ -307,7 +329,13 @@ async fn empty_file_publishes_without_a_body_and_rejects_a_different_destination
     assert_eq!(report.data_requests, 0);
     assert_eq!(server.finish().await?.len(), 5);
     assert_eq!(fs::metadata(output)?.len(), 0);
-    assert!(inspect_download_staging(root.path())?.is_empty());
+    assert!(inspect_download_staging(
+        verysync_sidecar::LocalAbsolutePath::parse(root.path()).unwrap(),
+        Default::default()
+    )
+    .await?
+    .entries
+    .is_empty());
     Ok(())
 }
 
@@ -324,7 +352,10 @@ async fn interrupt(
     let gate = (replies.len(), ready, wait);
     let server = ScriptedServer::with_controls(replies, None, Some(gate)).await?;
     let (stop, signal) = tokio::sync::watch::channel(false);
-    let options = OperationOptions::new(Duration::from_secs(3)).cancel_wait_on(signal);
+    let options = OperationOptions::new(
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap(),
+    )
+    .cancel_wait_on(signal);
     let error = {
         let download = resume(&server, output, receipt, options);
         tokio::pin!(download);
@@ -349,10 +380,7 @@ async fn interrupt(
 
 fn assert_interruption(error: Error, cancel: bool) {
     if cancel {
-        assert!(
-            matches!(error, Error::OperationWaitCancelled { .. }),
-            "{error:?}"
-        );
+        assert!(matches!(error, Error::Cancelled { .. }), "{error:?}");
     } else {
         assert!(matches!(error, Error::Timeout { .. }), "{error:?}");
     }
@@ -412,7 +440,7 @@ async fn pending_publication_never_relinks_and_interruption_preserves_uncertaint
         let root = tempfile::tempdir()?;
         let output = root.path().join("output");
         let receipt = prepare(&output, &[]).await?;
-        let part = staged_file(root.path(), &one_entry(root.path())?.id);
+        let part = staged_file(root.path(), &one_entry(root.path()).await?.id);
         super::checkpoint_disk::mark_publication_pending(&part)?;
         let inode = fs::metadata(&part)?.ino();
         match target {
@@ -438,7 +466,13 @@ async fn pending_publication_never_relinks_and_interruption_preserves_uncertaint
             assert!(report.completed.is_some() && report.cleanup_error.is_none());
             assert_eq!(fs::metadata(&output)?.ino(), inode);
             assert_eq!(fs::metadata(&output)?.nlink(), 1);
-            assert!(inspect_download_staging(root.path())?.is_empty());
+            assert!(inspect_download_staging(
+                verysync_sidecar::LocalAbsolutePath::parse(root.path()).unwrap(),
+                Default::default()
+            )
+            .await?
+            .entries
+            .is_empty());
         } else {
             assert!(matches!(result, Err(Error::MutationOutcomeUnknown { .. })));
             assert_eq!(fs::metadata(&part)?.nlink(), 2);
@@ -459,21 +493,27 @@ async fn checkpoint_options_and_output_leaf_are_checked_before_io() -> TestResul
     let server =
         ScriptedServer::watch_for_extra_requests(vec![linux_version(), identity()], exited).await?;
     let client = Client::connect(server.options()?).await?;
-    let output = root.path().join("output");
-    let options = || VerifiedDownloadOptions::new(10, budget());
+    let _output = root.path().join("output");
+    let options = || {
+        verysync_sidecar::files::ResumableDownloadOptions::with_operation(
+            verysync_sidecar::ByteLimit::new(10).unwrap(),
+            budget(),
+        )
+    };
     assert!(matches!(
-        client
-            .files()
-            .prepare_resumable_download(&item()?, &output, options().resume_once())
-            .await,
-        Err(Error::InvalidConfiguration { .. })
+        verysync_sidecar::ByteLimit::new(0),
+        Err(Error::InvalidInput { .. })
     ));
     assert!(matches!(
         client
             .files()
-            .prepare_resumable_download(&item()?, &output.join("."), options())
+            .prepare_resumable_download(
+                &item()?,
+                &verysync_sidecar::LocalAbsolutePath::parse(root.path().join("output/"))?,
+                options()
+            )
             .await,
-        Err(Error::DownloadCheckpointRejected { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert_eq!(fs::read_dir(root.path())?.count(), 0);
     done.send(()).map_err(|_| "unexpected request")?;
@@ -507,19 +547,27 @@ async fn reused_connection_rejects_engine_drift_before_metadata() -> TestResult 
             .files()
             .prepare_resumable_download(
                 &item()?,
-                &root.path().join("other"),
-                VerifiedDownloadOptions::new(10, budget()),
+                &verysync_sidecar::LocalAbsolutePath::parse(root.path().join("other")).unwrap(),
+                verysync_sidecar::files::ResumableDownloadOptions::with_operation(
+                    verysync_sidecar::ByteLimit::new(10).unwrap(),
+                    budget(),
+                ),
             )
             .await
             .unwrap_err();
         let reopen = client
             .files()
-            .download_from_checkpoint(&item()?, &output, &receipt, budget())
+            .download_from_checkpoint(
+                &item()?,
+                &verysync_sidecar::LocalAbsolutePath::parse(&output).unwrap(),
+                &receipt,
+                budget(),
+            )
             .await
             .unwrap_err();
         for error in [preparation, reopen] {
             if changed_os {
-                assert!(matches!(error, Error::InvalidConfiguration { .. }));
+                assert!(matches!(error, Error::StateChanged { .. }));
             } else {
                 assert!(matches!(error, Error::IncompatibleVersion { .. }));
             }
@@ -536,7 +584,7 @@ async fn reused_connection_rejects_engine_drift_before_metadata() -> TestResult 
                 .count(),
             3
         );
-        assert_eq!(one_entry(root.path())?.id, receipt.staging_id());
+        assert_eq!(one_entry(root.path()).await?.id, receipt.staging_id());
     }
     Ok(())
 }
@@ -546,6 +594,9 @@ async fn verified_intervals_reject_encoded_bytes_before_writing() -> TestResult 
     let bytes = b"abcdef";
     for encoding in [
         "gzip",
+        "deflate",
+        "br",
+        "zstd",
         "gzip, identity",
         "identity\r\nContent-Encoding: identity",
         "idéntity",
@@ -582,14 +633,23 @@ async fn verified_intervals_reject_encoded_bytes_before_writing() -> TestResult 
                     .files()
                     .download_file_and_verify(
                         &item()?,
-                        &output,
-                        VerifiedDownloadOptions::new(10, budget()),
+                        &verysync_sidecar::LocalAbsolutePath::parse(&output).unwrap(),
+                        VerifiedDownloadOptions::with_operation(
+                            verysync_sidecar::ByteLimit::new(10).unwrap(),
+                            budget(),
+                        ),
                     )
                     .await?;
                 assert_eq!(report.staged_bytes, 0);
                 report.error.ok_or("encoded full response accepted")?
             };
-            assert!(matches!(error, Error::ResourceTransferRejected { .. }));
+            assert!(matches!(
+                error,
+                Error::SafetyRejected {
+                    rule: verysync_sidecar::operation::SafetyRule::TransparentDecoding,
+                    ..
+                }
+            ));
             let requests = server.finish().await?;
             assert!(requests
                 .last()
@@ -598,7 +658,7 @@ async fn verified_intervals_reject_encoded_bytes_before_writing() -> TestResult 
                 .lines()
                 .any(|line| line == "accept-encoding: identity"));
             assert_eq!(
-                fs::metadata(staged_file(root.path(), &one_entry(root.path())?.id))?.len(),
+                fs::metadata(staged_file(root.path(), &one_entry(root.path()).await?.id))?.len(),
                 0
             );
             assert!(!output.try_exists()?);
@@ -628,7 +688,7 @@ async fn final_source_change_stops_publication_of_matching_bytes() -> TestResult
         .await
         .unwrap_err();
     assert!(
-        matches!(&error, Error::DownloadSourceChanged { staging_id, data_requests: 1 } if *staging_id == receipt.staging_id())
+        matches!(&error, Error::DownloadSourceChanged { staging_id, data_requests: 1, .. } if *staging_id == receipt.staging_id())
     );
     let rendered = format!("{error} {error:?}");
     assert!(
@@ -643,7 +703,11 @@ async fn final_source_change_stops_publication_of_matching_bytes() -> TestResult
         bytes
     );
     assert_eq!(
-        discard_download_checkpoint(&output, &receipt)?,
+        discard_download_checkpoint(
+            verysync_sidecar::LocalAbsolutePath::parse(&output).unwrap(),
+            &receipt
+        )
+        .await?,
         DownloadStagingReclaim::Reclaimed
     );
     Ok(())
@@ -652,7 +716,7 @@ async fn final_source_change_stops_publication_of_matching_bytes() -> TestResult
 #[cfg(unix)]
 #[tokio::test]
 async fn terminal_reopen_reports_uncertainty_before_payload_inspection() -> TestResult {
-    use verysync_sidecar::DownloadCheckpointRejection;
+    use verysync_sidecar::managed::CheckpointIssue;
     for cleanup in [false, true] {
         let root = tempfile::tempdir()?;
         let output = root.path().join("output");
@@ -691,7 +755,8 @@ async fn terminal_reopen_reports_uncertainty_before_payload_inspection() -> Test
             assert!(matches!(
                 *source,
                 Error::DownloadCheckpointRejected {
-                    reason: DownloadCheckpointRejection::PublicationPending
+                    issue: CheckpointIssue::PublicationPending,
+                    ..
                 }
             ));
         }
@@ -755,7 +820,7 @@ async fn replayed_final_batch_requires_fresh_source_evidence_after_reread() -> T
         ]);
         let server = ScriptedServer::start(replies).await?;
         assert!(matches!(resume(&server, &output, &receipt, budget()).await,
-            Err(Error::Http { response }) if response.status() == 404));
+            Err(Error::Http { response, .. }) if response.status() == 404));
         check_range(server, 0, bytes.len(), bytes.len()).await?;
         assert!(!output.try_exists()?);
         assert_eq!(fs::read(&part)?, bytes);
@@ -802,17 +867,86 @@ async fn replayed_final_batch_requires_fresh_source_evidence_after_reread() -> T
         } else {
             assert_eq!(requests.len(), 8);
             assert!(
-                matches!(result, Err(Error::DownloadSourceChanged { staging_id, data_requests: 0 })
+                matches!(result, Err(Error::DownloadSourceChanged { staging_id, data_requests: 0, .. })
                 if staging_id == receipt.staging_id())
             );
             assert!(!output.try_exists()?);
             assert_eq!(fs::read(&part)?, bytes);
-            assert_eq!(one_entry(root.path())?.id, receipt.staging_id());
+            assert_eq!(one_entry(root.path()).await?.id, receipt.staging_id());
             assert_eq!(
-                discard_download_checkpoint(&output, &receipt)?,
+                discard_download_checkpoint(
+                    verysync_sidecar::LocalAbsolutePath::parse(&output).unwrap(),
+                    &receipt
+                )
+                .await?,
                 DownloadStagingReclaim::Reclaimed
             );
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn replay_refuses_a_changed_prefix_before_any_source_read() -> TestResult {
+    use verysync_sidecar::managed::CheckpointIssue;
+    let root = tempfile::tempdir()?;
+    save_prefix(root.path()).await?;
+    let receipt = DownloadCheckpoint::from_bytes(&fs::read(root.path().join("ticket"))?)?;
+    let part = staged_file(root.path(), &receipt.staging_id());
+    let mut changed = fs::read(&part)?;
+    assert_eq!(changed.len(), CUT);
+    changed[CUT / 2] ^= 1;
+    fs::write(&part, &changed)?;
+    let server = ScriptedServer::start(vec![linux_version(), identity()]).await?;
+    let output = root.path().join("output");
+    let error = resume(&server, &output, &receipt, budget())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        Error::DownloadCheckpointRejected {
+            issue: CheckpointIssue::Invalid,
+            ..
+        }
+    ));
+    assert_eq!(server.finish().await?.len(), 2);
+    assert!(!output.try_exists()?);
+    assert_eq!(fs::read(part)?, changed);
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_registration_preserves_the_native_not_found_leaf() -> TestResult {
+    use std::error::Error as _;
+    use verysync_sidecar::managed::CheckpointIssue;
+    let root = tempfile::tempdir()?;
+    let output = root.path().join("output");
+    let receipt = prepare(&output, b"synthetic").await?;
+    let destination = verysync_sidecar::LocalAbsolutePath::parse(&output)?;
+    assert_eq!(
+        discard_download_checkpoint(destination, &receipt).await?,
+        DownloadStagingReclaim::Reclaimed
+    );
+    let server = ScriptedServer::start(vec![linux_version(), identity()]).await?;
+    let error = resume(&server, &output, &receipt, budget())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        Error::DownloadCheckpointRejected {
+            issue: CheckpointIssue::Missing,
+            ..
+        }
+    ));
+    let leaf = error
+        .source()
+        .unwrap()
+        .downcast_ref::<std::io::Error>()
+        .unwrap();
+    assert_eq!(leaf.kind(), std::io::ErrorKind::NotFound);
+    assert!(leaf.raw_os_error().is_some());
+    assert!(std::ptr::eq(leaf, error.io_error().unwrap()));
+    assert_eq!(server.finish().await?.len(), 2);
+    assert!(!output.try_exists()?);
     Ok(())
 }

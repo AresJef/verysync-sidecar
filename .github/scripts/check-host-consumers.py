@@ -74,6 +74,9 @@ def require_external_baseline(baseline):
         raise ContractError(reason) from error
 
 
+PAIRED_CANDIDATES = {"0.2.0", "0.3.0"}
+
+
 def select_packages(version, baseline, candidate_only=False):
     if baseline is not None:
         require_external_baseline(baseline)
@@ -83,9 +86,9 @@ def select_packages(version, baseline, candidate_only=False):
     if version is None:
         require(baseline is not None, "missing archive")
         return ["B"]
-    require(version != "0.2.0" or baseline is not None, "0.2.0 requires both archives")
+    require(version not in PAIRED_CANDIDATES or baseline is not None, f"{version} requires both archives")
     if baseline is not None:
-        require(version in compat.BASELINES, "no matching published baseline pin")
+        require(version in PAIRED_CANDIDATES or version in compat.BASELINES, "no matching published baseline pin")
         return ["B", "C"]
     return ["C"]
 
@@ -107,9 +110,13 @@ use verysync_sidecar::{Client, Error};
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    run("Cursor check", host_connection::events, |options, events| async move {
+    run("Cursor check", host_connection::events, |options, (source, policy)| async move {
         let client = Client::connect(options).await.map_err(diagnostic)?;
-        let mut stream = client.subscribe_events(events).await.map_err(diagnostic)?;
+        let mut stream = client
+            .sync()
+            .subscribe_events(source, policy)
+            .await
+            .map_err(diagnostic)?;
         let initial = stream.cursor().clone();
         status("Subscribed.")?;
         let failed = "Cursor check failed.";
@@ -122,7 +129,7 @@ async fn main() -> ExitCode {
                     client.system_status().await.map_err(diagnostic)?;
                     status("Refreshed.")?;
                     if !matches!(stream.next().await, Some(Ok(EventStreamItem::Event(event)))
-                        if event.cursor.last_id == 8) {
+                        if event.cursor.last_id() == 8) {
                         return Err(failed);
                     }
                     stream.close().await.map_err(diagnostic)?;
@@ -144,7 +151,8 @@ async fn main() -> ExitCode {
             },
             _ => return Err(failed),
         };
-        if initial.last_id != 7 || initial.engine_started_at.as_deref() != Some("2026-01-01T00:00:00Z")
+        if initial.last_id() != 7
+            || initial.engine_started_at() != Some("2026-01-01T00:00:00Z")
             || stream.cursor() != &initial || stream.next().await.is_some() || stream.cursor() != &initial
         {
             return Err(failed);
@@ -154,8 +162,8 @@ async fn main() -> ExitCode {
         status(outcome)?;
         if outcome == "Transport exhausted." {
             status(&serde_json::json!({
-                "last_id": cursor.last_id,
-                "engine_started_at": cursor.engine_started_at,
+                "last_id": cursor.last_id(),
+                "engine_started_at": cursor.engine_started_at(),
             }).to_string())?;
         }
         Ok(())
@@ -940,9 +948,11 @@ def check(args):
     else:
         identity = compat.candidate_identity(args) if args.candidate else None
         version = identity["version"] if identity else None
-        if args.ci_baseline is not None and version == "0.2.0":
+        if args.ci_baseline is not None and version in PAIRED_CANDIDATES:
             args.baseline = args.ci_baseline
         labels = select_packages(version, args.baseline, args.candidate_only)
+        if "B" in labels:
+            baseline_version = compat.comparison_baseline(version) if version else "0.2.0"
     commit, tree = checkout()
     target = REPOSITORY / "target"
     target.mkdir(exist_ok=True)
@@ -959,7 +969,7 @@ def check(args):
             package = scratch / label
             package.mkdir(mode=0o700)
             if label == "B":
-                sources[label] = compat.unpack_baseline(args.baseline, package / "archive", version or "0.2.0")
+                sources[label] = compat.unpack_baseline(args.baseline, package / "archive", baseline_version)
             else:
                 sources[label] = compat.unpack_clean(args.candidate, package / "archive", identity)
         probe = build(scratch / "probe", REPOSITORY, args.toolchain, label="probe")
@@ -974,8 +984,8 @@ def check(args):
             bins = build(project, source, args.toolchain, label=label)
             records = matrix(package, bins, probe, markers)
             report["packages"][label] = dict(
-                version=version or "0.2.0",
-                crate_sha256=compat.BASELINES[version or "0.2.0"][1] if label == "B"
+                version=baseline_version if label == "B" else version,
+                crate_sha256=compat.BASELINES[baseline_version][1] if label == "B"
                 else identity["candidate_crate_sha256"],
                 source_lock_sha256=sha256(source / "Cargo.lock"),
                 consumer_lock_sha256=sha256(project / "Cargo.lock"),
@@ -995,7 +1005,7 @@ def check(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--toolchain", choices=("1.89.0", "1.99.1"), default="1.89.0")
-    parser.add_argument("--ci-baseline", type=Path, help="published archive for 0.2.0 candidates only")
+    parser.add_argument("--ci-baseline", type=Path, help="published archive for series transitions")
     parser.add_argument("--baseline", type=Path, help="external pinned published .crate")
     parser.add_argument("--candidate", type=Path, help="frozen candidate .crate")
     parser.add_argument("--identity", type=Path, help="candidate identity JSON")

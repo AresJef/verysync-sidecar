@@ -34,7 +34,7 @@ async fn raw(
     } else {
         request
     };
-    let response = client.raw_request(&request).await?;
+    let response = client.raw_request(request).await?;
     assert!((200..300).contains(&response.status()));
     Ok(if response.body_bytes().is_empty() {
         serde_json::Value::Null
@@ -110,12 +110,12 @@ async fn connected(
 async fn removal_events(client: &Client, since: u64) -> TestResult<Vec<serde_json::Value>> {
     let response = client
         .raw_request(
-            &RawRequest::new(RawMethod::Get, ["rest", "events"], RequestEffect::ReadOnly)?
+            RawRequest::new(RawMethod::Get, ["rest", "events"], RequestEffect::ReadOnly)?
                 // Match the event adapter's verified head-snapshot strategy:
                 // requesting at the current head can break this fixed core.
-                .query("since", "0")
-                .query("timeout", "0")
-                .query("limit", "256"),
+                .query("since", "0")?
+                .query("timeout", "0")?
+                .query("limit", "256")?,
         )
         .await?;
     if response.status() != 200 {
@@ -321,11 +321,11 @@ async fn actual_peer_defaults_creation_patch_conflicts_and_self_protection() -> 
             .devices()
             .create(&CreateDeviceOptions::new(own.clone()))
             .await,
-        Err(Error::LocalDeviceProtected)
+        Err(Error::LocalDeviceProtected { .. })
     ));
     assert!(matches!(
         a.client().devices().set_paused(&own, true).await,
-        Err(Error::LocalDeviceProtected)
+        Err(Error::LocalDeviceProtected { .. })
     ));
     assert!(matches!(
         a.client()
@@ -333,17 +333,20 @@ async fn actual_peer_defaults_creation_patch_conflicts_and_self_protection() -> 
             .remove(
                 &own,
                 verysync_sidecar::devices::DeviceRemovalMode::Direct,
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap()
+                )
             )
             .await,
-        Err(Error::LocalDeviceProtected)
+        Err(Error::LocalDeviceProtected { .. })
     ));
     assert!(matches!(
         a.client()
             .devices()
             .update(&peer, &DevicePatch::default())
             .await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert!(matches!(
         a.client()
@@ -354,7 +357,7 @@ async fn actual_peer_defaults_creation_patch_conflicts_and_self_protection() -> 
                     .compression(DeviceCompression::Unknown("synthetic-future".into()))
             )
             .await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert!(matches!(
         a.client()
@@ -364,7 +367,7 @@ async fn actual_peer_defaults_creation_patch_conflicts_and_self_protection() -> 
                 &DevicePatch::default().addresses(vec!["bad\naddress".into()])
             )
             .await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     let removed = a
         .client()
@@ -372,7 +375,9 @@ async fn actual_peer_defaults_creation_patch_conflicts_and_self_protection() -> 
         .remove(
             &peer,
             verysync_sidecar::devices::DeviceRemovalMode::Direct,
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?;
     assert!(removed.configuration_absent && removed.remaining_folder_associations.is_empty());
@@ -386,7 +391,10 @@ async fn actual_peer_defaults_creation_patch_conflicts_and_self_protection() -> 
             .remove(
                 &peer,
                 verysync_sidecar::devices::DeviceRemovalMode::Direct,
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap()
+                )
             )
             .await,
         Err(Error::DeviceNotFound { .. })
@@ -472,13 +480,29 @@ async fn device_control_effects(case: RemovalCase) -> TestResult {
     let af = a
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(rw, TargetPath::local(a_path.clone())).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                rw,
+                TargetPath::local(
+                    verysync_sidecar::LocalAbsolutePath::parse(a_path.clone()).unwrap(),
+                ),
+            )
+            .paused(true),
+        )
         .await?
         .configuration;
     let bf = b
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(ro, TargetPath::local(b_path.clone())).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                ro,
+                TargetPath::local(
+                    verysync_sidecar::LocalAbsolutePath::parse(b_path.clone()).unwrap(),
+                ),
+            )
+            .paused(true),
+        )
         .await?
         .configuration;
     println!("synthetic device effect stage: discover owned listeners");
@@ -493,7 +517,12 @@ async fn device_control_effects(case: RemovalCase) -> TestResult {
         if matches!(case, RemovalCase::Receipt) {
             let admitted = client
                 .devices()
-                .create_and_verify(&create, OperationOptions::new(Duration::from_secs(15)))
+                .create_and_verify(
+                    &create,
+                    OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
+                    ),
+                )
                 .await?;
             assert_eq!(
                 admitted.outcome,
@@ -540,7 +569,11 @@ async fn device_control_effects(case: RemovalCase) -> TestResult {
     .await?;
     println!("synthetic device effect stage: pause device and disconnect both sides");
     if matches!(case, RemovalCase::Receipt) {
-        let budget = || OperationOptions::new(Duration::from_secs(15));
+        let budget = || {
+            OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
+            )
+        };
         let paused = a
             .client()
             .devices()
@@ -582,7 +615,9 @@ async fn device_control_effects(case: RemovalCase) -> TestResult {
                 &b_id,
                 false,
                 Some(true),
-                OperationOptions::new(Duration::from_secs(25)),
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(25)).unwrap(),
+                ),
             )
             .await?;
         assert_eq!(
@@ -612,7 +647,10 @@ async fn device_control_effects(case: RemovalCase) -> TestResult {
                 .remove(
                     &b_id,
                     verysync_sidecar::devices::DeviceRemovalMode::Direct,
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap(),
+                    ),
                 )
                 .await?
         }
@@ -624,7 +662,10 @@ async fn device_control_effects(case: RemovalCase) -> TestResult {
                     verysync_sidecar::devices::DeviceRemovalMode::DisconnectFirst {
                         timeout: Duration::from_secs(20),
                     },
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap(),
+                    ),
                 )
                 .await?
         }
@@ -644,12 +685,14 @@ async fn device_control_effects(case: RemovalCase) -> TestResult {
                 .devices()
                 .execute_removal(
                     prepared,
-                    Some(&mut |receipt| {
-                        Box::pin({
-                            checkpoints.push(receipt);
-                            std::future::ready(Ok(()))
-                        })
-                    }),
+                    Some(verysync_sidecar::operation::CheckpointSink::new(
+                        |receipt| {
+                            Box::pin({
+                                checkpoints.push(receipt);
+                                std::future::ready(Ok::<_, std::io::Error>(()))
+                            })
+                        },
+                    )),
                 )
                 .await;
             assert_eq!(checkpoints.len(), 3);

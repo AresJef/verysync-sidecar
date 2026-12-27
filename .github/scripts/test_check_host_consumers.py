@@ -91,7 +91,7 @@ class HostConsumers(unittest.TestCase):
         self.assertEqual(driver.select_packages("0.2.0", archive), ["B", "C"])
         self.assertEqual(driver.select_packages("0.2.1", None), ["C"])
         self.assertEqual(driver.select_packages("0.2.0", None, True), ["C"])
-        for version, baseline in ((None, None), ("0.2.0", None), ("0.2.1", archive)):
+        for version, baseline in ((None, None), ("0.2.0", None), ("0.3.0", None), ("0.2.1", archive)):
             with self.subTest(version=version), self.assertRaises(ValueError):
                 driver.select_packages(version, baseline)
 
@@ -100,7 +100,7 @@ class HostConsumers(unittest.TestCase):
         baseline = external / "published.crate"
         baseline.touch()
         argv = ["hosts", "--ci-baseline", str(baseline), "--candidate", "candidate", "--identity", "id"]
-        for version, expected in (("0.2.0", ["B", "C"]), ("0.2.1", ["C"])):
+        for version, expected in (("0.2.0", ["B", "C"]), ("0.2.1", ["C"]), ("0.3.0", ["B", "C"])):
             with chdir(repository), self.subTest(version=version), patch.object(driver.sys, "argv", argv), \
                     patch.object(driver.compat, "candidate_identity", return_value={"version": version}), \
                     patch.object(driver, "checkout", return_value=("commit", "tree")), \
@@ -111,6 +111,7 @@ class HostConsumers(unittest.TestCase):
                 self.assertEqual(published.call_count, int("B" in expected))
                 if published.called:
                     self.assertEqual(published.call_args.args[0], baseline)
+                    self.assertEqual(published.call_args.args[2], "0.2.0")
                 candidate.assert_called_once()
                 build.assert_called_once()
                 self.assertEqual(build.call_args.args[2], "1.89.0")
@@ -178,16 +179,16 @@ class HostConsumers(unittest.TestCase):
                  "common/host_connection.rs", "preview_control.rs")
         for item in items:
             (examples / item).touch()
-        for index in (1, 2):
+        packages = (("B", "0.2.0"), ("C", "0.2.0"), ("C", "0.3.0"))
+        for index, (label, version) in enumerate(packages, start=1):
             source = self.root / f"archive-{index}"
             (source / "examples/common").mkdir(parents=True)
-            label = "B" if index == 1 else "C"
             for item in items:
                 (source / "examples" / item).write_text("archive", encoding="utf8")
-            (source / "Cargo.toml").write_text('[package]\nversion="0.2.0"\n', encoding="utf8")
+            (source / "Cargo.toml").write_text(f'[package]\nversion="{version}"\n', encoding="utf8")
             locked = f"1.54.{index}"
             dependencies = ["serde", "serde_json", "tokio"]
-            original = ('[[package]]\nname="verysync-sidecar"\nversion="0.2.0"\n'
+            original = (f'[[package]]\nname="verysync-sidecar"\nversion="{version}"\n'
                         f'dependencies={json.dumps(dependencies)}\n')
             for name in dependencies:
                 original += f'[[package]]\nname="{name}"\nversion="{locked}"\n'
@@ -227,6 +228,7 @@ class HostConsumers(unittest.TestCase):
             deps = manifest["dependencies"]
             self.assertEqual(set(deps), {"verysync-sidecar", *dependencies})
             self.assertEqual(deps["verysync-sidecar"]["path"], source.as_posix())
+            self.assertEqual(deps["verysync-sidecar"]["version"], "=" + version)
             self.assertEqual(deps["serde_json"], "=" + locked)
             self.assertEqual(deps["serde"]["features"], ["derive"])
             self.assertEqual(deps["tokio"]["version"], "=" + locked)

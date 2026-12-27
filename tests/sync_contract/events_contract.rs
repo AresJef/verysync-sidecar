@@ -13,9 +13,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
 use verysync_sidecar::{
-    sync::EventCursor, sync::EventFilter, sync::EventGapReason, sync::EventKind,
-    sync::EventOptions, sync::EventSource, sync::EventStreamItem, sync::EventSubscription, ApiKey,
-    Client, ConnectOptions, DeviceId, Error, ManagementEndpoint,
+    sync::EventCursor, sync::EventFilter, sync::EventGapReason, sync::EventKind, sync::EventSource,
+    sync::EventStreamItem, sync::EventStreamPolicy, sync::EventSubscription, ApiKey, Client,
+    ConnectOptions, DeviceId, Error, ManagementEndpoint,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -112,7 +112,9 @@ impl Server {
         Ok(Client::connect(
             ConnectOptions::new(self.endpoint.clone(), ApiKey::new(KEY)?)
                 .expected_device_id(DeviceId::parse(ID)?)
-                .request_timeout(Duration::from_secs(2))?,
+                .request_timeout(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(2)).unwrap(),
+                ),
         )
         .await?)
     }
@@ -291,10 +293,12 @@ async fn serve(mut socket: TcpStream, bytes: Vec<u8>, state: Arc<State>) -> Test
     }
     Ok(())
 }
-fn fast() -> TestResult<EventOptions> {
-    Ok(EventOptions::default()
-        .poll_interval(Duration::from_millis(10))?
-        .reconnect_delay(Duration::from_millis(10))?)
+fn fast() -> TestResult<EventStreamPolicy> {
+    Ok(EventStreamPolicy::default()
+        .poll_interval(verysync_sidecar::NonZeroTimeout::new(Duration::from_millis(10)).unwrap())?
+        .reconnect_delay(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_millis(10)).unwrap(),
+        )?)
 }
 async fn next(stream: &mut EventSubscription) -> TestResult<EventStreamItem> {
     Ok(tokio::time::timeout(Duration::from_secs(5), stream.next())
@@ -313,25 +317,22 @@ async fn observed(counter: &AtomicUsize, at_least: usize) -> TestResult {
 
 #[test]
 fn options_validate_bounds_and_cursor_without_a_runtime() -> TestResult {
-    assert!(EventOptions::default().queue_capacity(0).is_err());
-    assert!(EventOptions::default().queue_capacity(1025).is_err());
-    assert!(EventOptions::default().batch_limit(0).is_err());
-    assert!(EventOptions::default().batch_limit(257).is_err());
-    assert!(EventOptions::default()
-        .poll_interval(Duration::ZERO)
+    assert!(EventStreamPolicy::default().queue_capacity(0).is_err());
+    assert!(EventStreamPolicy::default().queue_capacity(1025).is_err());
+    assert!(EventStreamPolicy::default().batch_limit(0).is_err());
+    assert!(EventStreamPolicy::default().batch_limit(257).is_err());
+    assert!(EventStreamPolicy::default()
+        .poll_interval(verysync_sidecar::NonZeroTimeout::new(
+            Duration::from_millis(1)
+        )?)
         .is_err());
-    assert!(EventOptions::default().reconnect_attempts(65).is_err());
-    assert!(EventOptions::default()
-        .reconnect_delay(Duration::ZERO)
+    assert!(EventStreamPolicy::default().reconnect_attempts(65).is_err());
+    assert!(EventStreamPolicy::default()
+        .reconnect_delay(verysync_sidecar::NonZeroTimeout::new(
+            Duration::from_millis(1)
+        )?)
         .is_err());
-    assert!(EventOptions::default()
-        .resume_from(EventCursor {
-            source: EventSource::Standard,
-            device_id: DeviceId::parse(ID)?,
-            engine_started_at: None,
-            last_id: u64::MAX
-        })
-        .is_err());
+    assert!(EventCursor::new(EventSource::Standard, DeviceId::parse(ID)?, None, u64::MAX).is_err());
     Ok(())
 }
 
@@ -340,7 +341,13 @@ async fn unknown_payloads_are_retained_but_all_debug_views_hide_them() -> TestRe
     let server = Server::start().await?;
     let client = server.client().await?;
     *server.state.generation.lock().unwrap() = KEY.to_owned();
-    let mut stream = client.subscribe_events(fast()?).await?;
+    let mut stream = client
+        .sync()
+        .subscribe_events(
+            verysync_sidecar::sync::ManagementEventSource::default(),
+            fast()?,
+        )
+        .await?;
     server.replace(vec![event(1, "StartupCompleted"), event(2, KEY)]);
     let item = next(&mut stream).await?;
     assert!(!format!("{item:?} {stream:?}").contains(KEY));
@@ -350,7 +357,7 @@ async fn unknown_payloads_are_retained_but_all_debug_views_hide_them() -> TestRe
     assert_eq!(actual.kind, EventKind::Unknown(KEY.to_owned()));
     assert_eq!(actual.data()["private"], KEY);
     assert_eq!(actual.extra()["future_field"], KEY);
-    assert_eq!(stream.cursor().last_id, 2);
+    assert_eq!(stream.cursor().last_id(), 2);
     stream.close().await?;
     server.finish().await
 }
@@ -360,7 +367,13 @@ async fn slow_consumers_have_a_bound_and_cursors_never_acknowledge_unconsumed_it
 {
     let server = Server::start().await?;
     let client = server.client().await?;
-    let mut stream = client.subscribe_events(fast()?.queue_capacity(2)?).await?;
+    let mut stream = client
+        .sync()
+        .subscribe_events(
+            verysync_sidecar::sync::ManagementEventSource::default(),
+            fast()?.queue_capacity(2)?,
+        )
+        .await?;
     server.replace((1..=80).map(|id| event(id, "FutureType")).collect());
     tokio::time::timeout(Duration::from_secs(3), async {
         while stream.buffered_items() < 2 {
@@ -369,12 +382,12 @@ async fn slow_consumers_have_a_bound_and_cursors_never_acknowledge_unconsumed_it
     })
     .await?;
     assert_eq!(stream.buffered_items(), 2);
-    assert_eq!(stream.cursor().last_id, 1);
+    assert_eq!(stream.cursor().last_id(), 1);
     let EventStreamItem::Event(first) = next(&mut stream).await? else {
         return Err("first event missing".into());
     };
-    assert_eq!(first.cursor.last_id, 2);
-    assert_eq!(stream.cursor().last_id, 2);
+    assert_eq!(first.cursor.last_id(), 2);
+    assert_eq!(stream.cursor().last_id(), 2);
     stream.close().await?;
     server.finish().await
 }
@@ -383,13 +396,19 @@ async fn slow_consumers_have_a_bound_and_cursors_never_acknowledge_unconsumed_it
 async fn cancelling_next_preserves_the_subscription_and_pending_event() -> TestResult {
     let server = Server::start().await?;
     let client = server.client().await?;
-    let mut stream = client.subscribe_events(fast()?).await?;
+    let mut stream = client
+        .sync()
+        .subscribe_events(
+            verysync_sidecar::sync::ManagementEventSource::default(),
+            fast()?,
+        )
+        .await?;
     assert!(
         tokio::time::timeout(Duration::from_millis(30), stream.next())
             .await
             .is_err()
     );
-    assert_eq!(stream.cursor().last_id, 1);
+    assert_eq!(stream.cursor().last_id(), 1);
     server.replace(vec![event(1, "StartupCompleted"), event(2, "ConfigSaved")]);
     assert!(
         matches!(next(&mut stream).await?,EventStreamItem::Event(e) if e.kind==EventKind::ConfigurationSaved)
@@ -402,15 +421,21 @@ async fn cancelling_next_preserves_the_subscription_and_pending_event() -> TestR
 async fn a_newest_tail_gap_and_reported_restart_require_reconciliation() -> TestResult {
     let server = Server::start().await?;
     let client = server.client().await?;
-    let mut stream = client.subscribe_events(fast()?.batch_limit(1)?).await?;
+    let mut stream = client
+        .sync()
+        .subscribe_events(
+            verysync_sidecar::sync::ManagementEventSource::default(),
+            fast()?.batch_limit(1)?,
+        )
+        .await?;
     server.replace((1..=5).map(|id| event(id, "FutureType")).collect());
     let EventStreamItem::Gap(gap) = next(&mut stream).await? else {
         return Err("gap missing".into());
     };
     assert_eq!(gap.reason, EventGapReason::MissingEvents);
-    assert_eq!(gap.resume_from.last_id, 4);
+    assert_eq!(gap.resume_from.last_id(), 4);
     println!("workflow missing: {}", gap.reason);
-    assert!(matches!(next(&mut stream).await?,EventStreamItem::Event(e) if e.cursor.last_id==5));
+    assert!(matches!(next(&mut stream).await?,EventStreamItem::Event(e) if e.cursor.last_id()==5));
     *server.state.generation.lock().unwrap() = "generation-two".to_owned();
     let EventStreamItem::Gap(gap) = next(&mut stream).await? else {
         return Err("restart gap missing".into());
@@ -425,25 +450,37 @@ async fn a_newest_tail_gap_and_reported_restart_require_reconciliation() -> Test
 async fn resume_checks_identity_before_io_and_reports_uncertain_continuity() -> TestResult {
     let server = Server::start().await?;
     let client = server.client().await?;
-    let bad = EventCursor {
-        source: EventSource::Standard,
-        device_id: DeviceId::parse(OTHER)?,
-        engine_started_at: None,
-        last_id: 1,
-    };
+    let bad = EventCursor::new(EventSource::Standard, DeviceId::parse(OTHER)?, None, 1).unwrap();
     assert!(matches!(
-        client.subscribe_events(fast()?.resume_from(bad)?).await,
+        client
+            .sync()
+            .subscribe_events(
+                verysync_sidecar::sync::ManagementEventSource::new(
+                    verysync_sidecar::sync::EventSource::Standard,
+                    Some(bad)
+                )?,
+                fast()?
+            )
+            .await,
         Err(Error::IdentityMismatch { .. })
     ));
     assert_eq!(server.state.event_reads.load(Ordering::SeqCst), 0);
-    let cursor = EventCursor {
-        source: EventSource::Standard,
-        device_id: DeviceId::parse(ID)?,
-        engine_started_at: Some("generation-one".to_owned()),
-        last_id: 1,
-    };
+    let cursor = EventCursor::new(
+        EventSource::Standard,
+        DeviceId::parse(ID)?,
+        Some("generation-one".to_owned()),
+        1,
+    )
+    .unwrap();
     let mut stream = client
-        .subscribe_events(fast()?.resume_from(cursor)?)
+        .sync()
+        .subscribe_events(
+            verysync_sidecar::sync::ManagementEventSource::new(
+                verysync_sidecar::sync::EventSource::Standard,
+                Some(cursor),
+            )?,
+            fast()?,
+        )
         .await?;
     let EventStreamItem::Gap(gap) = next(&mut stream).await? else {
         return Err("an independent subscription adopted continuity without proof".into());
@@ -459,7 +496,11 @@ async fn reconnect_budget_is_finite_and_success_does_not_reset_it() -> TestResul
     let server = Server::start().await?;
     let client = server.client().await?;
     let mut stream = client
-        .subscribe_events(fast()?.reconnect_attempts(1)?)
+        .sync()
+        .subscribe_events(
+            verysync_sidecar::sync::ManagementEventSource::default(),
+            fast()?.reconnect_attempts(1)?,
+        )
         .await?;
     server.state.failures_left.store(1, Ordering::SeqCst);
     assert!(
@@ -491,7 +532,11 @@ async fn disabled_reconnect_and_forbidden_reads_never_retry() -> TestResult {
         let server = Server::start().await?;
         let client = server.client().await?;
         let mut stream = client
-            .subscribe_events(fast()?.reconnect_attempts(0)?)
+            .sync()
+            .subscribe_events(
+                verysync_sidecar::sync::ManagementEventSource::default(),
+                fast()?.reconnect_attempts(0)?,
+            )
             .await?;
         if forbidden {
             server.state.denied.store(true, Ordering::SeqCst);
@@ -527,7 +572,13 @@ async fn close_and_drop_cancel_actual_pending_http_reads_without_touching_the_cl
     let client = server.client().await?;
     for explicit in [true, false] {
         server.state.hold.store(false, Ordering::SeqCst);
-        let stream = client.subscribe_events(fast()?).await?;
+        let stream = client
+            .sync()
+            .subscribe_events(
+                verysync_sidecar::sync::ManagementEventSource::default(),
+                fast()?,
+            )
+            .await?;
         server.state.hold.store(true, Ordering::SeqCst);
         let expected = server.state.held.load(Ordering::SeqCst) + 1;
         observed(&server.state.held, expected).await?;
@@ -546,7 +597,13 @@ async fn close_and_drop_cancel_actual_pending_http_reads_without_touching_the_cl
 async fn malformed_or_disordered_events_end_without_retry_and_hide_diagnostics() -> TestResult {
     let server = Server::start().await?;
     let client = server.client().await?;
-    let mut stream = client.subscribe_events(fast()?).await?;
+    let mut stream = client
+        .sync()
+        .subscribe_events(
+            verysync_sidecar::sync::ManagementEventSource::default(),
+            fast()?,
+        )
+        .await?;
     server.replace(vec![
         event(1, "StartupCompleted"),
         event(3, "FutureType"),
@@ -558,7 +615,7 @@ async fn malformed_or_disordered_events_end_without_retry_and_hide_diagnostics()
         .expect_err("unordered events accepted");
     assert!(!format!("{error:?} {error}").contains(KEY));
     assert!(
-        matches!(error,Error::InvalidResponse{response,..} if String::from_utf8_lossy(response.body_bytes()).contains(KEY))
+        matches!(error,Error::InvalidResponse { response:Some(response),.. } if String::from_utf8_lossy(response.body_bytes()).contains(KEY))
     );
     assert!(stream.next().await.is_none());
     assert_eq!(server.state.failures_observed.load(Ordering::SeqCst), 0);
@@ -567,7 +624,13 @@ async fn malformed_or_disordered_events_end_without_retry_and_hide_diagnostics()
         json!({"id":2,"time":"","type":"Bad","data":{"private":KEY}}),
     ]);
     assert!(matches!(
-        client.subscribe_events(fast()?).await,
+        client
+            .sync()
+            .subscribe_events(
+                verysync_sidecar::sync::ManagementEventSource::default(),
+                fast()?
+            )
+            .await,
         Err(Error::InvalidResponse { .. })
     ));
     server.finish().await
@@ -579,12 +642,25 @@ async fn a_generation_change_during_a_snapshot_is_never_assigned_to_the_old_curs
     let client = server.client().await?;
     server.state.rotate_generation.store(1, Ordering::SeqCst);
     assert!(matches!(
-        client.subscribe_events(fast()?).await,
-        Err(Error::EventGenerationChanged)
+        client
+            .sync()
+            .subscribe_events(
+                verysync_sidecar::sync::ManagementEventSource::default(),
+                fast()?
+            )
+            .await,
+        Err(Error::StateChanged {
+            kind: verysync_sidecar::operation::ChangeKind::Generation,
+            ..
+        })
     ));
     server.state.rotate_generation.store(0, Ordering::SeqCst);
     let mut stream = client
-        .subscribe_events(fast()?.reconnect_attempts(0)?)
+        .sync()
+        .subscribe_events(
+            verysync_sidecar::sync::ManagementEventSource::default(),
+            fast()?.reconnect_attempts(0)?,
+        )
         .await?;
     let cursor = stream.cursor().clone();
     server.replace(vec![event(1, "StartupCompleted"), event(2, "ConfigSaved")]);
@@ -595,7 +671,10 @@ async fn a_generation_change_during_a_snapshot_is_never_assigned_to_the_old_curs
     assert_eq!(stream.cursor(), &cursor);
     assert!(matches!(
         stream.next().await,
-        Some(Err(Error::EventGenerationChanged))
+        Some(Err(Error::StateChanged {
+            kind: verysync_sidecar::operation::ChangeKind::Generation,
+            ..
+        }))
     ));
     assert!(stream.next().await.is_none());
     stream.close().await?;
@@ -626,7 +705,12 @@ async fn scan_workflow_keeps_scope_original_reply_and_event_gap_separate() -> Te
         };
         let report = client
             .sync()
-            .scan_and_observe(scope, OperationOptions::new(Duration::from_secs(6)))
+            .scan_and_observe(
+                scope,
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(6)).unwrap(),
+                ),
+            )
             .await?;
         assert!(report.write.dispatched);
         assert_eq!(report.write.response_complete, mode != 3);
@@ -656,15 +740,15 @@ async fn scan_workflow_keeps_scope_original_reply_and_event_gap_separate() -> Te
             let ScanFolderObservation::CycleObserved(cycle) = &report.folders[&folder] else {
                 return Err("full scan transition was not observed".into());
             };
-            assert_eq!(cycle.started.last_id, 2);
-            assert_eq!(cycle.ended.last_id, 3);
+            assert_eq!(cycle.started.last_id(), 2);
+            assert_eq!(cycle.ended.last_id(), 3);
             assert_eq!(cycle.snapshot.local_files, Some(17));
             assert!(report.event_gap.is_none());
         }
         if mode == 4 {
             assert_eq!(report.folders.len(), 3);
             assert!(
-                matches!(&report.folders[&FolderId::parse("second")?], ScanFolderObservation::CycleObserved(cycle) if cycle.started.last_id == 4 && cycle.ended.last_id == 5)
+                matches!(&report.folders[&FolderId::parse("second")?], ScanFolderObservation::CycleObserved(cycle) if cycle.started.last_id() == 4 && cycle.ended.last_id() == 5)
             );
             assert!(matches!(
                 &report.folders[&FolderId::parse("paused")?],
@@ -681,10 +765,12 @@ async fn scan_workflow_keeps_scope_original_reply_and_event_gap_separate() -> Te
         .sync()
         .scan_and_observe(
             ScanScope::Folder(id),
-            OperationOptions::new(Duration::from_secs(6)),
+            OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(6)).unwrap(),
+            ),
         )
         .await?;
-    assert!(matches!(report.original, Err(Error::ScanNotIdle)));
+    assert!(matches!(report.original, Err(Error::ScanNotIdle { .. })));
     assert!(!report.write.dispatched);
     server.finish().await
 }
@@ -708,9 +794,11 @@ async fn scan_observation_uses_real_transitions_and_preserves_unknown_progress_v
         progress,
         scan_event(4, "scanning", "idle"),
     ]);
-    let result = scan.wait(Duration::from_secs(5)).await?;
-    assert_eq!(result.started.last_id, 2);
-    assert_eq!(result.ended.last_id, 4);
+    let result = scan
+        .wait(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(5)).unwrap())
+        .await?;
+    assert_eq!(result.started.last_id(), 2);
+    assert_eq!(result.ended.last_id(), 4);
     assert_eq!(result.exited_to, FolderState::Idle);
     assert_eq!(result.snapshot.local_files, Some(17));
     let progress = result
@@ -746,13 +834,14 @@ async fn missing_scan_entry_and_event_gaps_never_become_completion() -> TestResu
             },
         ]);
         assert!(matches!(
-            scan.wait(Duration::from_secs(5)).await,
-            Err(Error::ScanObservationLost)
+            scan.wait(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(5)).unwrap())
+                .await,
+            Err(Error::ObservationLost { .. })
         ));
         assert_eq!(scan.phase(), ScanPhase::ObservationLost);
         assert!(matches!(
             scan.next_update().await,
-            Err(Error::ScanObservationLost)
+            Err(Error::ObservationLost { .. })
         ));
         scan.close().await?;
         server.finish().await?;
@@ -769,10 +858,11 @@ async fn scan_wait_timeout_and_close_never_send_a_mutation() -> TestResult {
         .sync()
         .observe_next_scan(&FolderId::parse("scan-contract")?)
         .await?;
-    assert!(scan.wait(Duration::ZERO).await.is_err());
-    assert!(scan.wait(Duration::MAX).await.is_err());
+    assert!(verysync_sidecar::NonZeroTimeout::new(Duration::ZERO).is_err());
+    assert!(verysync_sidecar::NonZeroTimeout::new(Duration::MAX).is_err());
     assert!(matches!(
-        scan.wait(Duration::from_millis(10)).await,
+        scan.wait(verysync_sidecar::NonZeroTimeout::new(Duration::from_millis(10)).unwrap())
+            .await,
         Err(Error::Timeout { .. })
     ));
     assert_eq!(scan.phase(), ScanPhase::AwaitingStart);
@@ -805,13 +895,19 @@ async fn cancelling_terminal_snapshot_wait_does_not_lose_scan_completion() -> Te
     };
     // Cancel only after observing the actual pending terminal-snapshot request.
     tokio::select! {
-        result = scan.wait(Duration::from_secs(10)) => panic!("snapshot should remain pending: {result:?}"),
+        result = scan.wait(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap()) => panic!("snapshot should remain pending: {result:?}"),
         () = waiting => (),
     }
     assert!(server.state.snapshots_held.load(Ordering::SeqCst) > 0);
     server.state.hold_snapshot.store(false, Ordering::SeqCst);
     server.state.released.notify_waiters();
-    assert_eq!(scan.wait(Duration::from_secs(5)).await?.ended.last_id, 3);
+    assert_eq!(
+        scan.wait(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(5)).unwrap())
+            .await?
+            .ended
+            .last_id(),
+        3
+    );
     scan.close().await?;
     server.finish().await
 }
@@ -828,17 +924,17 @@ async fn scan_requests_are_explicit_and_paused_targets_reject_before_post() -> T
     *server.state.folder_state.lock().unwrap() = "paused".to_owned();
     assert!(matches!(
         client.folders().request_scan(&id).await,
-        Err(Error::ScanNotIdle)
+        Err(Error::ScanNotIdle { .. })
     ));
     assert!(matches!(
         client.sync().observe_next_scan(&id).await,
-        Err(Error::ScanNotIdle)
+        Err(Error::ScanNotIdle { .. })
     ));
     // The fixture advertises Linux, even when the test is running on Windows.
     let subpath = TargetPath::remote(PathStyle::Unix, "sample.bin")?;
     assert!(matches!(
         client.sync().request_scan_subpaths(&id, &[subpath]).await,
-        Err(Error::ScanNotIdle)
+        Err(Error::ScanNotIdle { .. })
     ));
     server.state.folder_paused.store(false, Ordering::SeqCst);
     *server.state.folder_state.lock().unwrap() = "scanning".to_owned();
@@ -847,7 +943,7 @@ async fn scan_requests_are_explicit_and_paused_targets_reject_before_post() -> T
         Some(verysync_sidecar::folders::FolderState::Scanning)
     );
     let error = client.sync().observe_next_scan(&id).await.unwrap_err();
-    assert!(matches!(error, Error::ScanNotIdle));
+    assert!(matches!(error, Error::ScanNotIdle { .. }));
     server.finish_with_scans(1).await?;
     let display = error.to_string();
     let debug = format!("{error:?}");
@@ -880,7 +976,9 @@ async fn scan_phase_exit_does_not_claim_peer_sync_or_mask_error_states() -> Test
             scan_event(2, "idle", "scanning"),
             scan_event(3, "scanning", next),
         ]);
-        let result = scan.wait(Duration::from_secs(5)).await?;
+        let result = scan
+            .wait(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(5)).unwrap())
+            .await?;
         assert_ne!(result.exited_to, FolderState::Idle);
         assert_eq!(serde_json::to_value(&result.exited_to)?, next);
         assert_eq!(result.snapshot.state, Some(result.exited_to.clone()));
@@ -895,43 +993,57 @@ async fn disk_event_sources_are_distinct_and_resume_mismatch_is_rejected_before_
     let server = Server::start().await?;
     let client = server.client().await?;
     let mut disk = client
-        .subscribe_events(fast()?.source(verysync_sidecar::sync::EventSource::Disk)?)
+        .sync()
+        .subscribe_events(
+            verysync_sidecar::sync::ManagementEventSource::new(
+                verysync_sidecar::sync::EventSource::Disk,
+                None,
+            )?,
+            fast()?,
+        )
         .await?;
-    assert_eq!(disk.cursor().source, EventSource::Disk);
-    assert_eq!(disk.cursor().last_id, 0);
+    assert_eq!(disk.cursor().source(), &EventSource::Disk);
+    assert_eq!(disk.cursor().last_id(), 0);
     assert!(tokio::time::timeout(Duration::from_millis(25), disk.next())
         .await
         .is_err());
-    let standard = client.subscribe_events(fast()?).await?;
-    assert_eq!(standard.cursor().source, EventSource::Standard);
-    assert_eq!(standard.cursor().last_id, 1);
+    let standard = client
+        .sync()
+        .subscribe_events(
+            verysync_sidecar::sync::ManagementEventSource::default(),
+            fast()?,
+        )
+        .await?;
+    assert_eq!(standard.cursor().source(), &EventSource::Standard);
+    assert_eq!(standard.cursor().last_id(), 1);
     let wrong_for_disk = standard.cursor().clone();
     let wrong_for_standard = disk.cursor().clone();
     standard.close().await?;
     disk.close().await?;
     let reads = server.state.event_reads.load(Ordering::SeqCst);
     assert!(matches!(
-        client
-            .subscribe_events(
-                fast()?
-                    .resume_from(wrong_for_disk)?
-                    .source(verysync_sidecar::sync::EventSource::Disk)?
-            )
-            .await,
-        Err(Error::InvalidConfiguration { .. })
+        verysync_sidecar::sync::ManagementEventSource::new(
+            verysync_sidecar::sync::EventSource::Disk,
+            Some(wrong_for_disk)
+        ),
+        Err(Error::InvalidInput { .. })
     ));
     assert!(matches!(
-        client
-            .subscribe_events(fast()?.resume_from(wrong_for_standard)?)
-            .await,
-        Err(Error::InvalidConfiguration { .. })
+        verysync_sidecar::sync::ManagementEventSource::new(
+            verysync_sidecar::sync::EventSource::Standard,
+            Some(wrong_for_standard)
+        ),
+        Err(Error::InvalidInput { .. })
     ));
     assert_eq!(server.state.event_reads.load(Ordering::SeqCst), reads);
     let mut disk = client
+        .sync()
         .subscribe_events(
-            fast()?
-                .queue_capacity(2)?
-                .source(verysync_sidecar::sync::EventSource::Disk)?,
+            verysync_sidecar::sync::ManagementEventSource::new(
+                verysync_sidecar::sync::EventSource::Disk,
+                None,
+            )?,
+            fast()?.queue_capacity(2)?,
         )
         .await?;
     *server.state.disk_events.lock().unwrap() = vec![
@@ -946,7 +1058,7 @@ async fn disk_event_sources_are_distinct_and_resume_mismatch_is_rejected_before_
     })
     .await?;
     assert_eq!(disk.buffered_items(), 2);
-    assert_eq!(disk.cursor().last_id, 0);
+    assert_eq!(disk.cursor().last_id(), 0);
     for (id, kind) in [
         (1, EventKind::LocalChangeDetected),
         (2, EventKind::RemoteChangeDetected),
@@ -957,8 +1069,8 @@ async fn disk_event_sources_are_distinct_and_resume_mismatch_is_rejected_before_
         let EventStreamItem::Event(e) = item else {
             return Err("expected disk event".into());
         };
-        assert_eq!(e.cursor.source, EventSource::Disk);
-        assert_eq!(e.cursor.last_id, id);
+        assert_eq!(e.cursor.source(), &EventSource::Disk);
+        assert_eq!(e.cursor.last_id(), id);
         assert_eq!(e.kind, kind);
         assert_eq!(e.data()["private"], KEY);
         assert_eq!(e.extra()["future_field"], KEY);
@@ -968,14 +1080,17 @@ async fn disk_event_sources_are_distinct_and_resume_mismatch_is_rejected_before_
     let cursor = disk.cursor().clone();
     disk.close().await?;
     let mut resumed = client
+        .sync()
         .subscribe_events(
-            fast()?
-                .resume_from(cursor)?
-                .source(verysync_sidecar::sync::EventSource::Disk)?,
+            verysync_sidecar::sync::ManagementEventSource::new(
+                verysync_sidecar::sync::EventSource::Disk,
+                Some(cursor),
+            )?,
+            fast()?,
         )
         .await?;
     assert!(
-        matches!(next(&mut resumed).await?,EventStreamItem::Gap(g) if g.reason==EventGapReason::ResumedContinuityUnverified && g.resume_from.source==EventSource::Disk)
+        matches!(next(&mut resumed).await?,EventStreamItem::Gap(g) if g.reason==EventGapReason::ResumedContinuityUnverified && g.resume_from.source()==&EventSource::Disk)
     );
     resumed.close().await?;
     let state = server.state.clone();
@@ -990,24 +1105,34 @@ async fn disk_event_tail_loss_and_malformed_batches_use_existing_strict_bounds()
     let client = server.client().await?;
     *server.state.disk_events.lock().unwrap() = vec![event(1, "LocalChangeDetected")];
     let mut disk = client
+        .sync()
         .subscribe_events(
-            fast()?
-                .batch_limit(1)?
-                .source(verysync_sidecar::sync::EventSource::Disk)?,
+            verysync_sidecar::sync::ManagementEventSource::new(
+                verysync_sidecar::sync::EventSource::Disk,
+                None,
+            )?,
+            fast()?.batch_limit(1)?,
         )
         .await?;
     *server.state.disk_events.lock().unwrap() =
         (1..=4).map(|id| event(id, "LocalChangeDetected")).collect();
     assert!(
-        matches!(next(&mut disk).await?,EventStreamItem::Gap(g) if g.reason==EventGapReason::MissingEvents && g.previous.source==EventSource::Disk)
+        matches!(next(&mut disk).await?,EventStreamItem::Gap(g) if g.reason==EventGapReason::MissingEvents && g.previous.source()==&EventSource::Disk)
     );
-    assert!(matches!(next(&mut disk).await?,EventStreamItem::Event(e) if e.cursor.last_id==4));
+    assert!(matches!(next(&mut disk).await?,EventStreamItem::Event(e) if e.cursor.last_id()==4));
     disk.close().await?;
     *server.state.disk_events.lock().unwrap() =
         vec![json!({"id":1,"type":"LocalChangeDetected","time":""})];
     assert!(matches!(
         client
-            .subscribe_events(fast()?.source(verysync_sidecar::sync::EventSource::Disk)?)
+            .sync()
+            .subscribe_events(
+                verysync_sidecar::sync::ManagementEventSource::new(
+                    verysync_sidecar::sync::EventSource::Disk,
+                    None
+                )?,
+                fast()?
+            )
             .await,
         Err(Error::InvalidResponse { .. })
     ));
@@ -1021,10 +1146,13 @@ async fn disk_event_initial_transport_failure_returns_without_retry_or_task() ->
     server.state.failures_left.store(1, Ordering::SeqCst);
     assert!(matches!(
         client
+            .sync()
             .subscribe_events(
-                fast()?
-                    .reconnect_attempts(64)?
-                    .source(verysync_sidecar::sync::EventSource::Disk)?
+                verysync_sidecar::sync::ManagementEventSource::new(
+                    verysync_sidecar::sync::EventSource::Disk,
+                    None
+                )?,
+                fast()?.reconnect_attempts(64)?
             )
             .await,
         Err(Error::Transport { .. })
@@ -1039,12 +1167,12 @@ async fn disk_event_initial_transport_failure_returns_without_retry_or_task() ->
 #[test]
 fn event_name_filters_are_canonical_private_bounded_and_validate_deserialized_input() -> TestResult
 {
-    let f = EventFilter::new([
+    let f = EventFilter::from_set([
         EventKind::StateChanged,
         EventKind::ConfigurationSaved,
         EventKind::StateChanged,
     ])?;
-    let same = EventFilter::new([EventKind::ConfigurationSaved, EventKind::StateChanged])?;
+    let same = EventFilter::from_set([EventKind::ConfigurationSaved, EventKind::StateChanged])?;
     assert_eq!(f, same);
     assert_eq!(
         f.names().collect::<Vec<_>>(),
@@ -1060,15 +1188,15 @@ fn event_name_filters_are_canonical_private_bounded_and_validate_deserialized_in
         " leading",
         "line\nfeed",
     ] {
-        assert!(EventFilter::new([EventKind::Unknown(name.to_owned())]).is_err());
+        assert!(EventFilter::from_set([EventKind::Unknown(name.to_owned())]).is_err());
     }
-    assert!(EventFilter::new([]).is_err());
-    assert!(EventFilter::new([EventKind::Unknown("x".repeat(129))]).is_err());
-    assert!(EventFilter::new((0..65).map(|_| EventKind::StateChanged)).is_err());
+    assert!(EventFilter::from_set([]).is_err());
+    assert!(EventFilter::from_set([EventKind::Unknown("x".repeat(129))]).is_err());
+    assert!(EventFilter::from_set((0..65).map(|_| EventKind::StateChanged)).is_err());
     for serialized in ["\"\"", "\"x,,y\"", "\"x y\"", "{}", "null"] {
         assert!(serde_json::from_str::<EventFilter>(serialized).is_err());
     }
-    let private = EventFilter::new([EventKind::Unknown(KEY.to_owned())])?;
+    let private = EventFilter::from_set([EventKind::Unknown(KEY.to_owned())])?;
     assert!(!format!("{private:?} {:?}", EventSource::Filtered(private.clone())).contains(KEY));
     Ok(())
 }
@@ -1077,28 +1205,31 @@ fn event_name_filters_are_canonical_private_bounded_and_validate_deserialized_in
 async fn filtered_event_sources_keep_independent_ids_and_canonical_query_masks() -> TestResult {
     let server = Server::start().await?;
     let client = server.client().await?;
-    let filter = EventFilter::new([
+    let filter = EventFilter::from_set([
         EventKind::StateChanged,
         EventKind::ConfigurationSaved,
         EventKind::ConfigurationSaved,
     ])?;
-    let different = EventFilter::new([EventKind::FolderPaused])?;
+    let different = EventFilter::from_set([EventKind::FolderPaused])?;
     server.state.filtered_events.lock().unwrap().insert(
         "ConfigSaved,StateChanged".to_owned(),
         vec![event(1, "ConfigSaved")],
     );
     let mut stream = client
+        .sync()
         .subscribe_events(
-            fast()?.source(verysync_sidecar::sync::EventSource::Filtered(
-                filter.clone(),
-            ))?,
+            verysync_sidecar::sync::ManagementEventSource::new(
+                verysync_sidecar::sync::EventSource::Filtered(filter.clone()),
+                None,
+            )?,
+            fast()?,
         )
         .await?;
     assert_eq!(
-        stream.cursor().source,
-        EventSource::Filtered(filter.clone())
+        stream.cursor().source(),
+        &EventSource::Filtered(filter.clone())
     );
-    assert_eq!(stream.cursor().last_id, 1);
+    assert_eq!(stream.cursor().last_id(), 1);
     server
         .state
         .filtered_events
@@ -1111,48 +1242,47 @@ async fn filtered_event_sources_keep_independent_ids_and_canonical_query_masks()
         return Err("filtered record missing".into());
     };
     assert_eq!(e.kind, EventKind::StateChanged);
-    assert_eq!(e.cursor.source, EventSource::Filtered(filter.clone()));
-    assert_eq!(e.cursor.last_id, 2);
+    assert_eq!(e.cursor.source(), &EventSource::Filtered(filter.clone()));
+    assert_eq!(e.cursor.last_id(), 2);
     let cursor = stream.cursor().clone();
     stream.close().await?;
     let before = server.state.event_reads.load(Ordering::SeqCst);
     assert!(matches!(
-        client
-            .subscribe_events(
-                fast()?
-                    .resume_from(cursor.clone())?
-                    .source(verysync_sidecar::sync::EventSource::Filtered(different))?
-            )
-            .await,
-        Err(Error::InvalidConfiguration { .. })
+        verysync_sidecar::sync::ManagementEventSource::new(
+            verysync_sidecar::sync::EventSource::Filtered(different),
+            Some(cursor.clone())
+        ),
+        Err(Error::InvalidInput { .. })
     ));
     assert!(matches!(
-        client
-            .subscribe_events(fast()?.resume_from(cursor.clone())?)
-            .await,
-        Err(Error::InvalidConfiguration { .. })
+        verysync_sidecar::sync::ManagementEventSource::new(
+            verysync_sidecar::sync::EventSource::Standard,
+            Some(cursor.clone())
+        ),
+        Err(Error::InvalidInput { .. })
     ));
     assert!(matches!(
-        client
-            .subscribe_events(
-                fast()?
-                    .resume_from(cursor.clone())?
-                    .source(verysync_sidecar::sync::EventSource::Disk)?
-            )
-            .await,
-        Err(Error::InvalidConfiguration { .. })
+        verysync_sidecar::sync::ManagementEventSource::new(
+            verysync_sidecar::sync::EventSource::Disk,
+            Some(cursor.clone())
+        ),
+        Err(Error::InvalidInput { .. })
     ));
     assert_eq!(server.state.event_reads.load(Ordering::SeqCst), before);
-    let equivalent = EventFilter::new([EventKind::ConfigurationSaved, EventKind::StateChanged])?;
+    let equivalent =
+        EventFilter::from_set([EventKind::ConfigurationSaved, EventKind::StateChanged])?;
     let mut resumed = client
+        .sync()
         .subscribe_events(
-            fast()?
-                .resume_from(cursor)?
-                .source(verysync_sidecar::sync::EventSource::Filtered(equivalent))?,
+            verysync_sidecar::sync::ManagementEventSource::new(
+                verysync_sidecar::sync::EventSource::Filtered(equivalent),
+                Some(cursor),
+            )?,
+            fast()?,
         )
         .await?;
     assert!(
-        matches!(next(&mut resumed).await?,EventStreamItem::Gap(g) if g.reason==EventGapReason::ResumedContinuityUnverified&&g.resume_from.source==EventSource::Filtered(filter.clone()))
+        matches!(next(&mut resumed).await?,EventStreamItem::Gap(g) if g.reason==EventGapReason::ResumedContinuityUnverified&&g.resume_from.source()==&EventSource::Filtered(filter.clone()))
     );
     resumed.close().await?;
     let state = server.state.clone();
@@ -1175,17 +1305,25 @@ async fn blank_generations_cannot_be_minted_or_resumed() -> TestResult {
     for blank in ["", " \t "] {
         *server.state.generation.lock().unwrap() = blank.into();
         assert!(matches!(
-            client.subscribe_events(fast()?).await,
-            Err(Error::EventGenerationChanged)
-        ));
-        assert!(fast()?
-            .resume_from(EventCursor {
-                source: EventSource::Standard,
-                device_id: DeviceId::parse(ID)?,
-                engine_started_at: Some(blank.into()),
-                last_id: 1,
+            client
+                .sync()
+                .subscribe_events(
+                    verysync_sidecar::sync::ManagementEventSource::default(),
+                    fast()?
+                )
+                .await,
+            Err(Error::StateChanged {
+                kind: verysync_sidecar::operation::ChangeKind::Generation,
+                ..
             })
-            .is_err());
+        ));
+        assert!(EventCursor::new(
+            EventSource::Standard,
+            DeviceId::parse(ID)?,
+            Some(blank.into()),
+            1
+        )
+        .is_err());
     }
     server.finish().await
 }
@@ -1201,4 +1339,35 @@ async fn queued_duplicate_scans_reach_the_final_counter() -> TestResult {
         .await?;
     assert_eq!(server.state.scan_requests.load(Ordering::SeqCst), 0);
     server.finish_with_scans(2).await
+}
+
+#[tokio::test]
+async fn malformed_partial_content_keeps_the_scanner_status_and_wire_body() -> TestResult {
+    use crate::mock_server::{identity, linux_version, Reply, ScriptedServer};
+    let mut partial = Reply::json(json!([event(1, "First"), event(2, "Second")]));
+    partial.status = 206;
+    let body = partial.body.clone();
+    let server = ScriptedServer::start(vec![
+        linux_version(),
+        identity(),
+        linux_version(),
+        identity(),
+        partial,
+    ])
+    .await?;
+    let client = Client::connect(server.options()?).await?;
+    let error = client
+        .sync()
+        .subscribe_events(Default::default(), fast()?)
+        .await
+        .err()
+        .ok_or("accepted two frames for a one-frame head")?;
+    assert!(matches!(error, Error::InvalidResponse { .. }));
+    assert_eq!(error.http_status(), Some(206));
+    assert_eq!(error.response().unwrap().body_bytes(), body);
+    assert!(!format!("{error:?}").contains(KEY));
+    let requests = server.finish().await?;
+    assert_eq!(requests.len(), 5);
+    assert!(requests[4].starts_with("GET /prefix/rest/events?"));
+    Ok(())
 }

@@ -1,7 +1,12 @@
+use super::{
+    http::{pure_os_error, ObservedHeaders},
+    limits::{MAX_RETRY_BUDGETS, RETRY_BUDGETS_SHRINK_WATERMARK},
+};
 use crate::{
     operation_options::OperationContext, upgrade_receipt::UpgradeAttempt, Client, DeviceId, Error,
     ReadRetryDecision, Result,
 };
+use std::io::ErrorKind;
 use std::{
     collections::{HashMap, VecDeque},
     future::Future,
@@ -19,7 +24,14 @@ impl ReadRetryBudget {
         static BUDGETS: OnceLock<Mutex<HashMap<DeviceId, Arc<ReadRetryBudget>>>> = OnceLock::new();
         let budgets = BUDGETS.get_or_init(Mutex::default);
         let mut budgets = budgets.lock().unwrap_or_else(|error| error.into_inner());
-        let now = Instant::now();
+        Self::reserve_entry(&mut budgets, id, Instant::now())
+    }
+
+    fn reserve_entry(
+        budgets: &mut HashMap<DeviceId, Arc<Self>>,
+        id: &DeviceId,
+        now: Instant,
+    ) -> Arc<Self> {
         // Keep short-lived reservations across independently opened handles.
         // Retire inactive entries after the same rolling window.
         budgets.retain(|_, budget| {
@@ -31,6 +43,18 @@ impl ReadRetryBudget {
                     .back()
                     .is_some_and(|used| now.duration_since(*used) < Self::WINDOW)
         });
+        if budgets.len() <= RETRY_BUDGETS_SHRINK_WATERMARK
+            && budgets.capacity() > MAX_RETRY_BUDGETS / 2
+        {
+            budgets.shrink_to(RETRY_BUDGETS_SHRINK_WATERMARK);
+        }
+        if let Some(budget) = budgets.get(id) {
+            return budget.clone();
+        }
+        if budgets.len() >= MAX_RETRY_BUDGETS {
+            // Keep retry admission bounded per connection even at saturation.
+            return Arc::default();
+        }
         Arc::clone(budgets.entry(id.clone()).or_default())
     }
 
@@ -65,38 +89,77 @@ fn retryable_read(error: &Error) -> bool {
     retryable_connection(error, false)
 }
 
+#[derive(Default)]
+pub(crate) struct RetryFacts {
+    connect: bool,
+    eof: bool,
+    body: bool,
+}
+
+pub(crate) fn capture(
+    source: &reqwest::Error,
+) -> (RetryFacts, Option<ErrorKind>, Option<std::io::Error>) {
+    use std::error::Error as _;
+    let mut facts = RetryFacts {
+        connect: source.is_connect(),
+        eof: false,
+        body: source.is_body(),
+    };
+    let mut cause = source.source();
+    while let Some(error) = cause {
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            facts.eof = io.kind() == ErrorKind::UnexpectedEof;
+            let leaf = pure_os_error(io).map(|e| {
+                e.raw_os_error()
+                    .map_or_else(|| e.kind().into(), std::io::Error::from_raw_os_error)
+            });
+            return (facts, Some(io.kind()), leaf);
+        }
+        cause = error.source();
+        if cause.is_none() && !facts.connect {
+            facts.eof = error.to_string() == "connection closed before message completed";
+        }
+    }
+    (facts, None, None)
+}
+
+pub(crate) fn transient_read(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Timeout {
+            source: Some(_),
+            ..
+        }
+    ) || matches!(error,Error::Transport { source,.. } if source.retry_facts().body || retryable_read(error) || interrupted_read(error))
+}
+
 fn retryable_connection(error: &Error, reloading_socket: bool) -> bool {
-    use std::{error::Error as _, io::ErrorKind};
     match error {
         Error::Timeout { .. } => true,
-        Error::Transport { source, .. } if source.is_connect() => {
-            let mut cause = source.source();
-            while let Some(error) = cause {
-                if let Some(io) = error.downcast_ref::<std::io::Error>() {
-                    // VerySync unlinks its Unix socket while reloading the GUI.
-                    return (reloading_socket && io.kind() == ErrorKind::NotFound)
-                        || matches!(
-                            io.kind(),
+        Error::Transport { source, .. } => {
+            let facts = source.retry_facts();
+            facts.connect
+                && ((reloading_socket && source.io_error_kind() == Some(ErrorKind::NotFound))
+                    || matches!(
+                        source.io_error_kind(),
+                        Some(
                             ErrorKind::ConnectionRefused
                                 | ErrorKind::ConnectionReset
                                 | ErrorKind::ConnectionAborted
-                        );
-                }
-                cause = error.source();
-            }
-            false
+                        )
+                    ))
         }
         _ => false,
     }
 }
 
 tokio::task_local! {
-    static RESPONSE_STATUS: std::cell::Cell<Option<u16>>;
+    static RESPONSE_STATUS: ObservedHeaders;
 }
 
 pub(super) fn observe_headers(status: u16) {
     // Ordinary requests have no active retry scope.
-    let _ = RESPONSE_STATUS.try_with(|slot| slot.set(Some(status)));
+    let _ = RESPONSE_STATUS.try_with(|slot| slot.observe_headers(status));
 }
 
 pub(crate) struct FirstRead(Option<u16>);
@@ -106,41 +169,29 @@ impl FirstRead {
     // erase headers already received by any of the sequential subreads.
     pub(crate) async fn observe<T>(read: impl Future<Output = Result<T>>) -> (Self, Result<T>) {
         RESPONSE_STATUS
-            .scope(std::cell::Cell::new(None), async {
+            .scope(ObservedHeaders::default(), async {
                 let result = read.await;
-                (Self(RESPONSE_STATUS.with(std::cell::Cell::get)), result)
+                (Self(RESPONSE_STATUS.with(|slot| slot.snapshot().0)), result)
             })
             .await
     }
 }
 
 fn interrupted_read(error: &Error) -> bool {
-    use std::{error::Error as _, io::ErrorKind};
     let Error::Transport { source, .. } = error else {
         return false;
     };
-    if source.is_connect() {
-        return false;
-    }
-    let mut cause = source.source();
-    while let Some(error) = cause {
-        if let Some(io) = error.downcast_ref::<std::io::Error>() {
-            return matches!(
-                io.kind(),
-                ErrorKind::ConnectionReset
-                    | ErrorKind::ConnectionAborted
-                    | ErrorKind::BrokenPipe
-                    | ErrorKind::UnexpectedEof
-            );
-        }
-        // reqwest does not expose hyper's typed incomplete-message predicate.
-        // Accept only its exact terminal EOF diagnostic. Unknown causes fail closed.
-        if error.source().is_none() {
-            return error.to_string() == "connection closed before message completed";
-        }
-        cause = error.source();
-    }
-    false
+    let facts = source.retry_facts();
+    !facts.connect
+        && (facts.eof
+            || matches!(
+                source.io_error_kind(),
+                Some(
+                    ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::BrokenPipe
+                )
+            ))
 }
 
 /// Only these named reads can run a second attempt. No raw builder,
@@ -270,7 +321,7 @@ async fn cloned_device_budgets_share_four_slots_until_expiry() {
 pub(crate) fn retryable_download(error: &Error) -> bool {
     retryable_read(error)
         || interrupted_read(error)
-        || matches!(error,Error::Transport{source,..} if source.is_timeout() || source.is_body())
+        || matches!(error,Error::Transport { source,.. } if source.retry_facts().body)
 }
 
 #[cfg(all(test, unix))]
@@ -287,10 +338,7 @@ async fn missing_gui_socket_is_transient_only_during_socket_reload() {
         .await
         .unwrap_err();
     assert!(source.is_connect() && source.is_request());
-    let error = Error::Transport {
-        operation: "read version",
-        source,
-    };
+    let error = super::http::transport_error("read version", source);
     assert!(retryable_connection(&error, true));
     assert!(!retryable_read(&error));
     assert!(!interrupted_read(&error));
@@ -348,4 +396,44 @@ async fn pooled_http_disconnect_before_headers_allows_an_idempotent_read_retry()
     })
     .await
     .unwrap();
+}
+
+#[test]
+fn saturated_registry_preserves_live_budgets_and_shrinks_after_expiry() {
+    fn device(index: usize) -> DeviceId {
+        let mut bytes = b"CAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA".to_vec();
+        for (place, byte) in bytes.iter_mut().take(4).enumerate() {
+            *byte = b'A' + ((index >> (4 * place)) & 15) as u8;
+        }
+        DeviceId::parse(std::str::from_utf8(&bytes).unwrap()).unwrap()
+    }
+    let mut budgets = HashMap::new();
+    let live = Arc::new(ReadRetryBudget::default());
+    for index in 0..MAX_RETRY_BUDGETS {
+        budgets.insert(device(index), live.clone());
+    }
+    let now = Instant::now();
+    let capacity = budgets.capacity();
+    let overflow = device(MAX_RETRY_BUDGETS);
+    let independent = ReadRetryBudget::reserve_entry(&mut budgets, &overflow, now);
+    assert!(!Arc::ptr_eq(
+        &independent,
+        &ReadRetryBudget::reserve_entry(&mut budgets, &overflow, now)
+    ));
+    assert!(Arc::ptr_eq(
+        &live,
+        &ReadRetryBudget::reserve_entry(&mut budgets, &device(0), now)
+    ));
+    assert_eq!(budgets.len(), 4096);
+    for budget in budgets.values_mut() {
+        *budget = Arc::default();
+        assert!(budget.take());
+    }
+    ReadRetryBudget::reserve_entry(
+        &mut budgets,
+        &overflow,
+        Instant::now() + ReadRetryBudget::WINDOW,
+    );
+    assert_eq!(budgets.len(), 1);
+    assert!(budgets.capacity() < capacity);
 }

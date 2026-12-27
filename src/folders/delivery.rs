@@ -25,16 +25,34 @@ impl DeliveryFile {
     /// Record an expected portable folder-relative path and its content.
     /// Slash separates components. Dot segments, backslashes and empty
     /// components are rejected; individual targets can have stricter rules.
-    pub fn new(path: &str, bytes: u64, sha256: [u8; 32]) -> Result<Self> {
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if a delivery component is invalid. Returns `LimitExceeded` when
+    /// input exceeds its size budget.
+    pub fn new(path: &crate::RelativeSubpath, bytes: u64, sha256: [u8; 32]) -> Result<Self> {
+        let path = path.as_str();
         let components = path.split('/');
-        if path.len() > 4096
-            || components.clone().take(129).count() > 128
-            || components.clone().any(|part| {
-                part.is_empty() || matches!(part, "." | "..") || part.contains(['\\', '\0'])
-            })
-        {
-            return Err(Error::InvalidPath {
-                reason: "delivery files require bounded portable relative paths",
+        let context = || crate::error::context!("DeliveryFile::new", Validate, Some("path"));
+        if path.len() > 4096 {
+            return Err(Error::LimitExceeded {
+                resource: crate::LimitResource::PathBytes,
+                limit: 4096,
+                context: context(),
+            });
+        }
+        if components.clone().take(129).count() > 128 {
+            return Err(Error::LimitExceeded {
+                resource: crate::LimitResource::InputItems,
+                limit: 128,
+                context: context(),
+            });
+        }
+        if path.contains('\\') {
+            return Err(Error::InvalidInput {
+                reason: "delivery files require portable relative paths",
+                issue: crate::InputIssue::Format,
+                context: context(),
             });
         }
         Ok(Self {
@@ -79,41 +97,83 @@ pub struct DeliveryBatch {
     pub(crate) fingerprint: [u8; 32],
 }
 
+pub(crate) fn validate_delivery_files(
+    files: &[DeliveryFile],
+    context: crate::ErrorContext,
+) -> Result<()> {
+    if files.len() > 1024 {
+        return Err(Error::LimitExceeded {
+            resource: crate::LimitResource::InputItems,
+            limit: 1024,
+            context,
+        });
+    }
+    let mut paths = BTreeSet::new();
+    if files.is_empty() || files.iter().any(|file| !paths.insert(&file.components)) {
+        return Err(Error::invalid_input(
+            "delivery requires distinct, nonempty file selections",
+            context,
+        ));
+    }
+    Ok(())
+}
+
 impl DeliveryBatch {
     /// Select up to 1,024 distinct paths and 16 distinct receiving devices.
     /// Expectations must come from a trusted source. A later byte match does
     /// not establish which transport supplied those bytes or caused a write.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the delivery selection is empty or contains conflicting paths.
+    /// Returns `LimitExceeded` when input exceeds its size budget.
     pub fn new(
         source: DeviceId,
         folder: FolderId,
         files: Vec<DeliveryFile>,
         recipients: impl IntoIterator<Item = (DeviceId, FolderId)>,
     ) -> Result<Self> {
-        if !(1..=1024).contains(&files.len())
-            || files
-                .iter()
-                .map(|file| &file.components)
-                .collect::<BTreeSet<_>>()
-                .len()
-                != files.len()
-        {
-            return Err(invalid("delivery requires 1 through 1024 distinct files"));
-        }
+        super::validate_write_id(
+            &folder,
+            crate::error::context!("DeliveryBatch::new", Validate, Some("folder")),
+        )?;
+        validate_delivery_files(
+            &files,
+            crate::error::context!("DeliveryBatch::new", Validate, Some("files")),
+        )?;
+        let at_recipients =
+            || crate::error::context!("DeliveryBatch::new", Validate, Some("recipients"));
         let mut targets = BTreeMap::new();
         for (recipient, recipient_folder) in recipients {
-            if targets.len() == 16
-                || recipient == source
-                || targets.insert(recipient, recipient_folder).is_some()
-            {
-                return Err(invalid("delivery receivers must be distinct from each other and the source, with a limit of 16"));
+            if targets.len() == 16 {
+                return Err(Error::LimitExceeded {
+                    resource: crate::LimitResource::InputItems,
+                    limit: 16,
+                    context: at_recipients(),
+                });
+            }
+            super::validate_write_id(&recipient_folder, at_recipients())?;
+            if recipient == source || targets.insert(recipient, recipient_folder).is_some() {
+                return Err(Error::invalid_input(
+                    "delivery receivers must be distinct from each other and the source",
+                    at_recipients(),
+                ));
             }
         }
         if targets.is_empty() {
-            return Err(invalid("delivery requires at least one selected receiver"));
+            return Err(Error::invalid_input(
+                "delivery requires at least one selected receiver",
+                at_recipients(),
+            ));
         }
         let bytes =
             serde_json::to_vec(&("verysync-delivery-v1", &source, &folder, &files, &targets))
-                .map_err(|_| invalid("could not encode the delivery batch fingerprint"))?;
+                .map_err(|_| {
+                    crate::Error::invalid_input(
+                        "could not encode the delivery batch fingerprint",
+                        crate::error::context!("DeliveryBatch::new", Validate, None),
+                    )
+                })?;
         Ok(Self {
             source,
             folder,
@@ -146,8 +206,13 @@ impl fmt::Debug for DeliveryBatch {
 /// A receiving-end observation that the application chooses to trust. A
 /// receipt carries no credentials or control authority. Its encoding does
 /// not authenticate the person or service that produced it.
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+///
+/// Load stored bytes with [Self::decode] so size and batch checks always run.
+/// ```compile_fail,E0277
+/// use verysync_sidecar::folders::DeliveryReceipt;
+/// let _ = serde_json::from_slice::<DeliveryReceipt>(b"{}");
+/// ```
+#[derive(Clone, Serialize)]
 #[must_use]
 pub struct DeliveryReceipt {
     pub(crate) schema: u16,
@@ -160,10 +225,34 @@ pub struct DeliveryReceipt {
     pub(crate) received: ResourceFileState,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireReceipt {
+    schema: u16,
+    batch: [u8; 32],
+    device: DeviceId,
+    folder: FolderId,
+    file: usize,
+    started: SystemTime,
+    finished: SystemTime,
+    received: ResourceFileState,
+}
+
+pub(crate) enum ReceiptField {
+    Batch,
+    File,
+    Started,
+    Finished,
+}
+
 impl DeliveryReceipt {
     /// Bind trusted receiving-side evidence to a selected file and recipient.
     /// The start and finish are the observation interval on a clock comparable
     /// with the caller's. An instantaneous reading can use the same time twice.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the witness does not match the selected batch entry.
     pub fn witnessed(
         batch: &DeliveryBatch,
         device: DeviceId,
@@ -175,7 +264,12 @@ impl DeliveryReceipt {
         let folder = batch
             .targets
             .get(&device)
-            .ok_or_else(|| invalid("the witness device is not a selected receiver"))?
+            .ok_or_else(|| {
+                crate::Error::invalid_input(
+                    "the witness device is not a selected receiver",
+                    crate::error::context!("DeliveryReceipt::witnessed", Validate, Some("device")),
+                )
+            })?
             .clone();
         let receipt = Self {
             schema: 1,
@@ -187,7 +281,20 @@ impl DeliveryReceipt {
             finished,
             received,
         };
-        receipt.validate_for(batch)?;
+        receipt.validate_for(batch, |field| match field {
+            ReceiptField::File => {
+                crate::error::context!("DeliveryReceipt::witnessed", Validate, Some("file"))
+            }
+            ReceiptField::Started => {
+                crate::error::context!("DeliveryReceipt::witnessed", Validate, Some("started"))
+            }
+            ReceiptField::Finished => {
+                crate::error::context!("DeliveryReceipt::witnessed", Validate, Some("finished"))
+            }
+            ReceiptField::Batch => {
+                crate::error::context!("DeliveryReceipt::witnessed", Validate, Some("batch"))
+            }
+        })?;
         Ok(receipt)
     }
 
@@ -202,34 +309,76 @@ impl DeliveryReceipt {
     }
 
     /// Store a versioned evidence record. Treat the bytes as application data.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if serialization fails or `LimitExceeded` if the receipt exceeds
+    /// its byte budget.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        serde_json::to_vec(self).map_err(|_| invalid("could not encode the delivery receipt"))
+        let bytes = serde_json::to_vec(self).map_err(|_| {
+            Error::invalid_input(
+                "could not encode the delivery receipt",
+                crate::error::context!("DeliveryReceipt::encode", Validate, None),
+            )
+        })?;
+        Self::check_size(
+            bytes.len(),
+            crate::error::context!("DeliveryReceipt::encode", Validate, None),
+        )?;
+        Ok(bytes)
     }
 
     /// Read a versioned receipt and validate its batch, path index and receiver.
     /// The application still decides whether to trust its storage or producer.
+    ///
+    /// # Errors
+    ///
+    /// Returns `LimitExceeded` for oversized input or `InvalidInput` if the receipt is malformed,
+    /// unsupported or internally inconsistent.
     pub fn decode(batch: &DeliveryBatch, bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > 8192 {
-            return Err(invalid("the delivery receipt exceeds its size limit"));
-        }
-        let receipt: Self = serde_json::from_slice(bytes)
-            .map_err(|_| invalid("the delivery receipt could not be decoded"))?;
-        receipt.validate_for(batch)?;
+        let at_bytes =
+            || crate::error::context!("DeliveryReceipt::decode", Validate, Some("bytes"));
+        Self::check_size(bytes.len(), at_bytes())?;
+        let wire: WireReceipt = serde_json::from_slice(bytes).map_err(|_| {
+            Error::invalid_input("the delivery receipt could not be decoded", at_bytes())
+        })?;
+        let receipt = Self {
+            schema: wire.schema,
+            batch: wire.batch,
+            device: wire.device,
+            folder: wire.folder,
+            file: wire.file,
+            started: wire.started,
+            finished: wire.finished,
+            received: wire.received,
+        };
+        receipt.validate_for(batch, |_| at_bytes())?;
         Ok(receipt)
     }
 
-    pub(crate) fn validate_for(&self, batch: &DeliveryBatch) -> Result<()> {
-        if self.schema != 1
+    pub(crate) fn validate_for(
+        &self,
+        batch: &DeliveryBatch,
+        context: impl FnOnce(ReceiptField) -> crate::ErrorContext,
+    ) -> Result<()> {
+        let field = if self.schema != 1
             || self.batch != batch.fingerprint
             || batch.targets.get(&self.device) != Some(&self.folder)
-            || self.file >= batch.files.len()
-            || self.started > self.finished
         {
-            return Err(invalid(
-                "the delivery receipt does not match this batch, receiver, file, or time interval",
-            ));
-        }
-        Ok(())
+            ReceiptField::Batch
+        } else if self.file >= batch.files.len() {
+            ReceiptField::File
+        } else if self.started < SystemTime::UNIX_EPOCH {
+            ReceiptField::Started
+        } else if self.finished < SystemTime::UNIX_EPOCH || self.started > self.finished {
+            ReceiptField::Finished
+        } else {
+            return Ok(());
+        };
+        Err(Error::invalid_input(
+            "the delivery receipt does not match this batch, receiver, file, or time interval",
+            context(field),
+        ))
     }
 }
 
@@ -307,7 +456,6 @@ pub struct DeliveryRecipientReport {
 
 /// Read-only result for the exact delivery batch. The SDK does not start a
 /// scan, issue a second transfer, or claim that it caused a pre-existing match.
-#[derive(Debug)]
 #[non_exhaustive]
 #[must_use]
 pub struct DeliveryReport {
@@ -320,6 +468,7 @@ pub struct DeliveryReport {
     /// The overall receiver observation ended before all selected reads returned.
     pub observation_error: Option<Error>,
 }
+crate::internal::redact::private_debug!(DeliveryReport);
 
 /// Verification required for a scan requested to deliver a known file batch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -345,7 +494,7 @@ pub struct DeliveryScanReport {
     pub write: crate::ManagementWriteEvidence,
     /// Original reply or preflight error. An inner empty value means the
     /// file state already matched everywhere without a new scan.
-    pub original: Result<Option<crate::ResponseDiagnostic>>,
+    pub original: Result<Option<crate::ResponseReceipt>>,
     /// Most recent receiving-side verification after submission, if available.
     pub observed: Option<DeliveryReport>,
     /// Why observation stopped before a complete batch could be verified.
@@ -488,6 +637,202 @@ pub(crate) fn reconcile_delivery(
     }
 }
 
-fn invalid(reason: &'static str) -> Error {
-    Error::InvalidConfiguration { reason }
+impl DeliveryReceipt {
+    fn check_size(size: usize, context: crate::ErrorContext) -> Result<()> {
+        crate::internal::validate::bounded(
+            size,
+            crate::internal::limits::MAX_STANDARD_RECEIPT_BYTES,
+            "the delivery receipt exceeds its size limit",
+        )
+        .map_err(|failure| {
+            crate::core::bounded_input(
+                failure,
+                crate::LimitResource::ReceiptBytes,
+                crate::InputIssue::Format,
+                context,
+            )
+        })
+    }
+}
+#[test]
+fn delivery_receipt_rejects_pre_epoch_and_oversized_frames() -> Result<()> {
+    let source = DeviceId::parse(&["AAAAAAA"; 8].join("-"))?;
+    let recipient = DeviceId::parse(&["BBBBBBB"; 8].join("-"))?;
+    let folder = FolderId::parse("test")?;
+    let batch = DeliveryBatch::new(
+        source,
+        folder.clone(),
+        vec![DeliveryFile::new(
+            &crate::RelativeSubpath::parse("file")?,
+            0,
+            [0; 32],
+        )?],
+        [(recipient.clone(), folder)],
+    )?;
+    let epoch = SystemTime::UNIX_EPOCH;
+    let record = |start| {
+        DeliveryReceipt::witnessed(
+            &batch,
+            recipient.clone(),
+            0,
+            start,
+            epoch,
+            ResourceFileState::Missing,
+        )
+    };
+    assert!(record(epoch - std::time::Duration::from_secs(1)).is_err());
+    let mut bytes = record(epoch)?.encode()?;
+    bytes.resize(8192, b' ');
+    assert!(DeliveryReceipt::decode(&batch, &bytes).is_ok());
+    bytes.push(b' ');
+    assert!(matches!(
+        DeliveryReceipt::decode(&batch, &bytes),
+        Err(crate::Error::LimitExceeded {
+            resource: crate::LimitResource::ReceiptBytes,
+            limit: 8192,
+            ..
+        })
+    ));
+    let mut oversized = record(epoch)?;
+    oversized.folder = FolderId::parse(&"x".repeat(8192))?;
+    assert!(matches!(
+        oversized.encode(),
+        Err(crate::Error::LimitExceeded {
+            resource: crate::LimitResource::ReceiptBytes,
+            limit: 8192,
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn batch_and_receipt_errors_identify_the_rejected_input() -> Result<()> {
+    let source = DeviceId::parse(&["AAAAAAA"; 8].join("-"))?;
+    let folder = FolderId::parse("test")?;
+    let files = (0..1025)
+        .map(|index| {
+            DeliveryFile::new(
+                &crate::RelativeSubpath::parse(&format!("file-{index}"))?,
+                0,
+                [0; 32],
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let recipients = ('B'..='R')
+        .map(|letter| {
+            let group = letter.to_string().repeat(7);
+            Ok((
+                DeviceId::parse(&[group.as_str(); 8].join("-"))?,
+                folder.clone(),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let batch =
+        |files, recipients| DeliveryBatch::new(source.clone(), folder.clone(), files, recipients);
+    let file = files[0].clone();
+    let receiver = recipients[0].clone();
+    for (error, argument, ceiling) in [
+        (
+            batch(files, vec![receiver.clone()]).unwrap_err(),
+            "files",
+            1024,
+        ),
+        (
+            batch(vec![file.clone()], recipients).unwrap_err(),
+            "recipients",
+            16,
+        ),
+    ] {
+        assert!(
+            matches!(error, Error::LimitExceeded { resource: crate::LimitResource::InputItems, limit, .. } if limit == ceiling)
+        );
+        assert_eq!(error.location().entry(), "DeliveryBatch::new");
+        assert_eq!(error.location().parameter(), Some(argument));
+    }
+    for (files, targets, argument) in [
+        (vec![], vec![receiver.clone()], "files"),
+        (vec![file.clone(); 2], vec![receiver.clone()], "files"),
+        (vec![file.clone()], vec![], "recipients"),
+        (vec![file.clone()], vec![receiver.clone(); 2], "recipients"),
+        (
+            vec![file.clone()],
+            vec![(source.clone(), folder.clone())],
+            "recipients",
+        ),
+    ] {
+        let error = batch(files, targets).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert_eq!(error.location().entry(), "DeliveryBatch::new");
+        assert_eq!(error.location().parameter(), Some(argument));
+    }
+    let batch = batch(vec![file], vec![receiver.clone()])?;
+    let epoch = SystemTime::UNIX_EPOCH;
+    let witnessed = |index, started, finished| {
+        DeliveryReceipt::witnessed(
+            &batch,
+            receiver.0.clone(),
+            index,
+            started,
+            finished,
+            ResourceFileState::Missing,
+        )
+    };
+    let earlier = epoch - std::time::Duration::from_secs(1);
+    for (index, start, end, argument) in [
+        (1, epoch, epoch, "file"),
+        (0, earlier, epoch, "started"),
+        (0, epoch, earlier, "finished"),
+        (
+            0,
+            epoch + std::time::Duration::from_secs(1),
+            epoch,
+            "finished",
+        ),
+    ] {
+        let error = witnessed(index, start, end).unwrap_err();
+        assert!(matches!(
+            error,
+            Error::InvalidInput {
+                issue: crate::InputIssue::Format,
+                ..
+            }
+        ));
+        assert_eq!(error.location().entry(), "DeliveryReceipt::witnessed");
+        assert_eq!(error.location().parameter(), Some(argument));
+    }
+    let receipt = witnessed(0, epoch, epoch)?;
+    let mut frame = serde_json::to_value(&receipt).expect("serialize receipt");
+    frame["file"] = 1.into();
+    let invalid_index = frame.to_string();
+    frame["file"] = 0.into();
+    frame["extra"] = true.into();
+    for bytes in [
+        b"{".as_slice(),
+        invalid_index.as_bytes(),
+        frame.to_string().as_bytes(),
+    ] {
+        let error = DeliveryReceipt::decode(&batch, bytes).unwrap_err();
+        assert!(matches!(
+            error,
+            Error::InvalidInput {
+                issue: crate::InputIssue::Format,
+                ..
+            }
+        ));
+        assert_eq!(error.location().entry(), "DeliveryReceipt::decode");
+        assert_eq!(error.location().parameter(), Some("bytes"));
+    }
+    let error = DeliveryReceipt::decode(&batch, &[0; 8193]).unwrap_err();
+    assert!(matches!(
+        error,
+        Error::LimitExceeded {
+            resource: crate::LimitResource::ReceiptBytes,
+            limit: 8192,
+            ..
+        }
+    ));
+    assert_eq!(error.location().entry(), "DeliveryReceipt::decode");
+    assert_eq!(error.location().parameter(), Some("bytes"));
+    Ok(())
 }

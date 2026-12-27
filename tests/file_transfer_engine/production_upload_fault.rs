@@ -26,7 +26,7 @@ pub(super) async fn run(
     // The proxy uses the existing dedicated API key and origin; neither is logged.
     let raw = engine
         .client()
-        .raw_request(&verysync_sidecar::raw::RawRequest::new(
+        .raw_request(verysync_sidecar::raw::RawRequest::new(
             verysync_sidecar::raw::RawMethod::Get,
             ["rest", "config", "gui"],
             verysync_sidecar::raw::RequestEffect::ReadOnly,
@@ -97,15 +97,19 @@ pub(super) async fn run(
     fs::write(&source, SAMPLE)?;
     let output = native_files.join(TARGET);
     assert!(!output.exists());
-    let remote = selected_volume.clone().child(TARGET)?;
+    let remote = selected_volume
+        .clone()
+        .child(&verysync_sidecar::files::PathSegment::parse(TARGET).unwrap())?;
     let receipt = client
         .files()
         .upload_file_and_verify(
             &remote,
-            &source,
+            &verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap(),
             ResourceUploadConflict::RejectExisting,
-            1024,
-            OperationOptions::new(Duration::from_secs(15)),
+            verysync_sidecar::ByteLimit::new(1024).unwrap(),
+            OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
+            ),
         )
         .await?;
     let total = tokio::time::timeout(Duration::from_secs(5), server.finish()).await??;

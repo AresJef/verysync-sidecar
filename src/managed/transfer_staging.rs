@@ -6,15 +6,155 @@ use std::{
     fs::{self, File},
     io::{self, Read, Seek, Write},
     path::{Component, Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
-use crate::internal::fs_safe;
+use crate::file_transfers::{StagingAutoCleanup, StagingQuota};
+use crate::internal::{
+    fs_safe,
+    limits::{DEFAULT_INVENTORY_LIMIT, MAX_INVENTORY_LIMIT, MAX_READ_DIR_HARD_CAP},
+};
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant, SystemTime};
 
 use super::native;
 use crate::{DownloadStagingToken, Error, Result};
 
+// Direct output works without the optional archive download feature.
+pub(crate) struct DirectOutput {
+    parent: native::Directory,
+    directory: File,
+    path: PathBuf,
+    file: File,
+    stamp: native::FileStamp,
+    cleanup: bool,
+}
+
+impl DirectOutput {
+    pub(crate) fn create(path: PathBuf) -> io::Result<Self> {
+        let root = path
+            .parent()
+            .ok_or_else(|| io::Error::other("missing output parent"))?;
+        let parent = native::Directory::walk(root)?;
+        let directory = native::download_parent(root)?;
+        if native::observed_file_stamp(&directory)?.identity != parent.identity()? {
+            return Err(io::Error::other("resource parent changed"));
+        }
+        let file = native::create_direct_output(&directory, &path)?;
+        let stamp = native::observed_file_stamp(&file)?;
+        let output = Self {
+            parent,
+            directory,
+            path,
+            file,
+            stamp,
+            cleanup: true,
+        };
+        output.verify()?;
+        Ok(output)
+    }
+
+    fn verify(&self) -> io::Result<()> {
+        self.parent.verify_identity()?;
+        if self.stamp.links != 1 || native::observed_file_stamp(&self.file)? != self.stamp {
+            return Err(io::Error::other("resource output changed"));
+        }
+        #[cfg(unix)]
+        {
+            let name = self
+                .path
+                .file_name()
+                .ok_or_else(|| io::Error::other("missing output name"))?;
+            let current = self.parent.open_regular_in(Path::new(name))?;
+            if native::observed_file_stamp(&current)? != self.stamp {
+                return Err(io::Error::other("resource output was replaced"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write(&mut self, mut block: &[u8]) -> io::Result<()> {
+        while !block.is_empty() {
+            self.verify()?;
+            let written = self.file.write(block)?;
+            if written == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            let expected = self
+                .stamp
+                .bytes
+                .checked_add(written as u64)
+                .ok_or_else(|| io::Error::other("resource length overflow"))?;
+            let stamp = native::observed_file_stamp(&self.file)?;
+            if stamp.bytes != expected || stamp.identity != self.stamp.identity || stamp.links != 1
+            {
+                return Err(io::Error::other("resource output changed during a write"));
+            }
+            self.stamp = stamp;
+            block = &block[written..];
+        }
+        Ok(())
+    }
+
+    pub(crate) fn flush(mut self) -> io::Result<Self> {
+        self.file.flush()?;
+        self.verify()?;
+        Ok(self)
+    }
+
+    pub(crate) fn finish(mut self) {
+        self.cleanup = false;
+    }
+
+    pub(crate) fn discard(&mut self) -> io::Result<()> {
+        self.cleanup = false;
+        self.verify()?;
+        #[cfg(unix)]
+        native::private_directory(
+            self.path
+                .parent()
+                .ok_or_else(|| io::Error::other("missing parent"))?,
+            &self.directory.metadata()?,
+        )?;
+        native::remove_download_entry(&self.directory, &self.path, &self.file)
+    }
+}
+
+impl Drop for DirectOutput {
+    fn drop(&mut self) {
+        // Only cancellation loses the result channel. No accepted write can
+        // outlive this owner, even when a blocking task has been detached.
+        if self.cleanup {
+            let _ = self.discard();
+        }
+    }
+}
+
+impl DownloadStagingToken {
+    // The persistent directory key must be independent of display formatting.
+    pub(crate) fn to_hex(self) -> String {
+        crate::internal::hex_digest::encode_lower(self.as_bytes())
+    }
+}
+
+#[test]
+fn staging_key_is_fixed_width_lowercase_hex() {
+    let token = DownloadStagingToken::from_bytes([
+        0x0a, 0xbc, 0xde, 0xff, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+    ]);
+    assert_eq!(token.to_hex(), "0abcdeff000102030405060708090a0b");
+    let id = token
+        .to_hex()
+        .parse::<DownloadStagingId>()
+        .expect("canonical staging token");
+    assert_eq!(id.as_str(), token.to_hex());
+    assert!("A".repeat(32).parse::<DownloadStagingId>().is_err());
+}
+
+const QUOTA_LOCK: &str = ".verysync-staging-quota.lock";
 const PREFIX: &str = ".verysync-download-";
 const PART: &str = "download.part";
 const FILE_ANCHOR: &str = "payload.anchor";
@@ -25,22 +165,45 @@ const PUBLISHING: u8 = b'P';
 const HANDED_OFF: u8 = b'H';
 
 /// Opaque identifier for one verified download, usable after process restart.
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Eq, PartialEq, Hash)]
 pub struct DownloadStagingId(String);
+crate::internal::redact::private_debug!(DownloadStagingId);
+
+impl std::str::FromStr for DownloadStagingId {
+    type Err = Error;
+    fn from_str(value: &str) -> Result<Self> {
+        Self::parse(value).map_err(|error| {
+            crate::core::validation_at(
+                error,
+                crate::error::context!("DownloadStagingId::from_str", Validate, Some("value")),
+            )
+        })
+    }
+}
 
 impl DownloadStagingId {
     /// Parse the identifier returned by the staging inventory.
-    pub fn parse(id: &str) -> Result<Self> {
-        if id.len() != 32
-            || !id
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` unless the ID consists of 32 lowercase hexadecimal digits.
+    pub fn parse(value: &str) -> Result<Self> {
+        if value.len() != 32
+            || !value
                 .bytes()
                 .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
         {
-            return Err(Error::InvalidPath {
+            return Err(Error::InvalidInput {
                 reason: "invalid download staging identifier",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!(
+                    "DownloadStagingId::parse",
+                    Validate,
+                    Some("value")
+                ),
             });
         }
-        Ok(Self(id.to_owned()))
+        Ok(Self(value.to_owned()))
     }
 
     /// Return the portable identifier, without any local paths or remote data.
@@ -50,12 +213,6 @@ impl DownloadStagingId {
 
     fn directory(&self, parent: &Path) -> PathBuf {
         parent.join(format!("{PREFIX}{}", self.as_str()))
-    }
-}
-
-impl fmt::Display for DownloadStagingId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
     }
 }
 
@@ -115,6 +272,7 @@ pub(crate) struct DownloadStaging {
     directory: PathBuf,
     directory_handle: File,
     lease: Arc<fs_safe::LockedFile>,
+    handed_off: std::sync::Mutex<bool>,
     registration: Registration,
     token: DownloadStagingToken,
 }
@@ -181,9 +339,9 @@ impl UnsealedStaging {
         for entry in fs::read_dir(path)? {
             let entry = entry?;
             if !owned.iter().any(|(leaf, _)| *leaf == entry.path())
-                && !registration
+                && registration
                     .as_ref()
-                    .is_some_and(|(leaf, _)| *leaf == entry.path())
+                    .is_none_or(|(leaf, _)| *leaf != entry.path())
             {
                 return Err(io::Error::other(
                     "the unsealed download has an unknown entry",
@@ -217,22 +375,52 @@ fn check_staging_directory(path: &Path, expected: &File) -> io::Result<File> {
 }
 
 impl DownloadStaging {
+    #[cfg(test)]
     pub(crate) fn allocate(
         destination: &Path,
     ) -> std::result::Result<(Self, File), StagingSetupFailure> {
-        let parent = destination.parent().ok_or(Error::InvalidPath {
+        Self::allocate_with(
+            destination,
+            0,
+            StagingQuota::default(),
+            StagingAutoCleanup::Disabled,
+        )
+    }
+    pub(crate) fn allocate_with(
+        destination: &Path,
+        total: u64,
+        quota: StagingQuota,
+        cleanup: StagingAutoCleanup,
+    ) -> std::result::Result<(Self, File), StagingSetupFailure> {
+        let parent = destination.parent().ok_or(Error::InvalidInput {
             reason: "the download destination must name a file within an existing directory",
+            issue: crate::InputIssue::Format,
+            context: crate::error::context!("FilesClient::download_file_and_verify", Validate),
         })?;
-        let output = destination.file_name().ok_or(Error::InvalidPath {
+        let output = destination.file_name().ok_or(Error::InvalidInput {
             reason: "the download destination must have a filename",
+            issue: crate::InputIssue::Format,
+            context: crate::error::context!("FilesClient::download_file_and_verify", Validate),
         })?;
         let mut id = [0; 16];
-        getrandom::fill(&mut id).map_err(|_| Error::ManagedFailure {
-            reason: "could not create a private transfer identifier",
+        getrandom::fill(&mut id).map_err(|source| Error::RuntimeUnavailable {
+            kind: crate::RuntimeUnavailableKind::Entropy,
+            source: Some(crate::OpaqueError::new(
+                source,
+                crate::ErrorCategory::LocalSystem,
+            )),
+            context: crate::error::context!("FilesClient::download_file_and_verify", Dispatch),
         })?;
         let token = DownloadStagingToken::from_bytes(id);
-        let id = DownloadStagingId(token.to_string());
+        let id = DownloadStagingId(token.to_hex());
         let directory = id.directory(parent);
+        let _lock = admit_staging(destination, total, false, quota, cleanup).map_err(|error| {
+            StagingSetupFailure {
+                error,
+                staging_id: Some(token),
+                rollback_complete: false,
+            }
+        })?;
         native::create_directory(&directory).map_err(|source| StagingSetupFailure {
             error: local("create the private download directory", source),
             staging_id: Some(token),
@@ -281,6 +469,7 @@ impl DownloadStaging {
                 directory,
                 directory_handle: owned.directory,
                 lease: Arc::new(lease),
+                handed_off: std::sync::Mutex::new(false),
                 registration,
                 token,
             },
@@ -345,20 +534,35 @@ impl DownloadStaging {
     }
 
     fn mark(&self, phase: u8) -> Result<()> {
+        // A queued publication can wake after the async waiter hands the
+        // staging back to its caller. Never overwrite that terminal handoff.
+        let mut handed_off = self
+            .handed_off
+            .lock()
+            .map_err(|_| staging_rejected("download lifecycle lock is unavailable"))?;
+        if *handed_off {
+            return Err(staging_rejected(
+                "the download staging was handed to the caller",
+            ));
+        }
         let mut lease: &File = &self.lease;
         lease
             .rewind()
             .and_then(|()| lease.write_all(&[phase]))
             .and_then(|()| lease.sync_all())
-            .map_err(|source| local("save the private download lifecycle", source))
+            .map_err(|source| local("save the private download lifecycle", source))?;
+        *handed_off = phase == HANDED_OFF;
+        Ok(())
     }
 
     pub(crate) fn file_stamp(&self, file: &File, bytes: u64) -> Result<StagedFileStamp> {
         let stamp = native::observed_file_stamp(file)
             .map_err(|source| local("inspect the staged download handle", source))?;
         if stamp.bytes != bytes || stamp.links != 2 || stamp.identity != self.registration.payload {
-            return Err(Error::ResourceTransferRejected {
+            return Err(Error::PreconditionFailed {
                 reason: "the private download file changed before verification",
+                condition: crate::Precondition::TransferContract,
+                context: crate::error::context!("FilesClient::download_file_and_verify", Preflight),
             });
         }
         Ok(StagedFileStamp(stamp))
@@ -372,8 +576,10 @@ impl DownloadStaging {
         let current = native::observed_file_stamp(&opened)
             .map_err(|source| local("inspect the staged download path", source))?;
         if original != current || current != expected.0 {
-            return Err(Error::ResourceTransferRejected {
+            return Err(Error::PreconditionFailed {
                 reason: "the private download file changed before publication",
+                condition: crate::Precondition::TransferContract,
+                context: crate::error::context!("FilesClient::download_file_and_verify", Preflight),
             });
         }
         Ok(())
@@ -409,18 +615,180 @@ impl DownloadStaging {
     }
 }
 
-/// Read the registered and legacy staging entries under one destination parent.
-///
-/// Inspect only a trusted, caller-controlled parent. The inventory observes
-/// ownership through the operating system. States may change immediately
-/// after the call. Unverified and caller-retained entries need manual review.
-pub fn inspect_download_staging(destination_parent: &Path) -> Result<Vec<DownloadStagingEntry>> {
-    let _parent = open_parent(destination_parent)?;
-    let entries = fs::read_dir(destination_parent)
-        .map_err(|source| local("list private download staging", source))?;
-    let mut inventory = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|source| local("read the private staging list", source))?;
+/// Maximum number of entries inspected in a bounded inventory.
+#[derive(Clone, Copy, Debug)]
+pub struct InventoryLimit(usize);
+impl Default for InventoryLimit {
+    fn default() -> Self {
+        Self(DEFAULT_INVENTORY_LIMIT)
+    }
+}
+impl InventoryLimit {
+    /// Accept 1 through 1024 entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the requested count is outside 1 through 1,024.
+    pub fn new(limit: usize) -> Result<Self> {
+        if !(1..=MAX_INVENTORY_LIMIT).contains(&limit) {
+            return Err(Error::InvalidInput {
+                reason: "inventory limit must be between 1 and 1024",
+                issue: crate::InputIssue::OutOfRange,
+                context: crate::error::context!("InventoryLimit::new", Validate, Some("limit")),
+            });
+        }
+        Ok(Self(limit))
+    }
+    /// Return the entry ceiling.
+    pub fn get(self) -> usize {
+        self.0
+    }
+}
+
+/// Limits for inspecting private download staging entries.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct DownloadStagingInspectOptions {
+    limit: InventoryLimit,
+}
+impl DownloadStagingInspectOptions {
+    /// Select the staging inventory ceiling.
+    pub fn new(limit: InventoryLimit) -> Self {
+        Self { limit }
+    }
+}
+
+/// Inventory and minimum-age constraints for staging cleanup.
+#[derive(Clone, Copy, Debug)]
+pub struct DownloadStagingCleanupOptions {
+    limit: InventoryLimit,
+    min_age: Duration,
+}
+impl Default for DownloadStagingCleanupOptions {
+    fn default() -> Self {
+        Self {
+            limit: InventoryLimit::default(),
+            min_age: Duration::from_secs(60),
+        }
+    }
+}
+impl DownloadStagingCleanupOptions {
+    /// Select the inventory ceiling and minimum age for reclamation.
+    pub fn new(limit: InventoryLimit, min_age: Duration) -> Self {
+        Self { limit, min_age }
+    }
+}
+
+/// Bounded observations of staging below one trusted parent.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct StagingInventory {
+    /// Observed registrations and legacy entries.
+    pub entries: Vec<DownloadStagingEntry>,
+    /// Whether every index was examined.
+    pub indexes_complete: bool,
+    reserved: Option<u64>,
+    limit: InventoryLimit,
+}
+
+fn staging_rejected(reason: &'static str) -> Error {
+    Error::PreconditionFailed {
+        reason,
+        condition: crate::Precondition::TransferContract,
+        context: crate::error::context!("FilesClient::download_file_and_verify", Preflight),
+    }
+}
+
+fn reservation(total: u64, resumable: bool) -> Option<u64> {
+    let wal = if resumable {
+        total.min(checkpoint::BATCH_SIZE as u64)
+    } else {
+        0
+    };
+    total.checked_add(MAX_REGISTRATION)?.checked_add(wal)
+}
+
+const STAGING_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct StagingBudget {
+    deadline: Instant,
+    cancelled: Arc<AtomicBool>,
+}
+
+// Scope the budget to the synchronous worker. Shared checkpoint helpers also
+// serve live transfers, which have their own caller-controlled deadline.
+tokio::task_local! {
+    static STAGING_BUDGET: StagingBudget;
+}
+
+struct CancelStaging(Arc<AtomicBool>);
+impl Drop for CancelStaging {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+impl StagingBudget {
+    fn new(duration: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + duration,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn run<T>(self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        STAGING_BUDGET.sync_scope(self, || {
+            check_staging()?;
+            let result = work();
+            // Translate an interrupted native check even if admission would
+            // normally classify a non-OS error as an unverified registration.
+            check_staging()?;
+            result
+        })
+    }
+}
+
+fn staging_expired() -> bool {
+    STAGING_BUDGET
+        .try_with(|budget| {
+            budget.cancelled.load(Ordering::Acquire) || Instant::now() >= budget.deadline
+        })
+        .unwrap_or(false)
+}
+
+fn check_staging() -> Result<()> {
+    if staging_expired() {
+        return Err(Error::Timeout {
+            operation: "manage private download staging",
+            source: None,
+            context: crate::error::context!("inspect_download_staging", Persist),
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn check_staging_io() -> io::Result<()> {
+    if staging_expired() {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    Ok(())
+}
+
+fn inspect(parent: &Path, options: DownloadStagingInspectOptions) -> Result<StagingInventory> {
+    check_staging()?;
+    let _parent = open_parent(parent)?;
+    let entries = fs::read_dir(parent).map_err(|e| local("list private download staging", e))?;
+    let mut inventory = StagingInventory {
+        entries: Vec::new(),
+        indexes_complete: true,
+        reserved: Some(0),
+        limit: options.limit,
+    };
+    for (number, entry) in entries.take(MAX_READ_DIR_HARD_CAP).enumerate() {
+        check_staging()?;
+        if number + 1 == MAX_READ_DIR_HARD_CAP {
+            inventory.indexes_complete = false;
+        }
+        let entry = entry.map_err(|e| local("read the private staging list", e))?;
         let name = entry.file_name();
         let Some(id) = name.to_str().and_then(|name| name.strip_prefix(PREFIX)) else {
             continue;
@@ -428,15 +796,297 @@ pub fn inspect_download_staging(destination_parent: &Path) -> Result<Vec<Downloa
         let Ok(id) = DownloadStagingId::parse(id) else {
             continue;
         };
-        let (state, bytes) = match admission(destination_parent, &entry.path(), false) {
-            Admission::Ready(owned) => (DownloadStagingState::Abandoned, Some(owned.bytes)),
-            Admission::Preserve(state, bytes) => (state, bytes),
+        if inventory.entries.len() == options.limit.get() {
+            inventory.indexes_complete = false;
+            break;
+        }
+        let (state, bytes, charge) = match admission(parent, &entry.path(), false)? {
+            Admission::Ready(owned) => (
+                DownloadStagingState::Abandoned,
+                Some(owned.bytes),
+                reservation(owned.bytes, false),
+            ),
+            Admission::Checkpoint(bytes, total) => (
+                DownloadStagingState::Checkpointed,
+                bytes,
+                reservation(total, true),
+            ),
+            Admission::Preserve(state, bytes) => (state, bytes, None),
             Admission::Missing => continue,
         };
-        inventory.push(DownloadStagingEntry { id, state, bytes });
+        inventory.reserved = inventory
+            .reserved
+            .zip(charge)
+            .and_then(|(sum, n)| sum.checked_add(n));
+        inventory
+            .entries
+            .push(DownloadStagingEntry { id, state, bytes });
     }
-    inventory.sort_unstable_by(|left, right| left.id.as_str().cmp(right.id.as_str()));
+    inventory
+        .entries
+        .sort_unstable_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
     Ok(inventory)
+}
+
+fn require_complete(inventory: &StagingInventory) -> Result<()> {
+    if !inventory.indexes_complete {
+        return Err(Error::LimitExceeded {
+            resource: crate::LimitResource::InventoryEntries,
+            limit: inventory.limit.get(),
+            context: crate::error::context!("inspect_download_staging", Preflight),
+        });
+    }
+    Ok(())
+}
+
+fn reclaim_abandoned(parent: &Path, options: DownloadStagingCleanupOptions) -> Result<usize> {
+    let inventory = inspect(parent, DownloadStagingInspectOptions::new(options.limit))?;
+    require_complete(&inventory)?;
+    let mut removed = 0;
+    for entry in inventory.entries {
+        check_staging()?;
+        if removed == 8 {
+            break;
+        }
+        if entry.state != DownloadStagingState::Abandoned {
+            continue;
+        }
+        let path = entry.id.directory(parent);
+        // Recheck phase, identity, links and age while holding the removal lease.
+        if let Admission::Ready(owned) = checked_admission(parent, &path, true)
+            .map_err(|e| local("verify abandoned staging", e))?
+        {
+            if !owned.writing {
+                continue;
+            }
+            let mut newest = owned
+                .lease
+                .metadata()
+                .and_then(|m| m.modified())
+                .map_err(|e| local("inspect staging registration age", e))?;
+            if let Some(part) = &owned.part {
+                newest = newest.max(
+                    part.metadata()
+                        .and_then(|m| m.modified())
+                        .map_err(|e| local("inspect staging payload age", e))?,
+                );
+            }
+            if SystemTime::now()
+                .duration_since(newest)
+                .is_ok_and(|age| age >= options.min_age)
+            {
+                owned
+                    .remove(&path)
+                    .map_err(|e| local("remove abandoned staging", e))?;
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
+}
+
+pub(crate) fn admit_staging(
+    destination: &Path,
+    total: u64,
+    resumable: bool,
+    quota: StagingQuota,
+    cleanup: StagingAutoCleanup,
+) -> Result<Option<fs_safe::LockedFile>> {
+    let parent = destination
+        .parent()
+        .ok_or_else(|| staging_rejected("missing download parent"))?;
+    let lock = if quota.enabled() {
+        if destination
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| {
+                // Case-insensitive volumes can fold Unicode letters and ligatures to ASCII.
+                #[cfg(windows)]
+                let name = name.trim_end_matches([' ', '.']);
+                name.chars()
+                    .flat_map(char::to_uppercase)
+                    .flat_map(char::to_lowercase)
+                    .eq(QUOTA_LOCK.chars())
+            })
+        {
+            return Err(staging_rejected(
+                "the download destination is reserved for the staging quota lock",
+            ));
+        }
+        let path = parent.join(QUOTA_LOCK);
+        let file = match native::open_existing_private_writable(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // Creating the lock is itself a write. Only the later locked scan can authorize admission.
+                require_complete(&inspect(parent, DownloadStagingInspectOptions::default())?)?;
+                native::open_private(&path, false)
+                    .map_err(|e| local("create staging quota lock", e))?
+            }
+            Err(e) => return Err(local("open staging quota lock", e)),
+        };
+        if native::observed_file_stamp(&file)
+            .map_err(|e| local("check staging quota lock", e))?
+            .links
+            != 1
+        {
+            return Err(staging_rejected("staging quota lock has extra links"));
+        }
+        Some(
+            fs_safe::LockedFile::exclusive(file)
+                .map_err(|e| local("lock staging quota", e.into()))?,
+        )
+    } else {
+        None
+    };
+    if let StagingAutoCleanup::Conservative { min_age } = cleanup {
+        StagingBudget::new(Duration::from_secs(2)).run(|| {
+            reclaim_abandoned(
+                parent,
+                DownloadStagingCleanupOptions::new(InventoryLimit::default(), min_age),
+            )
+        })?;
+    }
+    let inventory = inspect(parent, DownloadStagingInspectOptions::default())?;
+    require_complete(&inventory)?;
+    if inventory.entries.len() == DEFAULT_INVENTORY_LIMIT {
+        return Err(staging_rejected(
+            "download staging inventory has no room for a new entry",
+        ));
+    }
+    let charge = if quota.max_total_bytes().is_some() {
+        inventory
+            .reserved
+            .zip(reservation(total, resumable))
+            .and_then(|(used, new)| used.checked_add(new))
+            .ok_or_else(|| staging_rejected("staging commitments cannot be measured"))?
+    } else {
+        0
+    };
+    quota.check(charge, inventory.entries.len() + 1)?;
+    Ok(lock)
+}
+
+async fn staging_task<T: Send + 'static>(
+    entry: &'static crate::ErrorLocation,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let context = || crate::ErrorContext::new(entry, crate::ErrorStage::Persist);
+    crate::error::require_runtime(context())?;
+    let budget = StagingBudget::new(STAGING_TIMEOUT);
+    let deadline = budget.deadline.into();
+    let _cancel = CancelStaging(budget.cancelled.clone());
+    let worker = tokio::task::spawn_blocking(super::blocking_work(entry, move || budget.run(work)));
+    tokio::time::timeout_at(deadline, worker)
+        .await
+        .map_err(|_| Error::Timeout {
+            operation: "manage private download staging",
+            source: None,
+            context: context(),
+        })?
+        .map_err(|source| Error::task_failed(source, context()))?
+}
+
+/// Inspect staging under an explicitly trusted destination parent.
+///
+/// A bounded scan can return `Ok` with `indexes_complete == false`. Check
+/// this flag before concluding that an unlisted registration is absent.
+///
+/// # Errors
+///
+/// Returns `LocalIo` for filesystem failures or `TaskFailed` if the staging worker fails.
+/// Returns `Timeout` when the 30-second budget including queue time expires.
+pub async fn inspect_download_staging(
+    parent: crate::LocalAbsolutePath,
+    options: DownloadStagingInspectOptions,
+) -> Result<StagingInventory> {
+    let parent = parent.into_path_buf();
+    staging_task(
+        &const { crate::ErrorLocation::new("inspect_download_staging", None) },
+        move || inspect(&parent, options),
+    )
+    .await
+}
+
+/// Reclaim a single abandoned registration under its exclusive lease.
+///
+/// # Errors
+///
+/// Returns `LocalIo` for filesystem failures or `TaskFailed` if the staging worker fails. The
+/// operation requires verified staging ownership.
+/// Returns `Timeout` when the 30-second budget including queue time expires.
+pub async fn reclaim_download_staging(
+    parent: crate::LocalAbsolutePath,
+    id: &DownloadStagingId,
+) -> Result<DownloadStagingReclaim> {
+    let parent = parent.into_path_buf();
+    let id = id.clone();
+    staging_task(
+        &const { crate::ErrorLocation::new("reclaim_download_staging", None) },
+        move || reclaim_entry(&parent, &id),
+    )
+    .await
+}
+
+/// Discard only the checkpoint bound to this absolute output.
+///
+/// # Errors
+///
+/// Returns `DownloadCheckpointRejected` if the binding cannot be verified, `LocalIo` for
+/// filesystem errors or `TaskFailed` if the worker fails.
+/// Returns `Timeout` when the 30-second budget including queue time expires.
+pub async fn discard_download_checkpoint(
+    destination: crate::LocalAbsolutePath,
+    receipt: &checkpoint::DownloadCheckpoint,
+) -> Result<DownloadStagingReclaim> {
+    discard_download_checkpoint_async(destination.as_path(), receipt).await
+}
+
+pub(crate) async fn discard_download_checkpoint_async(
+    destination: &Path,
+    receipt: &checkpoint::DownloadCheckpoint,
+) -> Result<DownloadStagingReclaim> {
+    let output = destination.to_owned();
+    let receipt = receipt.clone();
+    staging_task(
+        &const { crate::ErrorLocation::new("discard_download_checkpoint", None) },
+        move || checkpoint::discard_download_checkpoint(&output, &receipt),
+    )
+    .await
+}
+
+/// Reclaim eligible abandoned registrations after a complete bounded scan.
+///
+/// # Errors
+///
+/// Returns `LocalIo` for filesystem failures or `TaskFailed` if the staging worker fails.
+/// An incomplete scan stops cleanup before removal with `LimitExceeded`
+/// for `LimitResource::InventoryEntries`.
+/// Returns `Timeout` when the 30-second budget including queue time expires.
+pub async fn reclaim_abandoned_download_staging(
+    parent: crate::LocalAbsolutePath,
+    options: DownloadStagingCleanupOptions,
+) -> Result<usize> {
+    let parent = parent.into_path_buf();
+    staging_task(
+        &const { crate::ErrorLocation::new("reclaim_abandoned_download_staging", None) },
+        move || reclaim_abandoned(&parent, options),
+    )
+    .await
+}
+
+/// Read the registered and legacy staging entries under one destination parent.
+///
+/// Inspect only a trusted, caller-controlled parent. The inventory observes
+/// ownership through the operating system. States may change immediately
+/// after the call. Unverified and caller-retained entries need manual review.
+#[cfg(test)]
+fn inspect_entries(destination_parent: &Path) -> Result<Vec<DownloadStagingEntry>> {
+    let inventory = inspect(
+        destination_parent,
+        DownloadStagingInspectOptions::new(InventoryLimit::new(DEFAULT_INVENTORY_LIMIT)?),
+    )?;
+    require_complete(&inventory)?;
+    Ok(inventory.entries)
 }
 
 /// Explicitly reclaim one abandoned verified download in a trusted destination parent.
@@ -447,14 +1097,17 @@ pub fn inspect_download_staging(destination_parent: &Path) -> Result<Vec<Downloa
 /// If another program may change this private directory, coordinate with it
 /// before reclaiming. A local I/O error can interrupt reclamation. Inspect the
 /// same identifier before retrying and preserve any unverified files.
-pub fn reclaim_download_staging(
+fn reclaim_entry(
     destination_parent: &Path,
     id: &DownloadStagingId,
 ) -> Result<DownloadStagingReclaim> {
     let _parent = open_parent(destination_parent)?;
     let directory = id.directory(destination_parent);
-    match admission(destination_parent, &directory, true) {
+    match admission(destination_parent, &directory, true)? {
         Admission::Missing => Ok(DownloadStagingReclaim::Missing),
+        Admission::Checkpoint(..) => Ok(DownloadStagingReclaim::Preserved(
+            DownloadStagingState::Checkpointed,
+        )),
         Admission::Preserve(state, _) => Ok(DownloadStagingReclaim::Preserved(state)),
         Admission::Ready(owned) => {
             owned
@@ -467,8 +1120,10 @@ pub fn reclaim_download_staging(
 
 fn open_parent(path: &Path) -> Result<File> {
     if !path.is_absolute() {
-        return Err(Error::InvalidPath {
+        return Err(Error::InvalidInput {
             reason: "the download staging parent must be an absolute directory",
+            issue: crate::InputIssue::Format,
+            context: crate::error::context!("reclaim_download_staging", Validate, Some("parent")),
         });
     }
     native::download_parent(path)
@@ -477,11 +1132,13 @@ fn open_parent(path: &Path) -> Result<File> {
 
 enum Admission {
     Ready(OwnedStaging),
+    Checkpoint(Option<u64>, u64),
     Preserve(DownloadStagingState, Option<u64>),
     Missing,
 }
 
 struct OwnedStaging {
+    writing: bool,
     directory: File,
     lease: fs_safe::LockedFile,
     part: Option<File>,
@@ -502,14 +1159,20 @@ impl OwnedStaging {
         drop(self.lease);
         drop(reopened);
         drop(self.directory);
+        check_staging_io()?;
         fs::remove_dir(path)
     }
 }
 
-fn admission(parent: &Path, path: &Path, for_removal: bool) -> Admission {
+fn admission(parent: &Path, path: &Path, for_removal: bool) -> Result<Admission> {
     match checked_admission(parent, path, for_removal) {
-        Ok(decision) => decision,
-        Err(_) => Admission::Preserve(DownloadStagingState::Unverified, None),
+        Ok(decision) => Ok(decision),
+        Err(source)
+            if source.raw_os_error().is_none() || source.kind() == io::ErrorKind::NotFound =>
+        {
+            Ok(Admission::Preserve(DownloadStagingState::Unverified, None))
+        }
+        Err(source) => Err(local("inspect private staging registration", source)),
     }
 }
 
@@ -521,10 +1184,18 @@ fn checked_admission(parent: &Path, path: &Path, for_removal: bool) -> io::Resul
     };
     let registration_path = path.join(REGISTRATION);
     let lease = if for_removal {
-        native::open_download_removal(&registration_path)?
+        match native::open_download_removal(&registration_path) {
+            Ok(file) => file,
+            #[cfg(windows)]
+            Err(source) if native::download_registration_busy(&registration_path, &source) => {
+                return Ok(Admission::Preserve(DownloadStagingState::Active, None));
+            }
+            Err(source) => return Err(source),
+        }
     } else {
         native::open_existing_private_writable(&registration_path)?
     };
+    check_staging_io()?;
     let lease = match fs_safe::LockedFile::exclusive(lease) {
         Ok(lease) => lease,
         Err(source) => {
@@ -569,6 +1240,7 @@ fn checked_admission(parent: &Path, path: &Path, for_removal: bool) -> io::Resul
         return Err(io::Error::other("unknown download registration phase"));
     }
     for entry in fs::read_dir(path)? {
+        check_staging_io()?;
         let name = entry?.file_name();
         if name != PART && name != FILE_ANCHOR && name != REGISTRATION {
             return Err(io::Error::other(
@@ -580,11 +1252,11 @@ fn checked_admission(parent: &Path, path: &Path, for_removal: bool) -> io::Resul
     if phase == [PUBLISHING] {
         let filename = decode_filename(&registered.output_name)?;
         let output = parent.join(filename);
-        if let Ok(file) = native::open_observed_resource(&output, false) {
-            if native::observed_file_stamp(&file)?.identity == registered.payload {
-                published_link = true;
-            }
-        }
+        published_link = match native::open_observed_resource(&output, false) {
+            Ok(file) => native::observed_file_stamp(&file)?.identity == registered.payload,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
     }
     let part = open_payload(&path.join(PART), for_removal)?;
     let anchor = open_payload(&path.join(FILE_ANCHOR), for_removal)?;
@@ -604,6 +1276,7 @@ fn checked_admission(parent: &Path, path: &Path, for_removal: bool) -> io::Resul
         return Err(io::Error::other("download staging custody link is missing"));
     }
     Ok(Admission::Ready(OwnedStaging {
+        writing: phase == [WRITING],
         directory,
         lease,
         part,
@@ -665,12 +1338,177 @@ fn decode_filename(value: &[u8]) -> io::Result<OsString> {
 }
 
 fn local(operation: &'static str, source: io::Error) -> Error {
-    Error::LocalIo { operation, source }
+    Error::local_io(
+        operation,
+        source,
+        crate::error::context!("reclaim_download_staging", Persist),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_lock_never_claims_the_download_destination() -> Result<()> {
+        for name in [
+            QUOTA_LOCK,
+            ".VERYSYNC-STAGING-QUOTA.LOCK",
+            ".very\u{17f}ync-\u{fb06}aging-quota.loc\u{212a}",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let output = temp.path().join(name);
+            for existing in [false, true] {
+                let original = existing.then(|| {
+                    native::create_private(&output)
+                        .unwrap()
+                        .write_all(b"keep")
+                        .unwrap();
+                    let file = native::open_private(&output, true).unwrap();
+                    native::observed_file_stamp(&file).unwrap()
+                });
+                for limit in [1, u64::MAX] {
+                    let quota = StagingQuota::new(Some(limit), None)?;
+                    assert!(DownloadStaging::allocate_with(
+                        &output,
+                        10,
+                        quota,
+                        StagingAutoCleanup::Disabled
+                    )
+                    .is_err());
+                    assert!(
+                        admit_staging(&output, 10, true, quota, StagingAutoCleanup::Disabled)
+                            .is_err()
+                    );
+                    assert_eq!(
+                        fs::read_dir(temp.path()).unwrap().count(),
+                        usize::from(existing)
+                    );
+                    if let Some(stamp) = &original {
+                        let file = native::open_private(&output, true).unwrap();
+                        assert_eq!(&native::observed_file_stamp(&file).unwrap(), stamp);
+                        assert_eq!(fs::read(&output).unwrap(), b"keep");
+                    } else {
+                        assert!(!output.exists());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quota_checks_inventory_before_creation_and_serializes_admission() -> Result<()> {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path();
+        let output = parent.join("output");
+        let quota = StagingQuota::new(None, Some(1))?;
+        let admit = || admit_staging(&output, 10, false, quota, StagingAutoCleanup::Disabled);
+        let lock = admit()?.unwrap();
+        assert!(matches!(admit(), Err(Error::LocalIo { .. })));
+        let active = DownloadStaging::allocate(&output).map_err(|f| f.error)?;
+        drop(lock);
+        let two = StagingQuota::new(None, Some(2))?;
+        drop(admit_staging(
+            &output,
+            u64::MAX,
+            false,
+            two,
+            StagingAutoCleanup::Disabled,
+        )?);
+        let bytes = StagingQuota::new(Some(u64::MAX), None)?;
+        assert!(matches!(
+            admit_staging(&output, 1, false, bytes, StagingAutoCleanup::Disabled),
+            Err(Error::PreconditionFailed { .. })
+        ));
+        drop(active);
+        assert!(matches!(
+            admit(),
+            Err(Error::LimitExceeded {
+                resource: crate::LimitResource::InventoryEntries,
+                limit: 1,
+                ..
+            })
+        ));
+
+        let full = tempfile::tempdir().unwrap();
+        for n in 0..=DEFAULT_INVENTORY_LIMIT {
+            native::create_directory(&full.path().join(format!("{PREFIX}{n:032x}"))).unwrap();
+        }
+        assert!(!inspect(full.path(), DownloadStagingInspectOptions::default())?.indexes_complete);
+        assert!(admit_staging(
+            &full.path().join("output"),
+            10,
+            false,
+            quota,
+            StagingAutoCleanup::Disabled
+        )
+        .is_err());
+        assert!(!full.path().join(QUOTA_LOCK).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn expired_or_cancelled_staging_preserves_abandoned_files() -> Result<()> {
+        let root = tempfile::tempdir().expect("staging fixture");
+        let (staging, file) =
+            DownloadStaging::allocate(&root.path().join("output")).map_err(|f| f.error)?;
+        let directory = staging.directory.clone();
+        let id = DownloadStagingId(staging.token().to_hex());
+        drop((staging, file));
+        let expired = StagingBudget::new(Duration::ZERO);
+        assert!(matches!(
+            expired.run(|| reclaim_entry(root.path(), &id)),
+            Err(Error::Timeout { .. })
+        ));
+        let budget = StagingBudget::new(STAGING_TIMEOUT);
+        let cancel = CancelStaging(budget.cancelled.clone());
+        let result = budget.run(|| {
+            let Admission::Ready(owned) = admission(root.path(), &directory, true)? else {
+                panic!("fixture must be reclaimable");
+            };
+            drop(cancel);
+            owned
+                .remove(&directory)
+                .map_err(|error| local("remove staging", error))
+        });
+        assert!(matches!(result, Err(Error::Timeout { .. })));
+        assert!(directory.join(REGISTRATION).is_file() && directory.join(PART).is_file());
+        assert_eq!(
+            reclaim_entry(root.path(), &id)?,
+            DownloadStagingReclaim::Reclaimed
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reclaim_requires_a_busy_lease_to_report_active() -> Result<()> {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path();
+        let (active, file) =
+            DownloadStaging::allocate(&parent.join("output")).map_err(|f| f.error)?;
+        let id = DownloadStagingId(active.token().to_hex());
+        let marker = active.directory.join(REGISTRATION);
+        assert_eq!(
+            reclaim_entry(parent, &id)?,
+            DownloadStagingReclaim::Preserved(DownloadStagingState::Active)
+        );
+        drop((active, file));
+        #[cfg(windows)]
+        let _unlocked = native::open_existing_private_writable(&marker).unwrap();
+        #[cfg(windows)]
+        let expected = windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32;
+        #[cfg(unix)]
+        let expected = {
+            // Unix does not deny deletion for open writers. Exercise a real unlocked open failure.
+            fs::remove_file(&marker).unwrap();
+            std::os::unix::fs::symlink(&marker, &marker).unwrap();
+            libc::ELOOP
+        };
+        assert!(matches!(reclaim_entry(parent, &id),
+            Err(Error::LocalIo { source, .. }) if source.raw_os_error() == Some(expected)));
+        Ok(())
+    }
 
     #[cfg(windows)]
     #[test]
@@ -696,14 +1534,17 @@ mod tests {
             .open(root.path())
             .unwrap();
         let token = DownloadStagingToken::from_bytes([0x42; 16]);
-        let id = DownloadStagingId(token.to_string());
+        let id = DownloadStagingId(token.to_hex());
         let Err(failure) =
             DownloadStaging::register(directory.clone(), id, token, OsStr::new("selected"))
         else {
             panic!("the held directory must reject a new shared reader");
         };
         assert_eq!(failure.staging_id, Some(token));
-        let Error::LocalIo { operation, source } = failure.error else {
+        let Error::LocalIo {
+            operation, source, ..
+        } = failure.error
+        else {
             panic!("Windows sharing refusal must preserve its original I/O cause");
         };
         assert_eq!(
@@ -784,19 +1625,19 @@ mod tests {
         drop((file, staging));
         #[cfg(unix)]
         let _probe_copy = {
-            let Admission::Ready(probe) = admission(root.path(), &directory, false) else {
+            let Admission::Ready(probe) = admission(root.path(), &directory, false)? else {
                 panic!("writer did not release the registration");
             };
             probe.lease.try_clone().unwrap()
         };
-        let inventory = inspect_download_staging(root.path())?;
+        let inventory = inspect_entries(root.path())?;
         assert_eq!(inventory[0].state, DownloadStagingState::Abandoned);
         assert_eq!(
-            reclaim_download_staging(root.path(), &inventory[0].id)?,
+            reclaim_entry(root.path(), &inventory[0].id)?,
             DownloadStagingReclaim::Reclaimed
         );
         assert_eq!(fs::read(&target).unwrap(), b"published sample");
-        assert!(inspect_download_staging(root.path())?.is_empty());
+        assert!(inspect_entries(root.path())?.is_empty());
         Ok(())
     }
 
@@ -827,7 +1668,7 @@ mod tests {
                 "legacy" => fs::remove_file(directory.join(REGISTRATION)).unwrap(),
                 _ => unreachable!(),
             }
-            let inventory = inspect_download_staging(root.path())?;
+            let inventory = inspect_entries(root.path())?;
             assert_eq!(inventory.len(), 1);
             assert_eq!(
                 inventory[0].state,
@@ -835,7 +1676,7 @@ mod tests {
                 "{change}"
             );
             assert_eq!(
-                reclaim_download_staging(root.path(), &inventory[0].id)?,
+                reclaim_entry(root.path(), &inventory[0].id)?,
                 DownloadStagingReclaim::Preserved(DownloadStagingState::Unverified)
             );
             let expected = if change == "replaced" {
@@ -870,7 +1711,7 @@ pub(crate) mod checkpoint {
 
     impl fmt::Debug for DownloadCheckpoint {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("DownloadCheckpoint([redacted])")
+            f.write_str("DownloadCheckpoint([REDACTED])")
         }
     }
 
@@ -884,12 +1725,23 @@ pub(crate) mod checkpoint {
 
     impl DownloadCheckpoint {
         /// Parse the exact receipt format. Opening the staging verifies its binding.
-        pub fn from_bytes(bytes: &[u8]) -> std::result::Result<Self, DownloadCheckpointRejection> {
-            let raw: [u8; 49] = bytes
-                .try_into()
-                .map_err(|_| DownloadCheckpointRejection::Invalid)?;
+        ///
+        /// # Errors
+        ///
+        /// Returns `DownloadCheckpointRejected` if the bytes do not form a valid checkpoint.
+        pub fn from_bytes(bytes: &[u8]) -> crate::Result<Self> {
+            let invalid = || Error::DownloadCheckpointRejected {
+                issue: CheckpointIssue::Invalid,
+                source: None,
+                context: crate::error::context!(
+                    "DownloadCheckpoint::from_bytes",
+                    Validate,
+                    Some("bytes")
+                ),
+            };
+            let raw: [u8; 49] = bytes.try_into().map_err(|_| invalid())?;
             if raw[0] != MAGIC {
-                return Err(DownloadCheckpointRejection::Invalid);
+                return Err(invalid());
             }
             Ok(Self(raw))
         }
@@ -901,7 +1753,7 @@ pub(crate) mod checkpoint {
 
         /// Identify the corresponding private directory in staging inventory.
         pub fn staging_id(&self) -> DownloadStagingId {
-            DownloadStagingId(self.token().to_string())
+            DownloadStagingId(self.token().to_hex())
         }
 
         pub(crate) fn token(&self) -> DownloadStagingToken {
@@ -922,7 +1774,7 @@ pub(crate) mod checkpoint {
     /// Why a resumable download could not enter the requested operation.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     #[non_exhaustive]
-    pub enum DownloadCheckpointRejection {
+    pub enum CheckpointIssue {
         /// The private directory is missing.
         Missing,
         /// Another operation holds the registration lock.
@@ -935,7 +1787,7 @@ pub(crate) mod checkpoint {
         PublicationPending,
     }
 
-    impl fmt::Display for DownloadCheckpointRejection {
+    impl fmt::Display for CheckpointIssue {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.write_str(match self {
                 Self::Missing => "The download staging directory is missing.",
@@ -948,26 +1800,37 @@ pub(crate) mod checkpoint {
             })
         }
     }
-    impl std::error::Error for DownloadCheckpointRejection {}
+    #[derive(Debug)]
+    struct CheckpointFailure {
+        issue: CheckpointIssue,
+        source: Option<io::Error>,
+    }
 
+    impl fmt::Display for CheckpointFailure {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.issue.fmt(f)
+        }
+    }
+    impl std::error::Error for CheckpointFailure {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.source.as_ref().map(|e| e as _)
+        }
+    }
+    pub(crate) fn failure(issue: CheckpointIssue, source: Option<io::Error>) -> io::Error {
+        let kind = match issue {
+            CheckpointIssue::Missing => io::ErrorKind::NotFound,
+            CheckpointIssue::Active => io::ErrorKind::WouldBlock,
+            CheckpointIssue::Mismatch => io::ErrorKind::InvalidInput,
+            CheckpointIssue::Invalid => io::ErrorKind::InvalidData,
+            CheckpointIssue::PublicationPending => io::ErrorKind::Other,
+        };
+        io::Error::new(kind, CheckpointFailure { issue, source })
+    }
     fn invalid() -> io::Error {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            DownloadCheckpointRejection::Invalid,
-        )
+        failure(CheckpointIssue::Invalid, None)
     }
-    fn active() -> io::Error {
-        io::Error::new(
-            io::ErrorKind::WouldBlock,
-            DownloadCheckpointRejection::Active,
-        )
-    }
-
     fn mismatch() -> io::Error {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            DownloadCheckpointRejection::Mismatch,
-        )
+        failure(CheckpointIssue::Mismatch, None)
     }
 
     #[derive(Serialize, Deserialize)]
@@ -1200,7 +2063,7 @@ pub(crate) mod checkpoint {
             let path = receipt.staging_id().directory(parent);
             let directory = native::retain_private_directory(&path).map_err(|err| {
                 if err.kind() == io::ErrorKind::NotFound {
-                    io::Error::new(err.kind(), DownloadCheckpointRejection::Missing)
+                    failure(CheckpointIssue::Missing, Some(err))
                 } else {
                     err
                 }
@@ -1210,7 +2073,7 @@ pub(crate) mod checkpoint {
                 #[cfg(windows)]
                 let file = native::open_download_removal(&marker).map_err(|err| {
                     if native::download_registration_busy(&marker, &err) {
-                        active()
+                        failure(CheckpointIssue::Active, Some(err))
                     } else {
                         err
                     }
@@ -1221,8 +2084,9 @@ pub(crate) mod checkpoint {
             } else {
                 native::open_existing_private_writable(&marker)?
             };
+            check_staging_io()?;
             let lease = fs_safe::LockedFile::exclusive(file).map_err(|err| match err {
-                fs::TryLockError::WouldBlock => active(),
+                fs::TryLockError::WouldBlock => failure(CheckpointIssue::Active, Some(err.into())),
                 fs::TryLockError::Error(err) => err,
             })?;
             Self::read(
@@ -1248,6 +2112,7 @@ pub(crate) mod checkpoint {
 
         fn leaves(&self, phase: Phase, removal: bool) -> io::Result<Leaves> {
             for entry in fs::read_dir(&self.path)? {
+                check_staging_io()?;
                 let name = entry?.file_name();
                 if ![REGISTRATION, PART, FILE_ANCHOR, PENDING]
                     .iter()
@@ -1263,7 +2128,7 @@ pub(crate) mod checkpoint {
                 let stamp = native::observed_file_stamp(file)?;
                 if stamp.identity != self.header.pending
                     || stamp.links != 1
-                    || (!removal && stamp.bytes > BATCH_SIZE as u64)
+                    || (!removal && stamp.bytes > self.header.total.min(BATCH_SIZE as u64))
                 {
                     return Err(invalid());
                 }
@@ -1343,19 +2208,19 @@ pub(crate) mod checkpoint {
         {
             return Err(invalid());
         }
-        Ok(Admission::Preserve(
-            DownloadStagingState::Checkpointed,
-            leaves.bytes,
-        ))
+        Ok(Admission::Checkpoint(leaves.bytes, registered.header.total))
     }
 
-    fn discard_error(operation: &'static str, err: io::Error) -> Error {
-        match err
-            .get_ref()
-            .and_then(|e| e.downcast_ref::<DownloadCheckpointRejection>())
-        {
-            Some(&reason) => Error::DownloadCheckpointRejected { reason },
-            None => local(operation, err),
+    pub(crate) fn checkpoint_error(operation: &'static str, err: io::Error) -> Error {
+        match err.downcast::<CheckpointFailure>() {
+            Ok(failure) => Error::DownloadCheckpointRejected {
+                issue: failure.issue,
+                source: failure
+                    .source
+                    .filter(|e| crate::internal::http::pure_os_error(e).is_some()),
+                context: crate::error::context!("FilesClient::download_from_checkpoint", Preflight),
+            },
+            Err(source) => local(operation, source),
         }
     }
 
@@ -1370,14 +2235,16 @@ pub(crate) mod checkpoint {
         receipt: &DownloadCheckpoint,
     ) -> Result<DownloadStagingReclaim> {
         let owned = match Registered::open(destination, receipt, true)
-            .map_err(|err| discard_error("verify the download checkpoint before removal", err))
+            .map_err(|err| checkpoint_error("verify the download checkpoint before removal", err))
         {
             Ok(owned) => owned,
             Err(Error::DownloadCheckpointRejected {
-                reason: DownloadCheckpointRejection::Missing,
+                issue: CheckpointIssue::Missing,
+                ..
             }) => return Ok(DownloadStagingReclaim::Missing),
             Err(Error::DownloadCheckpointRejected {
-                reason: DownloadCheckpointRejection::Active,
+                issue: CheckpointIssue::Active,
+                ..
             }) => {
                 return Ok(DownloadStagingReclaim::Preserved(
                     DownloadStagingState::Active,
@@ -1385,7 +2252,7 @@ pub(crate) mod checkpoint {
             }
             Err(err) => return Err(err),
         };
-        discard(owned).map_err(|err| discard_error("remove private checkpoint staging", err))?;
+        discard(owned).map_err(|err| checkpoint_error("remove private checkpoint staging", err))?;
         Ok(DownloadStagingReclaim::Reclaimed)
     }
 
@@ -1404,6 +2271,7 @@ pub(crate) mod checkpoint {
             native::remove_download_entry(&directory, &owned.path.join(PENDING), &pending)?;
         }
         OwnedStaging {
+            writing: false,
             directory,
             lease,
             part: leaves.part,
@@ -1454,11 +2322,59 @@ pub(crate) mod checkpoint {
             ReopenRequired,
         }
 
+        // Keep the very same WAL handle and prefix hash across remote verification.
+        struct Replay {
+            file: File,
+            stamp: native::FileStamp,
+            prefix: Sha256,
+        }
+
+        impl Replay {
+            fn scan(
+                &mut self,
+                part: &mut File,
+                written: u64,
+                append: bool,
+                cancelled: &mut impl FnMut() -> bool,
+            ) -> io::Result<Sha256> {
+                if native::observed_file_stamp(&self.file)? != self.stamp {
+                    return Err(invalid());
+                }
+                self.file.rewind()?;
+                let mut hash = self.prefix.clone();
+                let mut buffer = [0; 64 * 1024];
+                let (batch, overlap) = buffer.split_at_mut(32 * 1024);
+                let mut offset = 0;
+                while offset < self.stamp.bytes {
+                    if cancelled() {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    let n = (self.stamp.bytes - offset).min(batch.len() as u64) as usize;
+                    self.file.read_exact(&mut batch[..n])?;
+                    hash.update(&batch[..n]);
+                    let existing = written.saturating_sub(offset).min(n as u64) as usize;
+                    if append {
+                        part.write_all(&batch[existing..n])?;
+                    } else {
+                        part.read_exact(&mut overlap[..existing])?;
+                        if overlap[..existing] != batch[..existing] {
+                            return Err(invalid());
+                        }
+                    }
+                    offset += n as u64;
+                }
+                if native::observed_file_stamp(&self.file)? != self.stamp {
+                    return Err(invalid());
+                }
+                Ok(hash)
+            }
+        }
+
         pub(crate) struct Session {
             owned: Registered,
             current: Progress,
             digest: Sha256,
-            missing: Vec<u8>,
+            replay: Option<Replay>,
             stamp: native::FileStamp,
             // Only a complete, independently read payload can skip the next scan.
             verified: Option<native::FileStamp>,
@@ -1479,11 +2395,16 @@ pub(crate) mod checkpoint {
             }
             let parent_handle = native::download_parent(parent).map_err(|e| local(OP, e))?;
             let mut bytes = [0; 16];
-            getrandom::fill(&mut bytes).map_err(|_| Error::ManagedFailure {
-                reason: "could not create a private transfer identifier",
+            getrandom::fill(&mut bytes).map_err(|source| Error::RuntimeUnavailable {
+                kind: crate::RuntimeUnavailableKind::Entropy,
+                source: Some(crate::OpaqueError::new(
+                    source,
+                    crate::ErrorCategory::LocalSystem,
+                )),
+                context: crate::error::context!("discard_download_checkpoint", Dispatch),
             })?;
             let token = DownloadStagingToken::from_bytes(bytes);
-            let id = DownloadStagingId(token.to_string());
+            let id = DownloadStagingId(token.to_hex());
             let path = id.directory(parent);
             let failure = |err| StagingSetupFailure {
                 error: local(OP, err),
@@ -1556,7 +2477,7 @@ pub(crate) mod checkpoint {
             if remaining == 0 {
                 return Ok(());
             }
-            let mut buffer = vec![0; 128 * 1024];
+            let mut buffer = [0; 64 * 1024];
             while remaining > 0 {
                 if cancelled() {
                     return Err(io::ErrorKind::Interrupted.into());
@@ -1596,9 +2517,7 @@ pub(crate) mod checkpoint {
                 if current.phase != Phase::Transferring {
                     publication(current.phase)?;
                     if current.phase == Phase::CleanupPending {
-                        return Err(io::Error::other(
-                            DownloadCheckpointRejection::PublicationPending,
-                        ));
+                        return Err(failure(CheckpointIssue::PublicationPending, None));
                     }
                 }
                 let leaves = owned.leaves(current.phase, false)?;
@@ -1608,7 +2527,7 @@ pub(crate) mod checkpoint {
                 if !(current.c..=current.d).contains(&len) {
                     return Err(invalid());
                 }
-                let mut missing = Vec::new();
+                let mut replay = None;
                 let mut digest = Sha256::new();
                 hash_prefix(&mut file, &mut digest, current.c, &mut cancelled)?;
                 if digest.clone().finalize()[..] != current.hash_c {
@@ -1617,22 +2536,21 @@ pub(crate) mod checkpoint {
                 if len == current.d {
                     hash_prefix(&mut file, &mut digest, len - current.c, &mut cancelled)?;
                 } else {
-                    let mut pending = leaves.pending.ok_or_else(invalid)?;
-                    let size = current.d - current.c;
-                    if pending.metadata()?.len() != size {
+                    let pending = leaves.pending.ok_or_else(invalid)?;
+                    let wal = native::observed_file_stamp(&pending)?;
+                    if wal.bytes != current.d - current.c
+                        || wal.identity != owned.header.pending
+                        || wal.links != 1
+                    {
                         return Err(invalid());
                     }
-                    let mut batch = vec![0; size as usize];
-                    pending.read_exact(&mut batch)?;
-                    digest.update(&batch);
-                    let written = (len - current.c) as usize;
-                    let mut overlap = vec![0; written];
-                    file.read_exact(&mut overlap)?;
-                    if overlap != batch[..written] {
-                        return Err(invalid());
-                    }
-                    batch.drain(..written);
-                    missing = batch;
+                    let mut reader = Replay {
+                        file: pending,
+                        stamp: wal,
+                        prefix: digest,
+                    };
+                    digest = reader.scan(&mut file, len - current.c, false, &mut cancelled)?;
+                    replay = Some(reader);
                 }
                 if digest.clone().finalize()[..] != current.hash_d
                     || native::observed_file_stamp(&file)? != stamp
@@ -1645,7 +2563,7 @@ pub(crate) mod checkpoint {
                     verified,
                     current,
                     digest,
-                    missing,
+                    replay,
                     stamp,
                     step: AdmissionStep::VerifySource,
                 })
@@ -1657,7 +2575,6 @@ pub(crate) mod checkpoint {
             pub(crate) fn offset(&self) -> u64 {
                 self.current.d
             }
-            #[cfg(test)]
             pub(crate) fn limit(&self) -> u64 {
                 self.owned.header.limit
             }
@@ -1736,12 +2653,19 @@ pub(crate) mod checkpoint {
                 }
                 if self.current.d > 0 || admitted == AdmissionStep::ReconcilePublication {
                     let mut file = self.payload(true)?;
-                    if !self.missing.is_empty() {
+                    if let Some(mut replay) = self.replay.take() {
                         file.seek(SeekFrom::Start(self.stamp.bytes))?;
-                        file.write_all(&self.missing)?;
+                        let digest = replay.scan(
+                            &mut file,
+                            self.stamp.bytes - self.current.c,
+                            true,
+                            &mut || false,
+                        )?;
+                        if digest.finalize()[..] != self.current.hash_d {
+                            return Err(invalid());
+                        }
                     }
                     self.sync_payload(file)?;
-                    self.missing.clear();
                 }
                 self.step = admitted;
                 Ok(())
@@ -2025,6 +2949,125 @@ pub(crate) mod checkpoint {
         }
 
         #[test]
+        fn replay_preserves_cumulative_hash_and_rejects_changes_between_passes() {
+            let root = tempfile::tempdir().unwrap();
+            let mut data = vec![1; 70_000];
+            data.extend(vec![2; 150_000]);
+            let (output, receipt, mut session) = setup(root.path(), &data);
+            session.commit(&data[..70_000], || false).unwrap();
+            session.commit(&data[70_000..], || false).unwrap();
+            drop(session);
+            let dir = receipt.staging_id().directory(root.path());
+            let part = dir.join(PART);
+            let wal = dir.join(PENDING);
+            let reopen =
+                || Session::reopen_with(&output, &receipt, SOURCE, |_| Ok(()), || false).unwrap();
+            let hash: Hash = Sha256::digest(&data).into();
+            fs::write(&part, &data[..144_000]).unwrap();
+            let interrupted = reopen();
+            #[cfg(unix)]
+            let mut interrupted = interrupted;
+            #[cfg(unix)]
+            {
+                fs::write(&wal, vec![3; 150_000]).unwrap();
+                assert!(interrupted.confirm_source(data.len() as u64, hash).is_err());
+                assert_eq!(fs::metadata(&part).unwrap().len(), 144_000);
+            }
+            drop(interrupted);
+            fs::write(&wal, &data[70_000..]).unwrap();
+            let mut session = reopen();
+            session.confirm_source(data.len() as u64, hash).unwrap();
+            assert_eq!(fs::read(&part).unwrap(), data);
+            assert_eq!(session.digest(), hash);
+            drop(session);
+            fs::write(&wal, b"no replay needed").unwrap();
+            let mut complete = reopen();
+            complete.confirm_source(data.len() as u64, hash).unwrap();
+            assert_eq!(complete.digest(), hash);
+        }
+
+        #[test]
+        fn checkpoint_bridge_only_exposes_pure_io_leaves() {
+            for source in [
+                io::Error::from_raw_os_error(2),
+                io::Error::other("private wrapper"),
+            ] {
+                let os = source.raw_os_error();
+                let error = checkpoint_error(
+                    "read checkpoint",
+                    failure(CheckpointIssue::Missing, Some(source)),
+                );
+                assert!(matches!(
+                    error,
+                    Error::DownloadCheckpointRejected {
+                        issue: CheckpointIssue::Missing,
+                        ..
+                    }
+                ));
+                assert_eq!(error.io_error().and_then(io::Error::raw_os_error), os);
+                assert_eq!(std::error::Error::source(&error).is_some(), os.is_some());
+            }
+        }
+
+        #[tokio::test]
+        async fn staging_commitments_count_one_payload_and_preserve_checkpoint_errors() {
+            let root = tempfile::tempdir().unwrap();
+            let (output, receipt, session) = setup(root.path(), &[1; 2048]);
+            assert_eq!(
+                crate::managed::discard_download_checkpoint(
+                    crate::LocalAbsolutePath::parse(&output).unwrap(),
+                    &receipt
+                )
+                .await
+                .unwrap(),
+                DownloadStagingReclaim::Preserved(DownloadStagingState::Active)
+            );
+            drop(session);
+            let inventory = inspect_download_staging(
+                crate::LocalAbsolutePath::parse(root.path()).unwrap(),
+                DownloadStagingInspectOptions::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(inventory.reserved, Some(MAX_REGISTRATION + 4096));
+            let required = 2 * MAX_REGISTRATION + 4096 + 100;
+            let admit = |max| {
+                let quota = StagingQuota::new(Some(max), Some(2)).unwrap();
+                admit_staging(&output, 100, false, quota, StagingAutoCleanup::Disabled)
+            };
+            assert!(matches!(
+                admit(required - 1),
+                Err(Error::LimitExceeded {
+                    resource: crate::LimitResource::StagingBytes,
+                    ..
+                })
+            ));
+            drop(admit(required).expect("exact-fit staging admission failed"));
+            assert_eq!(
+                crate::managed::discard_download_checkpoint(
+                    crate::LocalAbsolutePath::parse(&output).unwrap(),
+                    &receipt
+                )
+                .await
+                .unwrap(),
+                DownloadStagingReclaim::Reclaimed
+            );
+            let err = Registered::open(&output, &receipt, false).err().unwrap();
+            let bridge = err.downcast::<CheckpointFailure>().unwrap();
+            assert_eq!(bridge.issue, CheckpointIssue::Missing);
+            assert!(bridge.source.unwrap().raw_os_error().is_some());
+            assert_eq!(
+                crate::managed::discard_download_checkpoint(
+                    crate::LocalAbsolutePath::parse(&output).unwrap(),
+                    &receipt
+                )
+                .await
+                .unwrap(),
+                DownloadStagingReclaim::Missing
+            );
+        }
+
+        #[test]
         fn discard_distinguishes_active_mismatched_and_invalid_checkpoints() {
             let root = tempfile::tempdir().unwrap();
             let (output, receipt, session) = setup(root.path(), b"x");
@@ -2038,7 +3081,8 @@ pub(crate) mod checkpoint {
             assert!(matches!(
                 discard_download_checkpoint(&output, &wrong),
                 Err(Error::DownloadCheckpointRejected {
-                    reason: DownloadCheckpointRejection::Mismatch
+                    issue: CheckpointIssue::Mismatch,
+                    ..
                 })
             ));
             let stranger = receipt.staging_id().directory(root.path()).join("stranger");
@@ -2046,7 +3090,8 @@ pub(crate) mod checkpoint {
             assert!(matches!(
                 discard_download_checkpoint(&output, &receipt),
                 Err(Error::DownloadCheckpointRejected {
-                    reason: DownloadCheckpointRejection::Invalid
+                    issue: CheckpointIssue::Invalid,
+                    ..
                 })
             ));
             assert_eq!(fs::read(&stranger).unwrap(), b"keep");
@@ -2124,8 +3169,8 @@ pub(crate) mod checkpoint {
                 .unwrap();
                 assert_eq!(notified.get(), Some(Phase::CleanupPending));
                 assert_eq!(
-                    error.downcast::<DownloadCheckpointRejection>().unwrap(),
-                    DownloadCheckpointRejection::PublicationPending
+                    error.downcast::<CheckpointFailure>().unwrap().issue,
+                    CheckpointIssue::PublicationPending
                 );
                 discard_download_checkpoint(&output, &receipt).unwrap();
                 assert_eq!(
@@ -2234,8 +3279,8 @@ pub(crate) mod checkpoint {
                 .err()
                 .unwrap();
             assert_eq!(
-                error.downcast::<DownloadCheckpointRejection>().unwrap(),
-                DownloadCheckpointRejection::Invalid
+                error.downcast::<CheckpointFailure>().unwrap().issue,
+                CheckpointIssue::Invalid
             );
             Ok(())
         }
@@ -2491,7 +3536,7 @@ pub(crate) mod checkpoint {
             fs::write(directory.join(PART), b"broken").unwrap();
             assert!(Session::reopen_with(&output, &receipt, SOURCE, |_| Ok(()), || false).is_err());
             assert_eq!(
-                inspect_download_staging(root.path()).unwrap()[0].state,
+                inspect_entries(root.path()).unwrap()[0].state,
                 DownloadStagingState::Unverified
             );
             let foreign = root.path().join("foreign");
@@ -2507,12 +3552,12 @@ pub(crate) mod checkpoint {
             let root = tempfile::tempdir().unwrap();
             let (output, receipt, session) = setup(root.path(), b"a");
             assert_eq!(
-                inspect_download_staging(root.path()).unwrap()[0].state,
+                inspect_entries(root.path()).unwrap()[0].state,
                 DownloadStagingState::Active
             );
             drop(session);
             assert_eq!(
-                reclaim_download_staging(root.path(), &receipt.staging_id()).unwrap(),
+                reclaim_entry(root.path(), &receipt.staging_id()).unwrap(),
                 DownloadStagingReclaim::Preserved(DownloadStagingState::Checkpointed)
             );
             assert_eq!(
@@ -2648,9 +3693,9 @@ pub(crate) mod checkpoint {
             let device = DeviceId::parse(&["AAAAAAA"; 8].join("-")).unwrap();
             let fingerprint = |style, first, second| {
                 let path = ResourcePath::root(ResourceVolumeId::parse("volume").unwrap(), style)
-                    .child(first)
+                    .child(&crate::PathSegment::parse(first).expect("first component"))
                     .unwrap()
-                    .child(second)
+                    .child(&crate::PathSegment::parse(second).expect("second component"))
                     .unwrap();
                 source_fingerprint(&device, "linux", &path)
             };
@@ -2659,4 +3704,145 @@ pub(crate) mod checkpoint {
             assert_ne!(original, fingerprint(PathStyle::Windows, "ab", "c"));
         }
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn direct_output_removes_only_an_unchanged_private_file() -> io::Result<()> {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let temp = tempfile::tempdir()?;
+    let root = native::private_test_directory(temp.path());
+    let path = root.join("output");
+    let mut output = DirectOutput::create(path.clone())?;
+    output.write(b"partial")?;
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+    drop(output);
+    assert!(!path.try_exists()?);
+    let mut output = DirectOutput::create(path.clone())?;
+    fs::rename(&path, root.join("moved"))?;
+    fs::write(&path, b"replacement")?;
+    assert!(output.discard().is_err());
+    assert_eq!(fs::read(&path)?, b"replacement");
+    let mut output = DirectOutput::create(root.join("changed"))?;
+    fs::write(root.join("changed"), b"other writer")?;
+    assert!(output.discard().is_err());
+    let alias = temp.path().join("alias");
+    symlink(&root, &alias)?;
+    assert!(DirectOutput::create(alias.join("escape")).is_err());
+    let mut shared = DirectOutput::create(root.join("shared"))?;
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755))?;
+    assert!(shared.discard().is_err());
+    assert!(root.join("shared").try_exists()?);
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn staging_cleanup_requires_a_complete_scan_and_an_exclusive_writing_lease() -> Result<()> {
+    let root = tempfile::tempdir().unwrap();
+    let output = root.path().join("output");
+    let allocate = || DownloadStaging::allocate(&output).map_err(|f| f.error);
+    let (retained, retained_file) = allocate()?;
+    retained.handoff()?;
+    assert!(retained.prepare_to_publish().is_err());
+    drop((retained, retained_file));
+    let (active, file) = allocate()?;
+    let (publishing, other) = allocate()?;
+    publishing.prepare_to_publish()?;
+    let pending = publishing.directory.clone();
+    drop((publishing, other));
+    for _ in 0..9 {
+        drop(allocate()?);
+    }
+    let short = DownloadStagingCleanupOptions::new(InventoryLimit::new(1)?, Duration::ZERO);
+    let error =
+        reclaim_abandoned_download_staging(crate::LocalAbsolutePath::parse(root.path())?, short)
+            .await
+            .unwrap_err();
+    assert!(matches!(
+        error,
+        Error::LimitExceeded {
+            resource: crate::LimitResource::InventoryEntries,
+            limit: 1,
+            ..
+        }
+    ));
+    assert_eq!(
+        error.location().entry(),
+        "reclaim_abandoned_download_staging"
+    );
+    assert_eq!(error.location().parameter(), None);
+    assert_eq!(error.stage(), crate::ErrorStage::Preflight);
+    assert!(pending.exists());
+
+    assert_eq!(inspect_entries(root.path())?.len(), 12);
+    assert_eq!(
+        reclaim_abandoned_download_staging(
+            crate::LocalAbsolutePath::parse(root.path())?,
+            DownloadStagingCleanupOptions::default()
+        )
+        .await?,
+        0
+    );
+    let cleanup = DownloadStagingCleanupOptions::new(InventoryLimit::default(), Duration::ZERO);
+    assert_eq!(
+        reclaim_abandoned_download_staging(crate::LocalAbsolutePath::parse(root.path())?, cleanup)
+            .await?,
+        8
+    );
+    assert!(pending.is_dir() && active.directory.is_dir());
+    let id = DownloadStagingId(active.token().to_hex());
+    drop((active, file));
+    assert_eq!(
+        reclaim_download_staging(crate::LocalAbsolutePath::parse(root.path())?, &id).await?,
+        DownloadStagingReclaim::Reclaimed
+    );
+    assert!(InventoryLimit::new(0).is_err() && InventoryLimit::new(1025).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn staging_io_failures_retain_the_public_operation() -> Result<()> {
+    let root = tempfile::tempdir().unwrap();
+    let missing = crate::LocalAbsolutePath::new(root.path().join("missing"))?;
+    let receipt = checkpoint::DownloadCheckpoint::from_bytes(&[checkpoint::MAGIC; 49])?;
+    let id = receipt.staging_id();
+    let directory = id.directory(root.path());
+    native::create_directory(&directory).unwrap();
+    let output = crate::LocalAbsolutePath::new(root.path().join("output"))?;
+    for (error, entry) in [
+        (
+            inspect_download_staging(missing.clone(), Default::default())
+                .await
+                .unwrap_err(),
+            "inspect_download_staging",
+        ),
+        (
+            reclaim_download_staging(missing.clone(), &id)
+                .await
+                .unwrap_err(),
+            "reclaim_download_staging",
+        ),
+        (
+            reclaim_abandoned_download_staging(missing, Default::default())
+                .await
+                .unwrap_err(),
+            "reclaim_abandoned_download_staging",
+        ),
+        (
+            discard_download_checkpoint(output, &receipt)
+                .await
+                .unwrap_err(),
+            "discard_download_checkpoint",
+        ),
+    ] {
+        assert!(matches!(error, Error::LocalIo { .. }), "{error:?}");
+        assert_eq!(error.location().entry(), entry);
+        assert_eq!(error.location().parameter(), None);
+        assert_eq!(error.stage(), crate::ErrorStage::Persist);
+        assert!(std::error::Error::source(&error).is_some());
+    }
+    assert!(directory.is_dir());
+    Ok(())
 }

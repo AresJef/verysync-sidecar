@@ -81,11 +81,13 @@ async fn http_length_and_checksum_failures_never_enable_a_program() {
             }
             sent
         };
-        let transfer = DownloadOptions::new(asset.clone(), &destination)
-            .unwrap()
-            .source_url(url)
-            .unwrap()
-            .prepare();
+        let transfer = DownloadOptions::new(
+            asset.clone(),
+            verysync_sidecar::LocalAbsolutePath::parse(&destination).unwrap(),
+        )
+        .unwrap()
+        .source_url(verysync_sidecar::releases::DownloadSourceUrl::parse(url.as_str()).unwrap())
+        .prepare();
         let (result, sent) = tokio::time::timeout(Duration::from_secs(15), async {
             tokio::join!(transfer, server)
         })
@@ -94,12 +96,9 @@ async fn http_length_and_checksum_failures_never_enable_a_program() {
         cleaned(&destination).await;
         assert_eq!(sent, body_bytes);
         if status == 403 {
-            assert!(matches!(
-                result,
-                Err(Error::DownloadHttp { status: 403, .. })
-            ));
+            assert!(matches!(result, Err(Error::Http { .. })));
         } else {
-            assert!(matches!(result, Err(Error::DownloadRejected { .. })));
+            assert!(matches!(result, Err(Error::InvalidArtifact { .. })));
         }
     }
 }
@@ -111,12 +110,14 @@ async fn cancellation_and_deadline_clean_actual_partial_files() {
     for timed in [false, true] {
         let destination = root.path().join(if timed { "deadline" } else { "cancel" });
         let (url, server) = stalled_source(asset.archive_bytes()).await;
-        let options = DownloadOptions::new(asset.clone(), &destination)
-            .unwrap()
-            .source_url(url)
-            .unwrap();
+        let options = DownloadOptions::new(
+            asset.clone(),
+            verysync_sidecar::LocalAbsolutePath::parse(&destination).unwrap(),
+        )
+        .unwrap()
+        .source_url(verysync_sidecar::releases::DownloadSourceUrl::parse(url.as_str()).unwrap());
         let options = if timed {
-            options.timeout(Duration::from_secs(4)).unwrap()
+            options.timeout(verysync_sidecar::NonZeroTimeout::from_secs(4).unwrap())
         } else {
             options
         };
@@ -138,7 +139,9 @@ async fn cancellation_and_deadline_clean_actual_partial_files() {
         .await
         .expect("observe real streamed bytes before cancellation");
         if timed {
-            assert!(matches!(transfer.await, Err(Error::Timeout { .. })));
+            let error = transfer.await.expect_err("stalled transfer");
+            assert!(matches!(error, Error::Timeout { .. }));
+            assert_eq!(error.http_status(), Some(200));
         } else {
             drop(transfer);
         }
@@ -160,11 +163,13 @@ fn runtime_shutdown_cleans_partial_files_without_a_running_executor() {
         let asset = official_programs().unwrap().remove(0);
         let (url, _server) = stalled_source(asset.archive_bytes()).await;
         let transfer = tokio::spawn(
-            DownloadOptions::new(asset, &destination)
-                .unwrap()
-                .source_url(url)
-                .unwrap()
-                .prepare(),
+            DownloadOptions::new(
+                asset,
+                verysync_sidecar::LocalAbsolutePath::parse(&destination).unwrap(),
+            )
+            .unwrap()
+            .source_url(verysync_sidecar::releases::DownloadSourceUrl::parse(url.as_str()).unwrap())
+            .prepare(),
         );
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
@@ -190,18 +195,22 @@ fn runtime_shutdown_cleans_partial_files_without_a_running_executor() {
 #[test]
 fn preparation_is_explicit_and_rejects_ambiguous_inputs_without_io() {
     let asset = official_programs().unwrap().remove(0);
-    assert!(DownloadOptions::new(asset.clone(), "relative").is_err());
+    assert!(verysync_sidecar::LocalAbsolutePath::parse("relative").is_err());
     let root = tempfile::tempdir().unwrap();
     let destination = root.path().join("not-created");
-    let options = DownloadOptions::new(asset, &destination).unwrap();
-    assert!(options.clone().timeout(Duration::ZERO).is_err());
+    let _options = DownloadOptions::new(
+        asset,
+        verysync_sidecar::LocalAbsolutePath::parse(&destination).unwrap(),
+    )
+    .unwrap();
+    assert!(verysync_sidecar::NonZeroTimeout::new(Duration::ZERO).is_err());
     for source in [
         "http://example.invalid/a",
         "https://user:secret@example.invalid/a",
         "https://example.invalid/a?token=secret",
         "https://example.invalid/a#fragment",
     ] {
-        assert!(options.clone().source_url(source.parse().unwrap()).is_err());
+        assert!(verysync_sidecar::releases::DownloadSourceUrl::parse(source).is_err());
     }
     assert!(!destination.exists());
 }
@@ -212,10 +221,67 @@ async fn an_existing_destination_is_never_modified_or_used_as_an_implicit_cache(
     let sample = root.path().join("sample");
     std::fs::write(&sample, b"retain synthetic sample").unwrap();
     let asset = official_programs().unwrap().remove(0);
-    let result = DownloadOptions::new(asset, root.path())
-        .unwrap()
-        .prepare()
-        .await;
-    assert!(matches!(result, Err(Error::DownloadRejected { .. })));
+    let result = DownloadOptions::new(
+        asset,
+        verysync_sidecar::LocalAbsolutePath::parse(root.path()).unwrap(),
+    )
+    .unwrap()
+    .prepare()
+    .await;
+    assert!(matches!(result, Err(Error::InvalidArtifact { .. })));
     assert_eq!(std::fs::read(sample).unwrap(), b"retain synthetic sample");
+}
+
+#[test]
+fn source_vectors_apply_before_selecting_any_archive_or_destination() -> verysync_sidecar::Result<()>
+{
+    use verysync_sidecar::{
+        operation::{InputIssue, LimitResource},
+        releases::DownloadSourceUrl,
+    };
+    let mut checked = 0;
+    for value in [
+        "https://user:password@synthetic.invalid/archive",
+        "https://synthetic.invalid:0/archive",
+        "http://synthetic.invalid/archive",
+    ] {
+        let expected = if value.contains('@') {
+            InputIssue::Format
+        } else if value.contains(":0/") {
+            InputIssue::OutOfRange
+        } else {
+            InputIssue::Forbidden
+        };
+        for (entry, error) in [
+            (
+                "DownloadSourceUrl::parse",
+                DownloadSourceUrl::parse(value).unwrap_err(),
+            ),
+            (
+                "DownloadSourceUrl::from_str",
+                value.parse::<DownloadSourceUrl>().unwrap_err(),
+            ),
+        ] {
+            assert_eq!(error.location().entry(), entry);
+            assert_eq!(error.location().parameter(), Some("value"));
+            assert!(matches!(error,Error::InvalidInput{issue,..} if issue==expected));
+            checked += 1;
+        }
+    }
+    let prefix = "https://synthetic.invalid/";
+    let exact = format!("{prefix}{}", "a".repeat(4096 - prefix.len()));
+    assert_eq!(DownloadSourceUrl::parse(&exact)?.as_str(), exact);
+    let error = DownloadSourceUrl::parse(&format!("{exact}a")).unwrap_err();
+    assert!(matches!(
+        error,
+        Error::LimitExceeded {
+            resource: LimitResource::UrlBytes,
+            limit: 4096,
+            ..
+        }
+    ));
+    assert_eq!(error.location().entry(), "DownloadSourceUrl::parse");
+    assert_eq!(error.location().parameter(), Some("value"));
+    assert_eq!(checked, 6);
+    Ok(())
 }

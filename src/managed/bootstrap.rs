@@ -27,12 +27,15 @@ pub(super) fn check_active(cancel: &Receiver<()>, deadline: Instant) -> Result<(
     if Instant::now() >= deadline {
         return Err(Error::Timeout {
             operation: "start managed instance",
+            source: None,
+            context: crate::error::context!("ManagedInstance::start", Receive),
         });
     }
     match cancel.try_recv() {
         Err(TryRecvError::Empty) => Ok(()),
         _ => Err(Error::ManagedFailure {
             reason: "startup or ownership was cancelled",
+            context: crate::error::context!("ManagedInstance::start", Dispatch),
         }),
     }
 }
@@ -101,8 +104,11 @@ pub(super) fn open_selected_program(path: &Path) -> Result<(PathBuf, File)> {
         .metadata()
         .map_err(|e| io_error("inspect selected executable", e))?;
     if !metadata.is_file() {
-        return Err(Error::ProgramRejected {
+        return Err(Error::InvalidArtifact {
             reason: "executable must be a regular file",
+            source: None,
+            kind: crate::ArtifactKind::Executable,
+            context: crate::error::context!("ManagedInstance::start", Verify),
         });
     }
     #[cfg(windows)]
@@ -112,8 +118,11 @@ pub(super) fn open_selected_program(path: &Path) -> Result<(PathBuf, File)> {
             & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
             != 0
         {
-            return Err(Error::ProgramRejected {
+            return Err(Error::InvalidArtifact {
                 reason: "executable cannot be a reparse point",
+                source: None,
+                kind: crate::ArtifactKind::Executable,
+                context: crate::error::context!("ManagedInstance::start", Verify),
             });
         }
     }
@@ -156,6 +165,7 @@ impl RestartOrigin {
             return Err(Error::IdentityMismatch {
                 expected: self.device_id.clone(),
                 actual,
+                context: crate::error::context!("ManagedInstance::start", Verify),
             });
         }
         Ok(())
@@ -167,7 +177,9 @@ impl RestartOrigin {
         sha256: [u8; 32],
     ) -> Result<super::state::Generation> {
         lease.begin_attempt(|generation| {
-            *self.pending.lock().map_err(|_| Error::UnmanagedState)? = Some(PendingStartAttempt {
+            *self.pending.lock().map_err(|_| Error::UnmanagedState {
+                context: crate::error::context!("ManagedInstance::start", Preflight),
+            })? = Some(PendingStartAttempt {
                 generation,
                 program: sha256,
                 path: selected.to_owned(),
@@ -178,16 +190,27 @@ impl RestartOrigin {
     }
 
     pub(super) fn mark_spawning(&self) -> Result<()> {
-        let mut pending = self.pending.lock().map_err(|_| Error::UnmanagedState)?;
-        pending.as_mut().ok_or(Error::UnmanagedState)?.spawning = true;
+        let mut pending = self.pending.lock().map_err(|_| Error::UnmanagedState {
+            context: crate::error::context!("ManagedInstance::start", Preflight),
+        })?;
+        pending
+            .as_mut()
+            .ok_or(Error::UnmanagedState {
+                context: crate::error::context!("ManagedInstance::start", Preflight),
+            })?
+            .spawning = true;
         Ok(())
     }
 
     fn require_origin(&self, lease: &StateLease, selected: &Path) -> Result<Option<[u8; 32]>> {
-        let pending = self.pending.lock().map_err(|_| Error::UnmanagedState)?;
+        let pending = self.pending.lock().map_err(|_| Error::UnmanagedState {
+            context: crate::error::context!("ManagedInstance::start", Preflight),
+        })?;
         if let Some(attempt) = pending.as_ref() {
             if selected != attempt.path {
-                return Err(Error::UnmanagedState);
+                return Err(Error::UnmanagedState {
+                    context: crate::error::context!("ManagedInstance::start", Preflight),
+                });
             }
             if attempt.spawning {
                 lease.require_stopped_generation(attempt.generation, attempt.program, false)?;
@@ -196,10 +219,14 @@ impl RestartOrigin {
             }
             return Ok(Some(attempt.program));
         }
-        let cli = self.cli_program.lock().map_err(|_| Error::UnmanagedState)?;
+        let cli = self.cli_program.lock().map_err(|_| Error::UnmanagedState {
+            context: crate::error::context!("ManagedInstance::start", Preflight),
+        })?;
         let cli = cli.as_ref();
         if cli.is_some_and(|program| program.path != selected) {
-            return Err(Error::UnmanagedState);
+            return Err(Error::UnmanagedState {
+                context: crate::error::context!("ManagedInstance::start", Preflight),
+            });
         }
         lease.require_stopped_generation(
             self.generation,
@@ -235,23 +262,28 @@ pub(super) fn prepare_bound(
     if key_exists != cert_exists || (!key_exists && (identity_exists || configured_exists)) {
         return Err(Error::ManagedFailure {
             reason: "persistent identity is incomplete; it was not regenerated",
+            context: crate::error::context!("ManagedInstance::start", Dispatch),
         });
     }
     let fresh = !key_exists;
     if fresh && config_exists {
         return Err(Error::ManagedFailure {
             reason: "configuration exists without a complete identity; it was not reset",
+            context: crate::error::context!("ManagedInstance::start", Dispatch),
         });
     }
     if !fresh && !config_exists {
         return Err(Error::ManagedFailure {
             reason: "persistent configuration is missing; it was not regenerated",
+            context: crate::error::context!("ManagedInstance::start", Dispatch),
         });
     }
     let expected_id = state.join(".verysync-sidecar-identity");
     if let Some(origin) = origin {
         if fresh || !configured_exists || !identity_exists {
-            return Err(Error::UnmanagedState);
+            return Err(Error::UnmanagedState {
+                context: crate::error::context!("ManagedInstance::start", Preflight),
+            });
         }
         origin.require_identity(&expected_id)?;
     }
@@ -264,7 +296,9 @@ pub(super) fn prepare_bound(
             let metadata = fs::symlink_metadata(&path)
                 .map_err(|e| io_error("inspect private subdirectory", e))?;
             if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                return Err(Error::UnmanagedState);
+                return Err(Error::UnmanagedState {
+                    context: crate::error::context!("ManagedInstance::start", Preflight),
+                });
             }
             native::private_directory(&path, &metadata)
                 .map_err(|e| io_error("check private subdirectory", e))?;
@@ -289,8 +323,11 @@ pub(super) fn prepare_bound(
     }
     let sha256: [u8; 32] = digest.finalize().into();
     if required_digest.is_some_and(|expected| expected != sha256) {
-        return Err(Error::ProgramRejected {
+        return Err(Error::InvalidArtifact {
             reason: "selected executable differs from the reconciled restart program",
+            source: None,
+            kind: crate::ArtifactKind::Executable,
+            context: crate::error::context!("ManagedInstance::start", Verify),
         });
     }
     if options
@@ -298,8 +335,11 @@ pub(super) fn prepare_bound(
         .expected_sha256
         .is_some_and(|expected| expected != sha256)
     {
-        return Err(Error::ProgramRejected {
+        return Err(Error::InvalidArtifact {
             reason: "executable SHA-256 differs",
+            source: None,
+            kind: crate::ArtifactKind::Executable,
+            context: crate::error::context!("ManagedInstance::start", Verify),
         });
     }
     let version = cli(&binary, state, &["version"], None, cancel, deadline)?;
@@ -310,21 +350,32 @@ pub(super) fn prepare_bound(
         .next()
         .and_then(|line| line.split_whitespace().next())
         .filter(|value| value.starts_with('v') && value.len() > 1)
-        .ok_or(Error::ProgramRejected {
+        .ok_or(Error::InvalidArtifact {
             reason: "the program does not report one explicit version",
+            source: None,
+            kind: crate::ArtifactKind::Executable,
+            context: crate::error::context!("ManagedInstance::start", Verify),
         })?;
     if versions.next().is_some()
         || (options.version_policy == VersionPolicy::ValidatedOnly
             && actual_version != BASELINE_ENGINE_VERSION)
     {
-        return Err(Error::ProgramRejected {
+        return Err(Error::InvalidArtifact {
             reason: "the program does not report the exact v2.33.2 baseline",
+            source: None,
+            kind: crate::ArtifactKind::Executable,
+            context: crate::error::context!("ManagedInstance::start", Verify),
         });
     }
     if fresh {
         let mut entropy = [0; 32];
-        getrandom::fill(&mut entropy).map_err(|_| Error::ManagedFailure {
-            reason: "secure credential generation failed",
+        getrandom::fill(&mut entropy).map_err(|source| Error::RuntimeUnavailable {
+            kind: crate::RuntimeUnavailableKind::Entropy,
+            source: Some(crate::OpaqueError::new(
+                source,
+                crate::ErrorCategory::LocalSystem,
+            )),
+            context: crate::error::context!("ManagedInstance::start", Dispatch),
         })?;
         let password: String = crate::internal::hex_digest::encode_lower(&entropy);
         cli(
@@ -353,17 +404,22 @@ pub(super) fn prepare_bound(
         .filter_map(|line| DeviceId::parse(line.trim()).ok())
         .collect();
     if identities.len() != 1 {
-        return Err(Error::ProgramRejected {
+        return Err(Error::InvalidArtifact {
             reason: "CLI did not return one unambiguous identity",
+            source: None,
+            kind: crate::ArtifactKind::Executable,
+            context: crate::error::context!("ManagedInstance::start", Verify),
         });
     }
     let identity = identities.into_iter().next().ok_or(Error::ManagedFailure {
         reason: "identity missing",
+        context: crate::error::context!("ManagedInstance::start", Dispatch),
     })?;
     if let Some(origin) = origin.filter(|origin| origin.device_id != identity) {
         return Err(Error::IdentityMismatch {
             expected: origin.device_id.clone(),
             actual: identity,
+            context: crate::error::context!("ManagedInstance::start", Verify),
         });
     }
     if identity_exists {
@@ -372,6 +428,7 @@ pub(super) fn prepare_bound(
             return Err(Error::IdentityMismatch {
                 expected,
                 actual: identity,
+                context: crate::error::context!("ManagedInstance::start", Verify),
             });
         }
     } else {
@@ -383,7 +440,9 @@ pub(super) fn prepare_bound(
     let generation = match generation {
         Some(generation) => generation,
         None => {
-            let origin = origin.ok_or(Error::UnmanagedState)?;
+            let origin = origin.ok_or(Error::UnmanagedState {
+                context: crate::error::context!("ManagedInstance::start", Preflight),
+            })?;
             origin.begin_attempt(&lease, options.program.path(), sha256)?
         }
     };
@@ -397,7 +456,9 @@ pub(super) fn prepare_bound(
             .read_to_end(&mut mark)
             .map_err(|e| io_error("read startup completion", e))?;
         if mark != b"1" {
-            return Err(Error::UnmanagedState);
+            return Err(Error::UnmanagedState {
+                context: crate::error::context!("ManagedInstance::start", Preflight),
+            });
         }
     }
     let (key, outbound_proxy) = configure(state, options, first_configuration)?;
@@ -457,10 +518,14 @@ fn cli(
             operation,
             code: status.code(),
             diagnostic: Some(crate::ProcessDiagnostic::new(bytes)),
+            context: crate::error::context!("ManagedInstance::start", Dispatch),
         });
     }
-    String::from_utf8(bytes).map_err(|_| Error::ProgramRejected {
+    String::from_utf8(bytes).map_err(|_| Error::InvalidArtifact {
         reason: "CLI metadata is not UTF-8",
+        source: None,
+        kind: crate::ArtifactKind::Executable,
+        context: crate::error::context!("ManagedInstance::start", Verify),
     })
 }
 
@@ -511,6 +576,8 @@ pub(super) fn cli_capture_positional(
             if args.first() == Some(&"upgrade") && matches!(error, Error::Timeout { .. }) {
                 Error::Timeout {
                     operation: "run kernel upgrade CLI",
+                    source: None,
+                    context: crate::error::context!("ManagedInstance::start", Receive),
                 }
             } else {
                 error
@@ -561,6 +628,7 @@ pub(super) fn cli_capture_positional(
                 .take()
                 .ok_or(Error::ManagedFailure {
                     reason: "private credential pipe missing",
+                    context: crate::error::context!("ManagedInstance::start", Dispatch),
                 })?;
             writeln!(input, "{password}")
                 .map_err(|e| io_error("supply private generated credential", e))?;
@@ -573,8 +641,11 @@ pub(super) fn cli_capture_positional(
                 .len()
                 > 65536
             {
-                return Err(Error::ProgramRejected {
+                return Err(Error::InvalidArtifact {
                     reason: "CLI output exceeds the metadata bound",
+                    source: None,
+                    kind: crate::ArtifactKind::Executable,
+                    context: crate::error::context!("ManagedInstance::start", Verify),
                 });
             }
             if let Some(status) = process
@@ -619,8 +690,11 @@ pub(super) fn cli_capture_positional(
         .read_to_end(&mut bytes)
         .map_err(|e| io_error("read private CLI result", e))?;
     if bytes.len() > 65536 {
-        return Err(Error::ProgramRejected {
+        return Err(Error::InvalidArtifact {
             reason: "CLI metadata exceeds its bound",
+            source: None,
+            kind: crate::ArtifactKind::Executable,
+            context: crate::error::context!("ManagedInstance::start", Verify),
         });
     }
     Ok((status, bytes))
@@ -630,6 +704,7 @@ fn set(value: &mut Value, key: &str, replacement: Value) -> Result<()> {
     let Value::Map(entries) = value else {
         return Err(Error::ManagedFailure {
             reason: "unexpected fixed-baseline configuration map",
+            context: crate::error::context!("ManagedInstance::start", Dispatch),
         });
     };
     if let Some((_, old)) = entries.iter_mut().find(|(k, _)| k.as_str() == Some(key)) {
@@ -644,6 +719,7 @@ fn field_mut<'a>(root: &'a mut Value, key: &str) -> Result<&'a mut Value> {
     let Value::Map(entries) = root else {
         return Err(Error::ManagedFailure {
             reason: "configuration root is not a map",
+            context: crate::error::context!("ManagedInstance::start", Dispatch),
         });
     };
     entries
@@ -652,30 +728,150 @@ fn field_mut<'a>(root: &'a mut Value, key: &str) -> Result<&'a mut Value> {
         .map(|(_, value)| value)
         .ok_or(Error::ManagedFailure {
             reason: "required baseline configuration section is missing",
+            context: crate::error::context!("ManagedInstance::start", Dispatch),
         })
 }
 
+// Validate the exact immutable input before rmpv can allocate a value tree.
+fn validate_messagepack(mut bytes: &[u8]) -> Result<()> {
+    use crate::internal::limits::{
+        MAX_MSGPACK_ARRAY_LEN, MAX_MSGPACK_DEPTH, MAX_MSGPACK_MAP_PAIRS, MAX_MSGPACK_NODES,
+    };
+    fn invalid() -> Error {
+        Error::InvalidArtifact {
+            kind: crate::ArtifactKind::ManagedState,
+            reason: "configuration is not baseline MessagePack",
+            source: None,
+            context: crate::error::context!("ManagedInstance::start", Verify),
+        }
+    }
+    fn elements() -> Error {
+        Error::LimitExceeded {
+            resource: crate::LimitResource::MessagePackElements,
+            limit: MAX_MSGPACK_NODES,
+            context: crate::error::context!("ManagedInstance::start", Verify),
+        }
+    }
+    fn length(bytes: &mut &[u8], width: usize) -> Result<usize> {
+        let (prefix, rest) = bytes.split_at_checked(width).ok_or_else(invalid)?;
+        *bytes = rest;
+        let mut encoded = [0; 4];
+        encoded[4 - width..].copy_from_slice(prefix);
+        usize::try_from(u32::from_be_bytes(encoded)).map_err(|_| invalid())
+    }
+
+    // Each frame remembers the outstanding ancestor siblings when it opened.
+    let mut siblings = [0; MAX_MSGPACK_DEPTH];
+    let mut depth = 0;
+    let mut pending = 1usize;
+    let mut budget = MAX_MSGPACK_NODES;
+    while pending != 0 {
+        let (&marker, rest) = bytes.split_first().ok_or_else(invalid)?;
+        bytes = rest;
+        pending = pending.checked_sub(1).ok_or_else(invalid)?;
+        budget = budget.checked_sub(1).ok_or_else(elements)?;
+        match marker {
+            0x80..=0x9f | 0xdc..=0xdf => {
+                if depth == MAX_MSGPACK_DEPTH {
+                    return Err(Error::LimitExceeded {
+                        resource: crate::LimitResource::MessagePackDepth,
+                        limit: MAX_MSGPACK_DEPTH,
+                        context: crate::error::context!("ManagedInstance::start", Verify),
+                    });
+                }
+                let count = match marker {
+                    0xdc | 0xde => length(&mut bytes, 2)?,
+                    0xdd | 0xdf => length(&mut bytes, 4)?,
+                    _ => usize::from(marker & 15),
+                };
+                let children = if matches!(marker, 0x80..=0x8f | 0xde | 0xdf) {
+                    if count > MAX_MSGPACK_MAP_PAIRS {
+                        return Err(elements());
+                    }
+                    count.checked_mul(2).ok_or_else(elements)?
+                } else {
+                    if count > MAX_MSGPACK_ARRAY_LEN {
+                        return Err(elements());
+                    }
+                    count
+                };
+                siblings[depth] = pending;
+                depth += 1;
+                pending = pending.checked_add(children).ok_or_else(elements)?;
+            }
+            _ => {
+                let payload = match marker {
+                    0xc1 => return Err(invalid()),
+                    0xa0..=0xbf => usize::from(marker & 31),
+                    0xc4 | 0xd9 => length(&mut bytes, 1)?,
+                    0xc5 | 0xda => length(&mut bytes, 2)?,
+                    0xc6 | 0xdb => length(&mut bytes, 4)?,
+                    0xc7..=0xc9 => {
+                        let width = 1 << (marker - 0xc7);
+                        length(&mut bytes, width)?
+                            .checked_add(1)
+                            .ok_or_else(invalid)?
+                    }
+                    0xcc | 0xd0 => 1,
+                    0xcd | 0xd1 => 2,
+                    0xca | 0xce | 0xd2 => 4,
+                    0xcb | 0xcf | 0xd3 => 8,
+                    0xd4..=0xd8 => 1 + (1 << (marker - 0xd4)),
+                    _ => 0, // Fixed integers, nil and booleans.
+                };
+                bytes = bytes.get(payload..).ok_or_else(invalid)?;
+            }
+        }
+        if pending > budget {
+            return Err(elements());
+        }
+        if pending > bytes.len() {
+            return Err(invalid());
+        }
+        while depth > 0 && pending == siblings[depth - 1] {
+            depth -= 1;
+        }
+    }
+    if !bytes.is_empty() {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 fn read_configuration(state: &Path) -> Result<Value> {
+    const MAX_STATE_BYTES: usize = 8 * 1024 * 1024;
     let path = state.join("setting.dat");
     let mut input =
         native::open_private(&path, true).map_err(|e| io_error("open private configuration", e))?;
     let mut bytes = Vec::new();
     Read::by_ref(&mut input)
-        .take(8 * 1024 * 1024 + 1)
+        .take(MAX_STATE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| io_error("read private configuration", e))?;
-    if bytes.len() > 8 * 1024 * 1024 {
-        return Err(Error::ManagedFailure {
-            reason: "configuration exceeds its bound",
+    if bytes.len() > MAX_STATE_BYTES {
+        return Err(Error::LimitExceeded {
+            resource: crate::LimitResource::StateBytes,
+            limit: MAX_STATE_BYTES,
+            context: crate::error::context!("ManagedInstance::start", Verify),
         });
     }
-    let mut cursor = std::io::Cursor::new(&bytes);
-    let root = rmpv::decode::read_value(&mut cursor).map_err(|_| Error::ManagedFailure {
+    validate_messagepack(&bytes)?;
+    let mut cursor = std::io::Cursor::new(bytes.as_slice());
+    let root = rmpv::decode::read_value(&mut cursor).map_err(|source| Error::InvalidArtifact {
+        kind: crate::ArtifactKind::ManagedState,
+        source: Some(crate::OpaqueError::new(
+            source,
+            crate::ErrorCategory::LocalSystem,
+        )),
         reason: "configuration is not baseline MessagePack",
+        context: crate::error::context!("ManagedInstance::start", Verify),
     })?;
     if cursor.position() != bytes.len() as u64 || root["1"].as_i64() != Some(54) {
-        return Err(Error::ManagedFailure {
+        return Err(Error::InvalidArtifact {
+            kind: crate::ArtifactKind::ManagedState,
+            source: None,
             reason: "configuration does not match the verified baseline schema",
+            context: crate::error::context!("ManagedInstance::start", Verify),
         });
     }
     Ok(root)
@@ -693,11 +889,13 @@ fn persisted_key(root: &Value) -> Result<ApiKey> {
             .filter(|key| key.len() >= 20)
             .ok_or(Error::ManagedFailure {
                 reason: "persistent API credential missing",
+                context: crate::error::context!("ManagedInstance::start", Dispatch),
             })?,
     )?;
     if root["4"]["4"].as_str().is_none_or(str::is_empty) {
         return Err(Error::ManagedFailure {
             reason: "persistent GUI authentication missing",
+            context: crate::error::context!("ManagedInstance::start", Dispatch),
         });
     }
     Ok(key)
@@ -705,18 +903,28 @@ fn persisted_key(root: &Value) -> Result<ApiKey> {
 
 fn management_address(options: &ManagedOptions) -> Result<String> {
     let address = if let Some(socket) = options.endpoint.socket_path() {
-        socket.to_str().ok_or(Error::PathEncoding)?.to_owned()
+        socket
+            .to_str()
+            .ok_or(Error::InvalidInput {
+                reason: "path encoding is not representable",
+                issue: crate::InputIssue::Encoding,
+                context: crate::error::context!("ManagedInstance::start", Validate),
+            })?
+            .to_owned()
     } else {
         let url = options.endpoint.http_url().ok_or(Error::ManagedFailure {
             reason: "management address missing",
+            context: crate::error::context!("ManagedInstance::start", Dispatch),
         })?;
         let host = url.host_str().ok_or(Error::ManagedFailure {
             reason: "management host missing",
+            context: crate::error::context!("ManagedInstance::start", Dispatch),
         })?;
         format!(
             "{host}:{}",
             url.port_or_known_default().ok_or(Error::ManagedFailure {
-                reason: "management port missing"
+                reason: "management port missing",
+                context: crate::error::context!("ManagedInstance::start", Dispatch)
             })?
         )
     };
@@ -733,7 +941,9 @@ pub(super) fn existing_connection(options: &ManagedOptions) -> Result<(ApiKey, D
         ".verysync-sidecar-configured",
     ] {
         if !persisted_file(&state, name)? {
-            return Err(Error::UnmanagedState);
+            return Err(Error::UnmanagedState {
+                context: crate::error::context!("ManagedInstance::start", Preflight),
+            });
         }
     }
     let mut completion = Vec::new();
@@ -743,7 +953,9 @@ pub(super) fn existing_connection(options: &ManagedOptions) -> Result<(ApiKey, D
         .read_to_end(&mut completion)
         .map_err(|e| io_error("read existing completion marker", e))?;
     if completion != b"1" {
-        return Err(Error::UnmanagedState);
+        return Err(Error::UnmanagedState {
+            context: crate::error::context!("ManagedInstance::start", Preflight),
+        });
     }
     let mut identity = String::new();
     native::open_private(&state.join(".verysync-sidecar-identity"), true)
@@ -753,7 +965,9 @@ pub(super) fn existing_connection(options: &ManagedOptions) -> Result<(ApiKey, D
         .map_err(|e| io_error("read existing identity", e))?;
     let identity = DeviceId::parse(identity.trim())?;
     let root = read_configuration(&state)?;
-    let address = root["4"]["2"].as_str().ok_or(Error::UnmanagedState)?;
+    let address = root["4"]["2"].as_str().ok_or(Error::UnmanagedState {
+        context: crate::error::context!("ManagedInstance::start", Preflight),
+    })?;
     let matches = if let Some(socket) = options.endpoint.socket_path() {
         let selected =
             fs::canonicalize(socket).map_err(|e| io_error("resolve selected socket", e))?;
@@ -768,8 +982,10 @@ pub(super) fn existing_connection(options: &ManagedOptions) -> Result<(ApiKey, D
         .http_url()
         .is_some_and(|u| u.scheme() == "https");
     if !matches || root["4"]["5"].as_bool() != Some(selected_tls) {
-        return Err(Error::InvalidConfiguration {
+        return Err(Error::InvalidInput {
             reason: "selected endpoint does not match completed private state",
+            issue: crate::InputIssue::Format,
+            context: crate::error::context!("ManagedInstance::start", Validate),
         });
     }
     Ok((persisted_key(&root)?, identity))
@@ -822,8 +1038,11 @@ fn configure(
         set(field_mut(&mut root, "5")?, "24", Value::from(0))?;
     }
     let mut encoded = Vec::new();
-    rmpv::encode::write_value(&mut encoded, &root).map_err(|_| Error::ManagedFailure {
-        reason: "configuration encoding failed",
+    rmpv::encode::write_value(&mut encoded, &root).map_err(|source| {
+        crate::Error::EncodingFailed {
+            source: crate::OpaqueError::new(source, crate::ErrorCategory::LocalSystem),
+            context: crate::error::context!("ManagedInstance::start", Dispatch),
+        }
     })?;
     crate::internal::fs_safe::PrivateStage::write(&path, &encoded)
         .and_then(|stage| stage.replace(&path))
@@ -837,13 +1056,20 @@ fn native_outbound_proxy(root: &Value) -> Result<Option<String>> {
     // Managed direct-core launches must apply the same child-only selection.
     let enabled = root["5"]["77"].as_bool().ok_or(Error::ManagedFailure {
         reason: "native proxy selection is not a baseline boolean",
+        context: crate::error::context!("ManagedInstance::start", Dispatch),
     })?;
     if !enabled {
         return Ok(None);
     }
     let address = root["5"]["78"].as_str().ok_or(Error::ManagedFailure {
         reason: "native proxy address is not baseline text",
+        context: crate::error::context!("ManagedInstance::start", Dispatch),
     })?;
+    crate::admin::preferences::check_text(
+        address,
+        32768,
+        crate::error::context!("Socks5ProxyAuthority::parse", Validate),
+    )?;
     crate::system_preferences::validate_proxy_address(address)?;
     Ok((!address.is_empty()).then(|| format!("socks5://{address}")))
 }
@@ -851,6 +1077,107 @@ fn native_outbound_proxy(root: &Value) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn private_configuration_size_and_schema_have_distinct_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let lease = StateLease::acquire(&root.path().join("state")).unwrap();
+        let path = lease.path().join("setting.dat");
+        let file = native::create_private(&path).unwrap();
+        file.set_len(8_388_609).unwrap();
+        drop(file);
+        assert!(matches!(
+            read_configuration(lease.path()),
+            Err(Error::LimitExceeded {
+                resource: crate::LimitResource::StateBytes,
+                limit: 8_388_608,
+                ..
+            })
+        ));
+        for bytes in [[0xc1], [0x80]] {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(matches!(
+                read_configuration(lease.path()),
+                Err(Error::InvalidArtifact {
+                    kind: crate::ArtifactKind::ManagedState,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn messagepack_limits_include_containers_keys_and_ancestor_siblings() {
+        let mut chain = vec![0x91; 64];
+        chain.push(0xc0);
+        validate_messagepack(&chain).unwrap();
+        rmpv::decode::read_value(&mut chain.as_slice()).unwrap();
+        chain.insert(0, 0x91);
+        assert!(matches!(
+            validate_messagepack(&chain),
+            Err(Error::LimitExceeded {
+                resource: crate::LimitResource::MessagePackDepth,
+                ..
+            })
+        ));
+        chain[65] = 0x80;
+        assert!(validate_messagepack(&chain).is_err());
+
+        // Root array plus a map with 65,535 pairs is exactly 131,072 nodes.
+        let mut exact = vec![0x91, 0xde, 0xff, 0xff];
+        exact.extend(std::iter::repeat_n(0, 131_070));
+        validate_messagepack(&exact).unwrap();
+        exact[0] = 0x92;
+        exact.push(0);
+        assert!(matches!(
+            validate_messagepack(&exact),
+            Err(Error::LimitExceeded {
+                resource: crate::LimitResource::MessagePackElements,
+                ..
+            })
+        ));
+        let mut wide = vec![0xdd, 0, 1, 0, 0];
+        wide.extend(std::iter::repeat_n(0, 65_536));
+        validate_messagepack(&wide).unwrap();
+        wide[4] = 1;
+        wide.push(0);
+        assert!(validate_messagepack(&wide).is_err());
+        wide[0] = 0xdf;
+        wide[4] = 0;
+        wide.resize(5 + 131_072, 0);
+        assert!(validate_messagepack(&wide).is_err());
+        assert!(validate_messagepack(&[0xdd, 255, 255, 255, 255]).is_err());
+    }
+
+    #[test]
+    fn messagepack_skips_payloads_and_requires_one_complete_root() {
+        for invalid in [&[][..], &[0xc1], &[0, 0], &[0x92, 0x91, 0], &[0x81, 0]] {
+            assert!(validate_messagepack(invalid).is_err());
+        }
+        for marker in 0u8..=255 {
+            let mut value = vec![marker];
+            match marker {
+                0x80..=0x9f | 0xc1 | 0xdc..=0xdf => continue,
+                0xa0..=0xbf => value.resize(1 + usize::from(marker & 31), 0xc1),
+                0xc4 | 0xd9 => value.extend([1, 0xc1]),
+                0xc5 | 0xda => value.extend([0, 1, 0xc1]),
+                0xc6 | 0xdb => value.extend([0, 0, 0, 1, 0xc1]),
+                0xc7 => value.extend([1, 0xc1, 0xc1]),
+                0xc8 => value.extend([0, 1, 0xc1, 0xc1]),
+                0xc9 => value.extend([0, 0, 0, 1, 0xc1, 0xc1]),
+                0xca | 0xce | 0xd2 => value.extend([0xc1; 4]),
+                0xcb | 0xcf | 0xd3 => value.extend([0xc1; 8]),
+                0xcc | 0xd0 => value.push(0xc1),
+                0xcd | 0xd1 => value.extend([0xc1; 2]),
+                0xd4..=0xd8 => value.resize(2 + (1 << (marker - 0xd4)), 0xc1),
+                _ => {}
+            }
+            validate_messagepack(&value).unwrap();
+            for end in 0..value.len() {
+                assert!(validate_messagepack(&value[..end]).is_err(), "{marker:x}");
+            }
+        }
+    }
+
     #[test]
     fn restart_matches_only_the_ready_or_own_reaped_attempt() -> Result<()> {
         let root = tempfile::tempdir().map_err(|e| io_error("create restart fixture", e))?;
@@ -993,9 +1320,16 @@ mod tests {
         let state = root.path().join("state");
         let lease = StateLease::acquire(&state)?;
         let settings = ManagedOptions::new(
-            crate::LocalProgram::new(lease.path().join("not-executed"))?,
-            lease.path(),
-            crate::ManagementEndpoint::http("http://127.0.0.1:43219")?,
+            crate::LocalProgram::new(crate::LocalAbsolutePath::parse(
+                lease.path().join("not-executed"),
+            )?),
+            crate::LocalAbsolutePath::parse(lease.path())?,
+            crate::managed::ManagedBindTarget::LoopbackHttp {
+                endpoint: crate::managed::LoopbackEndpoint::new(crate::ManagementEndpoint::http(
+                    "http://127.0.0.1:43219",
+                )?)?,
+                local_api: crate::managed::HttpLocalApiPolicy::Preserve,
+            },
         )?;
         let mut config = Value::Map(vec![
             (Value::from("1"), Value::from(54)),
@@ -1012,8 +1346,11 @@ mod tests {
             (Value::from("12"), Value::Array(Vec::new())),
         ]);
         let mut bytes = Vec::new();
-        rmpv::encode::write_value(&mut bytes, &config).map_err(|_| Error::ManagedFailure {
-            reason: "test encoding failed",
+        rmpv::encode::write_value(&mut bytes, &config).map_err(|source| {
+            crate::Error::EncodingFailed {
+                source: crate::OpaqueError::new(source, crate::ErrorCategory::LocalSystem),
+                context: crate::error::context!("ManagedInstance::start", Dispatch),
+            }
         })?;
         let path = lease.path().join("setting.dat");
         native::create_private(&path)

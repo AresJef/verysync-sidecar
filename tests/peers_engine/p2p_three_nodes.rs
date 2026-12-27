@@ -221,7 +221,7 @@ async fn actual_delivery_batch_waits_for_the_late_receiver_and_checks_bytes() ->
                     .folders()
                     .validate_share_key(&keys.read_write_key)
                     .await?,
-                TargetPath::local(&source),
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap()),
             )
             .paused(true),
         )
@@ -237,7 +237,7 @@ async fn actual_delivery_batch_waits_for_the_late_receiver_and_checks_bytes() ->
                     .folders()
                     .validate_share_key(&keys.read_only_key)
                     .await?,
-                TargetPath::local(&first),
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&first).unwrap()),
             )
             .paused(true),
         )
@@ -253,7 +253,7 @@ async fn actual_delivery_batch_waits_for_the_late_receiver_and_checks_bytes() ->
                     .folders()
                     .validate_share_key(&keys.read_only_key)
                     .await?,
-                TargetPath::local(&late),
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&late).unwrap()),
             )
             .paused(true),
         )
@@ -303,7 +303,7 @@ async fn actual_delivery_batch_waits_for_the_late_receiver_and_checks_bytes() ->
         .iter()
         .map(|(name, contents)| {
             DeliveryFile::new(
-                name.to_str().unwrap(),
+                &verysync_sidecar::RelativeSubpath::parse(name.to_str().unwrap()).unwrap(),
                 contents.len() as u64,
                 Sha256::digest(contents).into(),
             )
@@ -315,7 +315,11 @@ async fn actual_delivery_batch_waits_for_the_late_receiver_and_checks_bytes() ->
         files,
         [(b_id.clone(), bf.clone()), (c_id.clone(), cf.clone())],
     )?;
-    let limit = || OperationOptions::new(Duration::from_secs(15));
+    let limit = || {
+        OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
+        )
+    };
     let first_only = a
         .client()
         .sync()
@@ -577,12 +581,24 @@ async fn actual_readonly_node_serves_blank_readonly_peer_after_source_exits() ->
     let af = a
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                rw,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     let bf = b
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(ro, TargetPath::local(&retained)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                ro,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&retained).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     assert_ne!(af.configuration.id, bf.configuration.id);
     assert!(bf.submitted_key_matches && bf.read_only_key_matches && bf.read_write_key_matches);
@@ -624,7 +640,7 @@ async fn actual_readonly_node_serves_blank_readonly_peer_after_source_exits() ->
     phase.set("source-normal-exit");
     let a_exit = a
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(30),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
@@ -652,7 +668,13 @@ async fn actual_readonly_node_serves_blank_readonly_peer_after_source_exits() ->
     let cf = c
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(c_ro, TargetPath::local(&blank)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                c_ro,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&blank).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     assert!(cf.submitted_key_matches && cf.read_only_key_matches && cf.read_write_key_matches);
     assert_eq!(cf.configuration.extra["type"], "receiveonly");
@@ -681,7 +703,9 @@ async fn actual_readonly_node_serves_blank_readonly_peer_after_source_exits() ->
             verysync_sidecar::admin::PreferenceChange::Network(
                 &NetworkPatch::default().reconnection_interval_seconds(1),
             ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?;
     assert!(

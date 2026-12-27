@@ -32,6 +32,27 @@ impl Client {
         inputs: Registration<'_>,
         options: OperationOptions,
     ) -> Result<FolderConfigurationReport> {
+        let style = self.folder_path_style()?;
+        let at_options = |error| {
+            let context = match inputs {
+                Registration::Create(_) => crate::error::context!(
+                    "FoldersClient::create_and_verify",
+                    Validate,
+                    Some("options")
+                ),
+                Registration::Join(_) => crate::error::context!(
+                    "FoldersClient::join_and_verify",
+                    Validate,
+                    Some("options")
+                ),
+            };
+            crate::core::validation_at(error, context)
+        };
+        match inputs {
+            Registration::Create(options) => options.validate_for_target(style),
+            Registration::Join(options) => options.validate_for_target(style),
+        }
+        .map_err(at_options)?;
         let (path, advanced) = match inputs {
             Registration::Create(options) => self.created_folder_inputs(options)?,
             Registration::Join(options) => (self.join_folder_path(options)?, None),
@@ -47,6 +68,12 @@ impl Client {
             ),
         };
         let context = options.start()?;
+        let at_template = |error| {
+            crate::core::validation_at(
+                error,
+                crate::ErrorContext::request(REGISTER, crate::ErrorStage::Validate),
+            )
+        };
         let mut report = FolderConfigurationReport {
             outcome: FolderConfigurationOutcome::NotSubmitted,
             write: Default::default(),
@@ -63,15 +90,33 @@ impl Client {
                 guard = Some(self.connection.mutation_lock.lock().await);
                 let body = match inputs {
                     Registration::Create(options) => {
-                        self.prepare_folder_creation(options, path, advanced.as_ref())
-                            .await?
+                        let body = self
+                            .prepare_folder_creation(options, path, advanced.as_ref())
+                            .await?;
+                        options.validate_merged(&body, style).map_err(at_template)?;
+                        body
                     }
-                    Registration::Join(options) => self.prepare_folder_join(options, path).await?,
+                    Registration::Join(options) => {
+                        let body = self.prepare_folder_join(options, path).await?;
+                        crate::folders::validate_merged_registration(
+                            id,
+                            &options.path,
+                            &body,
+                            style,
+                        )
+                        .map_err(at_template)?;
+                        body
+                    }
                 };
                 self.system_status().await?;
                 if tokio::time::Instant::now() >= dispatch {
                     return Err(Error::Timeout {
                         operation: REGISTER,
+                        source: None,
+                        context: crate::error::context!(
+                            "FoldersClient::create_and_verify",
+                            Receive
+                        ),
                     });
                 }
                 let url = self.connection.management_url("rest/config/folders", &[])?;
@@ -79,7 +124,13 @@ impl Client {
                     .connection
                     .authorized_request(Method::POST, url, Some(&body));
                 self.connection
-                    .send_workflow_write(REGISTER, request, &context, &mut report.write)
+                    .send_workflow_write(
+                        REGISTER,
+                        request,
+                        &context,
+                        &mut report.write,
+                        Some(&body),
+                    )
                     .await?;
                 Ok(())
             })
@@ -141,11 +192,12 @@ impl Client {
         expected_runtime: Option<FolderState>,
         options: OperationOptions,
     ) -> Result<FolderConfigurationReport> {
-        if patch.is_empty() {
-            return Err(Error::InvalidConfiguration {
-                reason: "folder patch must contain at least one field",
-            });
-        }
+        patch.validate_for_write().map_err(|error| {
+            crate::core::validation_at(
+                error,
+                crate::error::context!("FoldersClient::update_and_verify", Validate, Some("patch")),
+            )
+        })?;
         let url = self.connection.folder_url(folder)?;
         let body = Self::folder_patch_body(patch)?;
         let context = options.start()?;
@@ -169,13 +221,20 @@ impl Client {
                 }
                 previous = Some(current);
                 if tokio::time::Instant::now() >= write_deadline {
-                    return Err(Error::Timeout { operation: CHANGE });
+                    return Err(Error::Timeout {
+                        operation: CHANGE,
+                        source: None,
+                        context: crate::error::context!(
+                            "FoldersClient::create_and_verify",
+                            Receive
+                        ),
+                    });
                 }
                 let request = self
                     .connection
                     .authorized_request(Method::PATCH, url, Some(&body));
                 self.connection
-                    .send_workflow_write(CHANGE, request, &context, &mut report.write)
+                    .send_workflow_write(CHANGE, request, &context, &mut report.write, Some(&body))
                     .await?;
                 Ok(None)
             })
@@ -233,7 +292,13 @@ impl Client {
                 let current = self.folders().get(folder).await?;
                 self.system_status().await?;
                 if current.path != before.path {
-                    return Err(Error::ConfigurationChanged);
+                    return Err(Error::StateChanged {
+                        kind: crate::ChangeKind::Configuration,
+                        context: crate::error::context!(
+                            "FoldersClient::create_and_verify",
+                            Observe
+                        ),
+                    });
                 }
                 Ok(current)
             })
@@ -270,7 +335,13 @@ impl Client {
                     let current = self.folders().get(folder).await?;
                     self.system_status().await?;
                     if current.path != selected.path || current.paused != selected.paused {
-                        return Err(Error::ConfigurationChanged);
+                        return Err(Error::StateChanged {
+                            kind: crate::ChangeKind::Configuration,
+                            context: crate::error::context!(
+                                "FoldersClient::create_and_verify",
+                                Observe
+                            ),
+                        });
                     }
                     let matched = status.state.as_ref() == Some(&expected);
                     last_snapshot = Some(status);
@@ -306,44 +377,89 @@ impl crate::folders::FoldersClient<'_> {
     /// fields within the same deadline. A previously registered ID cannot
     /// serve as proof of a new creation. File activity and peer acceptance
     /// require additional observations.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for invalid operation setup. Check `Ok(report)` for `NotSubmitted`,
+    /// `Rejected`, `Unconfirmed` or `CurrentDiffers` before treating the change as verified.
+    /// Distinguish preflight failures and explicit refusals from a reported
+    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
     pub async fn create_and_verify(
         self,
         options: &CreateFolderOptions,
         operation: OperationOptions,
     ) -> Result<FolderConfigurationReport> {
-        self.0
-            .register_folder_workflow(Registration::Create(options), operation)
-            .await
+        crate::error::at_entry!("FoldersClient::create_and_verify", async move {
+            self.0
+                .register_folder_workflow(Registration::Create(options), operation)
+                .await
+        })
+        .await
     }
 
     /// Register a previously validated share once and check the exact ID,
     /// path, requested settings and share keys on this same device.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for invalid operation setup. Check `Ok(report)` for `NotSubmitted`,
+    /// `Rejected`, `Unconfirmed` or `CurrentDiffers` before treating the change as verified.
+    /// Distinguish preflight failures and explicit refusals from a reported
+    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
     pub async fn join_and_verify(
         self,
         options: &JoinFolderOptions,
         operation: OperationOptions,
     ) -> Result<FolderConfigurationReport> {
-        self.0
-            .register_folder_workflow(Registration::Join(options), operation)
-            .await
+        crate::error::at_entry!("FoldersClient::join_and_verify", async move {
+            self.0
+                .register_folder_workflow(Registration::Join(options), operation)
+                .await
+        })
+        .await
     }
 
     /// Apply the selected fields once and check the current configuration on
     /// the original device. If the fields already match, the SDK skips writing.
     /// A later matching snapshot can coexist with an unknown original response.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for invalid operation setup. Check `Ok(report)` for `NotSubmitted`,
+    /// `Rejected`, `Unconfirmed` or `CurrentDiffers` before treating the change as verified.
+    /// Distinguish preflight failures and explicit refusals from a reported
+    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
     pub async fn update_and_verify(
         self,
         folder: &FolderId,
         patch: &FolderPatch,
         options: OperationOptions,
     ) -> Result<FolderConfigurationReport> {
-        self.0.change_folder(folder, patch, None, options).await
+        crate::error::at_entry!("FoldersClient::update_and_verify", async move {
+            crate::folders::validate_write_id(
+                folder,
+                crate::error::context!(
+                    "FoldersClient::update_and_verify",
+                    Validate,
+                    Some("folder")
+                ),
+            )?;
+            self.0.change_folder(folder, patch, None, options).await
+        })
+        .await
     }
 
     /// Set the folder pause flag and optionally observe a specific runtime
     /// state within the same timeout. The pause configuration and the last
     /// reported state are separate facts. A folder state alone cannot verify
     /// a file delivery, drained connections, or another device's activity.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for invalid operation setup. Check `Ok(report)` for `NotSubmitted`,
+    /// `Rejected`, `Unconfirmed` or `CurrentDiffers` before treating the change as verified.
+    /// Distinguish preflight failures and explicit refusals from a reported
+    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
     pub async fn set_paused_and_verify(
         self,
         folder: &FolderId,
@@ -351,14 +467,25 @@ impl crate::folders::FoldersClient<'_> {
         expected_runtime: Option<FolderState>,
         options: OperationOptions,
     ) -> Result<FolderConfigurationReport> {
-        self.0
-            .change_folder(
+        crate::error::at_entry!("FoldersClient::set_paused_and_verify", async move {
+            crate::folders::validate_write_id(
                 folder,
-                &FolderPatch::default().paused(paused),
-                expected_runtime,
-                options,
-            )
-            .await
+                crate::error::context!(
+                    "FoldersClient::set_paused_and_verify",
+                    Validate,
+                    Some("folder")
+                ),
+            )?;
+            self.0
+                .change_folder(
+                    folder,
+                    &FolderPatch::default().paused(paused),
+                    expected_runtime,
+                    options,
+                )
+                .await
+        })
+        .await
     }
 
     /// Unregister the exact folder ID and check its current registration.
@@ -367,86 +494,109 @@ impl crate::folders::FoldersClient<'_> {
     /// If the ID is already absent, it skips the request. The original response
     /// and the later registration snapshot are reported separately. Inspect file
     /// contents on the device if you also need independent retention evidence.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
+    /// original result and subsequent evidence.
+    /// Distinguish preflight failures and explicit refusals from a reported
+    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
     pub async fn unregister_and_verify(
         self,
         folder: &FolderId,
         options: OperationOptions,
     ) -> Result<FolderUnregistrationReport> {
-        let url = self.0.connection.folder_url(folder)?;
-        let context = options.start()?;
-        let mut report = FolderUnregistrationReport {
-            outcome: FolderUnregistrationOutcome::NotSubmitted,
-            write: ManagementWriteEvidence::default(),
-            original: None,
-            previous: None,
-            current: None,
-            observation_error: None,
-        };
-        let write_deadline = context.dispatch_deadline();
-        let mut mutation_guard = None;
-        let attempt = context
-            .wait(write_deadline, UNREGISTER, async {
-                context.phase(OperationPhase::Checking);
-                mutation_guard = Some(self.0.connection.mutation_lock.lock().await);
-                let current = self.0.current_registration(folder).await?;
-                let Some(current) = current else {
-                    return Ok(false);
-                };
-                report.previous = Some(current);
-                if tokio::time::Instant::now() >= write_deadline {
-                    return Err(Error::Timeout {
-                        operation: UNREGISTER,
-                    });
-                }
-                let request = self
-                    .0
-                    .connection
-                    .authorized_request(Method::DELETE, url, None);
-                self.0
-                    .connection
-                    .send_workflow_write(UNREGISTER, request, &context, &mut report.write)
-                    .await?;
-                Ok(true)
-            })
-            .await;
-        if matches!(attempt, Ok(false)) {
-            report.outcome = FolderUnregistrationOutcome::AlreadyAbsent;
-        } else {
-            report.original = Some(workflow_write_result(
-                UNREGISTER,
-                report.write,
-                attempt.map(|_| ()),
-            ));
-            if permission_refused(report.write, report.original.as_ref()) {
-                report.outcome = FolderUnregistrationOutcome::Rejected;
-            } else if report.write.dispatched {
-                context.phase(OperationPhase::Verifying);
-                match context
-                    .wait(
-                        context.deadline,
-                        CHECK_UNREGISTERED,
-                        self.0.current_registration(folder),
-                    )
-                    .await
-                {
-                    Ok(current) => {
-                        report.outcome = if current.is_none() {
-                            FolderUnregistrationOutcome::Absent
-                        } else {
-                            FolderUnregistrationOutcome::RegistrationPresent
-                        };
-                        report.current = current;
+        crate::error::at_entry!("FoldersClient::unregister_and_verify", async move {
+            crate::folders::validate_write_id(
+                folder,
+                crate::error::context!(
+                    "FoldersClient::unregister_and_verify",
+                    Validate,
+                    Some("folder")
+                ),
+            )?;
+            let url = self.0.connection.folder_url(folder)?;
+            let context = options.start()?;
+            let mut report = FolderUnregistrationReport {
+                outcome: FolderUnregistrationOutcome::NotSubmitted,
+                write: ManagementWriteEvidence::default(),
+                original: None,
+                previous: None,
+                current: None,
+                observation_error: None,
+            };
+            let write_deadline = context.dispatch_deadline();
+            let mut mutation_guard = None;
+            let attempt = context
+                .wait(write_deadline, UNREGISTER, async {
+                    context.phase(OperationPhase::Checking);
+                    mutation_guard = Some(self.0.connection.mutation_lock.lock().await);
+                    let current = self.0.current_registration(folder).await?;
+                    let Some(current) = current else {
+                        return Ok(false);
+                    };
+                    report.previous = Some(current);
+                    if tokio::time::Instant::now() >= write_deadline {
+                        return Err(Error::Timeout {
+                            operation: UNREGISTER,
+                            source: None,
+                            context: crate::error::context!(
+                                "FoldersClient::unregister_and_verify",
+                                Receive
+                            ),
+                        });
                     }
-                    Err(source) => {
-                        report.outcome = FolderUnregistrationOutcome::Unconfirmed;
-                        report.observation_error = Some(source);
+                    let request = self
+                        .0
+                        .connection
+                        .authorized_request(Method::DELETE, url, None);
+                    self.0
+                        .connection
+                        .send_workflow_write(UNREGISTER, request, &context, &mut report.write, None)
+                        .await?;
+                    Ok(true)
+                })
+                .await;
+            if matches!(attempt, Ok(false)) {
+                report.outcome = FolderUnregistrationOutcome::AlreadyAbsent;
+            } else {
+                report.original = Some(workflow_write_result(
+                    UNREGISTER,
+                    report.write,
+                    attempt.map(|_| ()),
+                ));
+                if permission_refused(report.write, report.original.as_ref()) {
+                    report.outcome = FolderUnregistrationOutcome::Rejected;
+                } else if report.write.dispatched {
+                    context.phase(OperationPhase::Verifying);
+                    match context
+                        .wait(
+                            context.deadline,
+                            CHECK_UNREGISTERED,
+                            self.0.current_registration(folder),
+                        )
+                        .await
+                    {
+                        Ok(current) => {
+                            report.outcome = if current.is_none() {
+                                FolderUnregistrationOutcome::Absent
+                            } else {
+                                FolderUnregistrationOutcome::RegistrationPresent
+                            };
+                            report.current = current;
+                        }
+                        Err(source) => {
+                            report.outcome = FolderUnregistrationOutcome::Unconfirmed;
+                            report.observation_error = Some(source);
+                        }
                     }
                 }
             }
-        }
-        drop(mutation_guard);
-        context.phase(OperationPhase::Finished);
-        Ok(report)
+            drop(mutation_guard);
+            context.phase(OperationPhase::Finished);
+            Ok(report)
+        })
+        .await
     }
 }
 

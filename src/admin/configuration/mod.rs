@@ -33,37 +33,67 @@ pub struct FolderDefaults {
 impl FolderDefaults {
     /// Read the actual versioning template, preserving archive location and
     /// inactive/unknown parameters. This does not prove existing archive data.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the versioning configuration contains invalid native fields.
     pub fn versioning_configuration(&self) -> crate::Result<crate::FolderVersioningConfiguration> {
         serde_json::from_value(self.extra.get("versioning").cloned().ok_or(
-            crate::Error::InvalidConfiguration {
+            crate::Error::InvalidInput {
                 reason: "native default versioning configuration is absent",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!(
+                    "FolderDefaults::versioning_configuration",
+                    Validate
+                ),
             },
         )?)
-        .map_err(|_| crate::Error::InvalidConfiguration {
+        .map_err(|_| crate::Error::InvalidInput {
             reason: "native default versioning configuration has an unknown schema",
+            issue: crate::InputIssue::Format,
+            context: crate::error::context!("FolderDefaults::versioning_configuration", Validate),
         })
     }
     fn decode<T: serde::de::DeserializeOwned>(&self) -> crate::Result<T> {
-        let value = serde_json::to_value(self).map_err(|_| crate::Error::InvalidConfiguration {
-            reason: "folder template cannot be encoded",
+        let value = serde_json::to_value(self).map_err(|source| crate::Error::EncodingFailed {
+            source: crate::OpaqueError::new(source, crate::ErrorCategory::LocalSystem),
+            context: crate::error::context!("FolderDefaults::versioning_configuration", Validate),
         })?;
-        serde_json::from_value(value).map_err(|_| crate::Error::InvalidConfiguration {
+        serde_json::from_value(value).map_err(|_| crate::Error::InvalidInput {
             reason: "folder template does not match the selected native settings schema",
+            issue: crate::InputIssue::Format,
+            context: crate::error::context!("FolderDefaults::versioning_configuration", Validate),
         })
     }
     /// Actual complete scan selections in the template; no watcher or scan is started.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the scan configuration contains invalid native fields.
     pub fn scan_configuration(&self) -> crate::Result<crate::FolderScanConfig> {
         self.decode()
     }
     /// Actual pull-order selection for subsequent registrations.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the scheduling configuration contains invalid native fields.
     pub fn scheduling_configuration(&self) -> crate::Result<crate::FolderSchedulingConfig> {
         self.decode()
     }
     /// Actual advanced selections. Missing native fields remain absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the advanced configuration contains invalid native fields.
     pub fn advanced_configuration(&self) -> crate::Result<crate::FolderAdvancedConfig> {
         self.decode()
     }
     /// Actual selective-mode selection; not proof of licensed selective transfers.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the selective configuration contains invalid native fields.
     pub fn selective_configuration(&self) -> crate::Result<crate::FolderSelectiveConfig> {
         self.decode()
     }
@@ -96,7 +126,7 @@ pub struct FolderDefaultsPatch {
     selective_enabled: Option<bool>,
 }
 impl FolderDefaultsPatch {
-    /// Change the label inherited by subsequent registrations.
+    /// Change the label inherited by subsequent registrations. An empty native label is valid.
     pub fn label(mut self, value: impl Into<String>) -> Self {
         self.label = Some(value.into());
         self
@@ -105,6 +135,10 @@ impl FolderDefaultsPatch {
     pub fn paused(mut self, value: bool) -> Self {
         self.paused = Some(value);
         self
+    }
+    /// Disable periodic rescanning for future folders.
+    pub fn clear_rescan_interval(self) -> Self {
+        self.rescan_interval_seconds(0)
     }
     /// Set the periodic interval in seconds; zero disables periodic rescanning.
     pub fn rescan_interval_seconds(mut self, value: u32) -> Self {
@@ -118,41 +152,41 @@ impl FolderDefaultsPatch {
     }
     /// Replace the selected scan fields using the same bounded scan input model
     /// as registered folders. Existing unrelated template fields are retained.
-    pub fn scan_configuration(mut self, patch: crate::FolderScanPatch) -> crate::Result<Self> {
-        patch.validate()?;
+    pub fn scan_configuration(mut self, patch: crate::FolderScanPatch) -> Self {
         self.scan = patch;
-        Ok(self)
+        self
     }
     /// Replace the selected advanced fields for subsequent registrations only.
-    pub fn advanced_configuration(
-        mut self,
-        patch: crate::FolderAdvancedPatch,
-    ) -> crate::Result<Self> {
-        patch.validate()?;
+    pub fn advanced_configuration(mut self, patch: crate::FolderAdvancedPatch) -> Self {
         self.advanced = Some(patch);
-        Ok(self)
+        self
     }
     /// Select a known native file pull order for subsequent registrations.
-    pub fn pull_order(mut self, value: crate::FolderPullOrder) -> crate::Result<Self> {
-        if matches!(value, crate::FolderPullOrder::Unknown(_)) {
-            return Err(crate::Error::InvalidConfiguration {
-                reason: "unknown folder pull order cannot be submitted",
-            });
-        }
+    pub fn pull_order(mut self, value: crate::FolderPullOrder) -> Self {
         self.pull_order = Some(value);
-        Ok(self)
+        self
     }
     /// Select the future-folder selective-mode flag. Does not acquire a license.
     pub fn selective_enabled(mut self, value: bool) -> Self {
         self.selective_enabled = Some(value);
         self
     }
-    pub(crate) fn validate(&self) -> crate::Result<()> {
-        if !self.scan.is_empty() {
-            self.scan.validate()?;
+    pub(super) fn validate_fields(&self) -> crate::Result<()> {
+        if let Some(label) = &self.label {
+            crate::folders::validate_label(
+                label,
+                crate::error::context!("FolderDefaultsPatch::validate", Validate),
+            )?;
         }
-        if let Some(patch) = &self.advanced {
-            patch.validate()?;
+        if matches!(self.pull_order, Some(crate::FolderPullOrder::Unknown(_))) {
+            return Err(crate::Error::InvalidInput {
+                reason: "unknown folder pull order cannot be submitted",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!("FolderDefaultsPatch::validate", Validate),
+            });
+        }
+        if !self.scan.is_empty() {
+            self.scan.validate_for_write()?;
         }
         Ok(())
     }
@@ -294,7 +328,12 @@ impl GeneralOptionsPatch {
         self.keep_temporaries_hours = Some(value);
         self
     }
-    /// Set whole seconds, or explicitly select -1 to disable progress reporting.
+    /// Disable progress reports.
+    pub fn clear_progress_update_interval(mut self) -> Self {
+        self.progress_update_interval_seconds = Some(-1);
+        self
+    }
+    /// Set whole seconds between progress reports.
     pub fn progress_update_interval_seconds(mut self, value: i64) -> Self {
         self.progress_update_interval_seconds = Some(value);
         self
@@ -352,13 +391,15 @@ impl GeneralOptionsPatch {
         self.traffic_class = Some(value);
         self
     }
-    pub(crate) fn validate(&self) -> crate::Result<()> {
+    pub(super) fn validate_fields(&self) -> crate::Result<()> {
         if self
             .progress_update_interval_seconds
             .is_some_and(|s| s < -1)
         {
-            return Err(crate::Error::InvalidConfiguration {
+            return Err(crate::Error::InvalidInput {
                 reason: "progress reporting interval must be -1 or nonnegative seconds",
+                issue: crate::InputIssue::OutOfRange,
+                context: crate::error::context!("GeneralOptionsPatch::validate", Validate),
             });
         }
         if let Some(requirement) = &self.min_home_disk_free {

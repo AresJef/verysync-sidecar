@@ -55,7 +55,7 @@ fn options(server: &ScriptedServer) -> TestResult<GuiLoginOptions> {
         GuiCredentials::new(USER, PASSWORD)?,
     )
     .expected_device_id(verysync_sidecar::DeviceId::parse(ID)?)
-    .request_timeout(Duration::from_millis(500))?
+    .request_timeout(verysync_sidecar::NonZeroTimeout::new(Duration::from_millis(500)).unwrap())
     .stay_logged_in(true))
 }
 
@@ -98,7 +98,9 @@ async fn gui_logout_workflow_preserves_request_and_fresh_cookie_evidence() -> Te
         let server = ScriptedServer::start(replies).await?;
         let session = GuiSession::login(options(&server)?).await?;
         let report = session
-            .logout_and_verify(OperationOptions::new(Duration::from_secs(3)))
+            .logout_and_verify(OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap(),
+            ))
             .await?;
         assert_eq!(report.outcome, expected, "{report:?}");
         assert_eq!(report.write.dispatched, original.is_some());
@@ -148,7 +150,7 @@ fn kind(error: &Error) -> &'static str {
         Error::MutationOutcomeUnknown { .. } => "unknown outcome",
         Error::Http { .. } => "HTTP",
         Error::Timeout { .. } => "timeout",
-        Error::ResponseTooLarge { .. } => "response too large",
+        Error::LimitExceeded { .. } => "response too large",
         Error::Transport { .. } => "transport",
         Error::InvalidResponse { .. } => "invalid response",
         Error::IncompatibleVersion { .. } => "incompatible version",
@@ -157,8 +159,21 @@ fn kind(error: &Error) -> &'static str {
     }
 }
 
+fn check_login_error(error: &Error, phase: GuiLoginPhase, cause: &str, result: &str) {
+    assert_eq!(kind(error), result, "{phase:?}");
+    assert_eq!(kind(error.operation_cause()), cause, "{phase:?}");
+    if matches!(
+        phase,
+        GuiLoginPhase::LoginOutcomeUnknown | GuiLoginPhase::SessionCookieUnavailable
+    ) {
+        assert!(error.is_outcome_unknown());
+        assert!(!error.is_transient_read_error());
+        assert!(error.dispatch().is_some());
+    }
+}
+
 #[tokio::test]
-async fn preserves_legacy_errors_and_reports_the_phase_on_the_additive_entry_point() -> TestResult {
+async fn login_preserves_the_same_error_through_phase_and_conversion() -> TestResult {
     use GuiLoginPhase::{
         BeforeLoginRequest, LoginOutcomeUnknown, LoginRejected, SessionCookieUnavailable,
         VerifyIdentity, VerifyVersion,
@@ -275,7 +290,7 @@ async fn preserves_legacy_errors_and_reports_the_phase_on_the_additive_entry_poi
                 ],
             ),
         ];
-        for (phase, expected_cause, expected_legacy, additional) in cases {
+        for (phase, expected_cause, expected_result, additional) in cases {
             let challenge_is_valid = phase != BeforeLoginRequest;
             let mut replies = vec![challenge(if challenge_is_valid {
                 "AAAAAAA"
@@ -288,7 +303,7 @@ async fn preserves_legacy_errors_and_reports_the_phase_on_the_additive_entry_poi
             let display = if detailed {
                 let error = GuiSession::login(options(&server)?).await.unwrap_err();
                 assert_eq!(error.phase(), phase);
-                assert_eq!(kind(error.cause()), expected_cause, "{phase:?}");
+                check_login_error(error.cause(), phase, expected_cause, expected_result);
                 let cause = std::error::Error::source(&error)
                     .and_then(|e| e.downcast_ref::<Error>())
                     .ok_or("planned GUI failure did not retain a typed cause")?;
@@ -304,7 +319,7 @@ async fn preserves_legacy_errors_and_reports_the_phase_on_the_additive_entry_poi
                     .await
                     .map_err(Error::from)
                     .unwrap_err();
-                assert_eq!(kind(&error), expected_legacy, "{phase:?}");
+                check_login_error(&error, phase, expected_cause, expected_result);
                 format!("{error} {error:?}")
             };
             assert!([USER, PASSWORD, CSRF, SESSION]
@@ -358,7 +373,8 @@ async fn refusal_status_is_certain_even_when_its_body_exceeds_the_limit() -> Tes
                     },
                 ])
                 .await?;
-                let options = options(&server)?.response_limit(limit)?;
+                let options = options(&server)?
+                    .response_limit(verysync_sidecar::ResponseLimit::new(limit).unwrap());
                 let expected_cause = if status == 401 {
                     "authentication"
                 } else {
@@ -378,7 +394,7 @@ async fn refusal_status_is_certain_even_when_its_body_exceeds_the_limit() -> Tes
                         && if limit == 17 {
                             matches!(
                                 error.rejection_body_error(),
-                                Some(Error::ResponseTooLarge { limit: 17 })
+                                Some(Error::LimitExceeded { limit: 17, .. })
                             )
                         } else {
                             error.rejection_body_error().is_none()
@@ -395,16 +411,16 @@ async fn refusal_status_is_certain_even_when_its_body_exceeds_the_limit() -> Tes
                     if limit == 18 {
                         kind(&error) == expected_cause
                     } else {
-                        matches!(
-                            error,
-                            Error::MutationOutcomeUnknown { source, .. }
-                                if matches!(*source, Error::ResponseTooLarge { limit: 17 })
-                        )
+                        kind(&error) == expected_cause
+                            && matches!(
+                                error.secondary_error(),
+                                Some(Error::LimitExceeded { limit: 17, .. })
+                            )
                     }
                 };
                 let requests = server.finish().await?;
                 assert_eq!(requests.len(), 2);
-                assert!(requests[0].starts_with("GET /prefix/ "));
+                assert!(requests[0].starts_with("GET /prefix "));
                 assert!(requests[1].starts_with("POST /prefix/rest/noauth/auth/password "));
                 if !accurate {
                     wrong.push((status, limit, detailed));
@@ -511,7 +527,9 @@ async fn gui_credential_workflow_reauthenticates_only_an_eligible_read() -> Test
             client = client.with_transient_read_retries();
         }
         let trace = OperationDiagnostics::new();
-        let options = OperationOptions::new(Duration::from_secs(3));
+        let options = OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap(),
+        );
         let options = if trace_enabled {
             options.with_diagnostics(trace.clone())
         } else {

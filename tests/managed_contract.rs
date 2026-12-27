@@ -1,5 +1,11 @@
-//! Pure managed inputs never execute programs or inspect an existing instance.
-
+//! Managed input, diagnostic and isolated process contracts.
+use verysync_sidecar::managed::{HttpLocalApiPolicy, LoopbackEndpoint, ManagedBindTarget};
+fn loopback(endpoint: ManagementEndpoint) -> verysync_sidecar::Result<ManagedBindTarget> {
+    Ok(ManagedBindTarget::LoopbackHttp {
+        endpoint: LoopbackEndpoint::new(endpoint)?,
+        local_api: HttpLocalApiPolicy::Preserve,
+    })
+}
 use std::path::PathBuf;
 use std::time::Duration;
 use verysync_sidecar::{Error, LocalProgram, ManagedOptions, ManagementEndpoint};
@@ -18,36 +24,40 @@ fn root() -> PathBuf {
 #[test]
 fn managed_inputs_are_explicit_native_values() -> verysync_sidecar::Result<()> {
     let state = root();
-    let program = LocalProgram::new(state.join("program"))?.expected_sha256([7; 32]);
+    let program = LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(
+        state.join("program"),
+    )?)
+    .expected_sha256([7; 32]);
     let endpoint = ManagementEndpoint::http("http://127.0.0.1:43219")?;
-    let options = ManagedOptions::new(program.clone(), &state, endpoint.clone())?;
+    let options = ManagedOptions::new(
+        program.clone(),
+        verysync_sidecar::LocalAbsolutePath::parse(&state).unwrap(),
+        loopback(endpoint.clone())?,
+    )?;
     assert_eq!(options.state_directory(), state);
     assert_eq!(options.program().path(), program.path());
     assert_eq!(options.management_endpoint(), &endpoint);
-    assert!(options.startup_timeout(Duration::ZERO).is_err());
+    assert!(verysync_sidecar::NonZeroTimeout::new(Duration::ZERO).is_err());
     Ok(())
 }
 
 #[test]
 fn managed_inputs_reject_ambient_or_remote_addresses() -> verysync_sidecar::Result<()> {
-    assert!(LocalProgram::new("verysync").is_err());
-    let program = LocalProgram::new(root().join("program"))?;
+    assert!(verysync_sidecar::LocalAbsolutePath::parse("verysync").is_err());
+    let _program = LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(
+        root().join("program"),
+    )?);
     for address in [
         "http://localhost:43219",
         "http://192.0.2.1:43219",
         "http://127.0.0.1:43219/proxy",
     ] {
         assert!(matches!(
-            ManagedOptions::new(program.clone(), root(), ManagementEndpoint::http(address)?),
-            Err(Error::InvalidConfiguration { .. })
+            loopback(ManagementEndpoint::http(address)?),
+            Err(Error::InvalidInput { .. })
         ));
     }
-    assert!(ManagedOptions::new(
-        program,
-        "relative-state",
-        ManagementEndpoint::http("http://127.0.0.1:43219")?
-    )
-    .is_err());
+    assert!(verysync_sidecar::LocalAbsolutePath::parse("relative-state").is_err());
     Ok(())
 }
 
@@ -55,20 +65,36 @@ fn managed_inputs_reject_ambient_or_remote_addresses() -> verysync_sidecar::Resu
 #[test]
 fn managed_socket_is_contained_in_the_dedicated_state() -> verysync_sidecar::Result<()> {
     let state = root();
-    let program = LocalProgram::new(state.join("program"))?;
-    let expected = ManagementEndpoint::unix_socket(state.join("gui.sock"))?;
-    ManagedOptions::new(program.clone(), &state, expected)?;
-    let outside = ManagementEndpoint::unix_socket("/synthetic-other/gui.sock")?;
-    assert!(ManagedOptions::new(program, state, outside).is_err());
+    let program = LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(
+        state.join("program"),
+    )?);
+    let expected = ManagementEndpoint::unix_socket(
+        verysync_sidecar::LocalAbsolutePath::parse(state.join("gui.sock")).unwrap(),
+    )?;
+    let options = ManagedOptions::new(
+        program,
+        verysync_sidecar::LocalAbsolutePath::parse(&state)?,
+        ManagedBindTarget::UnixSocket {
+            local_api: verysync_sidecar::managed::UnixLocalApiPolicy::Preserve,
+        },
+    )?;
+    assert_eq!(options.management_endpoint(), &expected);
+    let outside = ManagementEndpoint::unix_socket(
+        verysync_sidecar::LocalAbsolutePath::parse("/synthetic-other/gui.sock").unwrap(),
+    )?;
+    assert_ne!(options.management_endpoint(), &outside);
+    assert!(loopback(outside).is_err());
     Ok(())
 }
 
 #[test]
 fn managed_https_is_explicit_and_requires_the_tls_feature() -> verysync_sidecar::Result<()> {
     let result = ManagedOptions::new(
-        LocalProgram::new(root().join("program"))?,
-        root(),
-        ManagementEndpoint::http("https://127.0.0.1:43219/")?,
+        LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(
+            root().join("program"),
+        )?),
+        verysync_sidecar::LocalAbsolutePath::parse(root()).unwrap(),
+        loopback(ManagementEndpoint::http("https://127.0.0.1:43219/")?)?,
     );
     #[cfg(feature = "tls")]
     assert!(result.is_ok());
@@ -195,6 +221,7 @@ async fn step_context_omits_response_and_io_secrets() -> mock_server::TestResult
     let local = Error::LocalIo {
         operation: "open",
         source: std::io::Error::other(sentinel),
+        context: synthetic_context(),
     };
     assert!(!step_err::describe("startup", "core", None, &local).contains(sentinel));
     Ok(())
@@ -317,7 +344,7 @@ async fn five_managed_stages_redact_license_failures_without_retry() -> mock_ser
         let output = stage_diagnostic(root.path(), omit_log, stage, role, route, &failure);
         assert!(output.starts_with(&format!("stage={stage} role={role} ")));
         assert!(output.contains(&format!("code=3000 body_len=Some({length})")));
-        assert!(output.contains("envelope_error=license required [redacted]"));
+        assert!(output.contains("envelope_error=license required [REDACTED]"));
         assert!(output.contains(if omit_log {
             "core_log_bytes=0 tail="
         } else {
@@ -330,7 +357,7 @@ async fn five_managed_stages_redact_license_failures_without_retry() -> mock_ser
             assert!(snippet.is_empty());
         } else {
             assert_eq!(snippet.len(), 256);
-            assert!(snippet.starts_with("access [redacted] denied "));
+            assert!(snippet.starts_with("access [REDACTED] denied "));
         }
         assert!(!output.contains(KEY_SENTINEL));
         let missing = root.path().join(KEY_SENTINEL);
@@ -503,6 +530,7 @@ fn managed_exit_stage_distinguishes_missing_and_omitted_diagnostics() {
         operation: "reach authenticated managed readiness",
         code: Some(1),
         diagnostic: None,
+        context: synthetic_context(),
     };
     for (omit_log, expected) in [(false, "none"), (true, "omitted")] {
         assert_eq!(
@@ -556,4 +584,241 @@ fn omitted_process_diagnostics_never_invoke_the_accessor() {
         "process_exit_code=Some(1) process_diag_bytes=5 process_diag_category=permission_denied"
     );
     assert_eq!(calls.get(), 1);
+}
+
+fn synthetic_context() -> verysync_sidecar::operation::ErrorContext {
+    let Error::InvalidInput { context, .. } = verysync_sidecar::ApiKey::new("").unwrap_err() else {
+        panic!("empty key must fail validation");
+    };
+    context
+}
+
+#[test]
+fn startup_without_a_runtime_exposes_one_cause_and_never_dispatches() -> mock_server::TestResult {
+    use std::{
+        error::Error as _,
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+    use verysync_sidecar::{operation::OperationDispatch, LocalAbsolutePath, ManagedInstance};
+    let marker = "private-startup-sentinel";
+    let state = root().join(marker);
+    let program = LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(
+        root().join("missing").join(marker),
+    )?);
+    let listener = mock_server::http_wire::net::bind_loopback_excluding_default()?;
+    let target = loopback(ManagementEndpoint::http(&format!(
+        "http://{}",
+        listener.local_addr()?
+    ))?)?;
+    let options = ManagedOptions::new(program, LocalAbsolutePath::parse(state)?, target)?;
+    let mut start = std::pin::pin!(ManagedInstance::start(options));
+    let Poll::Ready(Err(failure)) = start.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+    else {
+        panic!("startup advanced without a runtime")
+    };
+    assert_eq!(failure.dispatch(), OperationDispatch::NotDispatched);
+    assert!(matches!(failure.cause(), Error::RuntimeUnavailable { .. }));
+    assert!(std::ptr::eq(
+        failure.cause(),
+        failure.source().unwrap().downcast_ref::<Error>().unwrap()
+    ));
+    assert!(!format!("{failure} {failure:?}").contains(marker));
+    assert!(matches!(
+        Error::from(failure),
+        Error::RuntimeUnavailable { .. }
+    ));
+    Ok(())
+}
+
+// Exercise the actual pipe and disk writer with a caller-owned synthetic process.
+// No installed engine or application state participates in the test.
+#[cfg(unix)]
+async fn output_fixture() -> mock_server::TestResult<(
+    tempfile::TempDir,
+    verysync_sidecar::ManagedInstance,
+    mock_server::ScriptedServer,
+)> {
+    use mock_server::{identity, linux_version, ScriptedServer, ID, KEY};
+    use rmpv::Value;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use verysync_sidecar::{LocalAbsolutePath, ManagedInstance};
+
+    let root = tempfile::tempdir()?;
+    let state = root.path().join("state");
+    let program = root.path().join("output-fixture");
+    let settings = Value::Map(vec![
+        ("1".into(), 54.into()),
+        (
+            "4".into(),
+            Value::Map(vec![
+                ("6".into(), KEY.into()),
+                ("4".into(), "synthetic".into()),
+            ]),
+        ),
+        ("5".into(), Value::Map(vec![("77".into(), false.into())])),
+        ("12".into(), Value::Map(vec![])),
+    ]);
+    let mut config = fs::File::create_new(root.path().join("settings"))?;
+    rmpv::encode::write_value(&mut config, &settings)?;
+    drop(config);
+    fs::write(
+        &program,
+        format!(
+            r#"#!/bin/sh
+set -eu
+umask 077
+case "$1" in
+  version) printf 'verysync v2.33.2\n' ;;
+  generate)
+    read -r password
+    /bin/cp ../settings setting.dat
+    : >key.pem
+    : >cert.pem ;;
+  device-id) printf '%s\n' '{ID}' ;;
+  serve)
+    mkfifo release
+    printf 'first-frame'
+    read -r command <release
+    test "$command" = finish
+    printf 'last-frame' ;;
+  *) exit 2 ;;
+esac
+"#
+        ),
+    )?;
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
+    let server = ScriptedServer::start(vec![linux_version(), identity()]).await?;
+    let options = ManagedOptions::new(
+        LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(program)?),
+        LocalAbsolutePath::parse(&state)?,
+        loopback(ManagementEndpoint::http(
+            server.base.trim_end_matches("/prefix"),
+        )?)?,
+    )?;
+    let owner = ManagedInstance::start(options).await?;
+    Ok((root, owner, server))
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn short_disk_append_is_repaired_from_the_pipe_before_the_next_chunk(
+) -> mock_server::TestResult {
+    use std::fs;
+    let (_root, mut owner, server) = output_fixture().await?;
+    let state = owner.state_directory();
+    let log = state.join(".verysync-sidecar-core.log");
+    let mut poll = tokio::time::interval(Duration::from_millis(10));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fs::read(&log)? != b"first-frame" {
+            poll.tick().await;
+        }
+        // Leave the same inode but only a prefix of the committed append.
+        fs::OpenOptions::new().write(true).open(&log)?.set_len(3)?;
+        while owner
+            .log_health()
+            .ok_or("missing capture")?
+            .successful_truncations
+            == 0
+        {
+            poll.tick().await;
+        }
+        assert_eq!(fs::read(&log)?, b"first-frame");
+        mock_server::TestResult::Ok(())
+    })
+    .await??;
+    finish_output(&mut owner).await?;
+    assert_eq!(fs::read(&log)?, b"first-framelast-frame");
+    assert_eq!(server.finish().await?.len(), 2);
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn finish_output(owner: &mut verysync_sidecar::ManagedInstance) -> mock_server::TestResult {
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let state = owner.state_directory();
+    let mut poll = tokio::time::interval(Duration::from_millis(10));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut release = loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(state.join("release"))
+            {
+                Ok(file) => break file,
+                Err(error) if matches!(error.raw_os_error(), Some(libc::ENXIO | libc::ENOENT)) => {
+                    poll.tick().await
+                }
+                Err(error) => return Err(error.into()),
+            };
+        };
+        release.write_all(b"finish\n")?;
+        mock_server::TestResult::Ok(())
+    })
+    .await??;
+    let report = tokio::time::timeout(Duration::from_secs(5), owner.wait_for_exit()).await??;
+    assert_eq!(report.code, Some(0));
+    assert!(report.tree_stopped && report.state_released && !report.forced);
+    assert!(report.diagnostic_error.is_none());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn upgrade_checkpoint_keeps_the_save_error_or_contains_its_panic() -> mock_server::TestResult
+{
+    use std::error::Error as _;
+    use verysync_sidecar::{
+        managed::UpgradeCheckpointStage, managed::UpgradeDispatch, operation::CallbackKind,
+        LocalAbsolutePath, NonZeroTimeout, OperationOptions,
+    };
+
+    let (root, mut owner, server) = output_fixture().await?;
+    let target = verysync_sidecar::releases::official_programs()?
+        .into_iter()
+        .next()
+        .ok_or("empty catalog")?;
+    for unwind in [false, true] {
+        let options = OperationOptions::new(NonZeroTimeout::from_secs(5)?)
+            .save_upgrade_checkpoints(move |_| async move {
+                if unwind {
+                    panic!("synthetic persistence panic");
+                }
+                "synthetic".parse::<u8>().map(drop)
+            });
+        // A failed preflight still persists the final, unsubmitted receipt.
+        let report = owner
+            .install_kernel_upgrade(
+                LocalAbsolutePath::parse(root.path().join("absent"))?,
+                &target,
+                options,
+            )
+            .await?;
+        assert!(report.installation.result.is_err());
+        assert_eq!(
+            report.installation.receipt.dispatch(),
+            UpgradeDispatch::Preparing
+        );
+        let error = report
+            .persistence_error
+            .ok_or("missing checkpoint failure")?;
+        assert!(!error.is_transient_read_error());
+        let expected = CallbackKind::UpgradeCheckpoint(UpgradeCheckpointStage::RequestFinished);
+        if unwind {
+            assert!(matches!(error, Error::CallbackPanicked { kind, .. } if kind == expected));
+        } else {
+            assert!(matches!(error, Error::CallbackFailed { kind, .. } if kind == expected));
+            assert!(error
+                .source()
+                .unwrap()
+                .downcast_ref::<std::num::ParseIntError>()
+                .is_some());
+        }
+    }
+    finish_output(&mut owner).await?;
+    assert_eq!(server.finish().await?.len(), 2);
+    Ok(())
 }

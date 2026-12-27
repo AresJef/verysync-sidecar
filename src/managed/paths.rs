@@ -1,7 +1,7 @@
 //! Explicit native storage-location introspection for a stopped owned instance.
 use super::{command::CliPlan, ManagedInstance};
 use crate::{ProcessDiagnostic, Result};
-use std::{fmt, path::PathBuf, time::Duration};
+use std::{fmt, path::PathBuf};
 
 /// Locations reported by the local program. A reported path does not prove
 /// existence, writeability, data contents, or an active listener.
@@ -130,12 +130,19 @@ impl ManagedInstance {
     ///
     /// Cancellation requests exact cleanup; the worker retains its locks until
     /// cleanup ends. Nonzero exits and unknown text remain explicit outcomes.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Timeout` if the deadline expires or a managed operation error if the program
+    /// cannot run under the required state and ownership constraints.
     pub async fn inspect_native_storage_paths(
         &mut self,
-        timeout: Duration,
+        timeout: crate::NonZeroTimeout,
     ) -> Result<NativeStoragePathsExit> {
-        let exit = self
-            .run_stopped_cli(
+        let timeout = timeout.as_duration();
+        let exit = crate::error::at_entry!(
+            "ManagedInstance::inspect_native_storage_paths",
+            self.run_stopped_cli(
                 CliPlan {
                     arguments: vec!["paths".to_owned()],
                     positional: Vec::new(),
@@ -145,7 +152,8 @@ impl ManagedInstance {
                 },
                 timeout,
             )
-            .await?;
+        )
+        .await?;
         let parsed = (exit.code == Some(0))
             .then(|| parse_paths(exit.diagnostic.body_bytes()))
             .flatten();
@@ -174,6 +182,140 @@ impl ManagedInstance {
     }
 }
 
+/// Local-API policy for Unix socket management.
+#[non_exhaustive]
+#[derive(Clone, Copy)]
+pub enum UnixLocalApiPolicy {
+    /// Keep the existing configuration.
+    Preserve,
+    /// Explicitly disable Local-API.
+    Disable,
+}
+/// Local-API policy for loopback HTTP management.
+#[non_exhaustive]
+#[derive(Clone, Copy)]
+pub enum HttpLocalApiPolicy {
+    /// Keep the existing configuration.
+    Preserve,
+    /// Explicitly enable Local-API.
+    Enable,
+    /// Explicitly disable Local-API.
+    Disable,
+}
+/// A literal loopback HTTP endpoint with a fixed port and no prefix.
+#[non_exhaustive]
+#[derive(Clone)]
+pub struct LoopbackEndpoint(crate::ManagementEndpoint);
+impl LoopbackEndpoint {
+    /// Check the endpoint for managed use.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the address is not a supported loopback HTTP endpoint.
+    pub fn new(endpoint: crate::ManagementEndpoint) -> crate::Result<Self> {
+        if !endpoint.http_url().is_some_and(|url| {
+            url.path() == "/"
+                && url.port().is_some_and(|p| p != 0)
+                && match url.host() {
+                    Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                    Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                    _ => false,
+                }
+        }) {
+            return Err(crate::Error::InvalidInput { reason:"managed HTTP requires a literal loopback address and fixed port without a prefix", issue:crate::InputIssue::Format, context:crate::error::context!("LoopbackEndpoint::new",Validate,Some("endpoint")) });
+        }
+        Ok(Self(endpoint))
+    }
+    /// Borrow the management endpoint.
+    pub fn endpoint(&self) -> &crate::ManagementEndpoint {
+        &self.0
+    }
+}
+/// Management listener and compatible Local-API policy.
+#[non_exhaustive]
+#[derive(Clone)]
+pub enum ManagedBindTarget {
+    /// Use gui.sock inside the managed state directory.
+    UnixSocket {
+        /// Local-API configuration.
+        local_api: UnixLocalApiPolicy,
+    },
+    /// Use a caller-selected loopback listener.
+    LoopbackHttp {
+        /// Literal loopback address.
+        endpoint: LoopbackEndpoint,
+        /// Local-API configuration.
+        local_api: HttpLocalApiPolicy,
+    },
+}
+impl ManagedBindTarget {
+    pub(crate) fn local_api_enabled(&self) -> Option<bool> {
+        match self {
+            Self::UnixSocket {
+                local_api: UnixLocalApiPolicy::Preserve,
+            }
+            | Self::LoopbackHttp {
+                local_api: HttpLocalApiPolicy::Preserve,
+                ..
+            } => None,
+            Self::UnixSocket {
+                local_api: UnixLocalApiPolicy::Disable,
+            }
+            | Self::LoopbackHttp {
+                local_api: HttpLocalApiPolicy::Disable,
+                ..
+            } => Some(false),
+            Self::LoopbackHttp {
+                local_api: HttpLocalApiPolicy::Enable,
+                ..
+            } => Some(true),
+        }
+    }
+}
+#[test]
+fn bind_policy_preserves_all_five_states() {
+    for (local_api, expected) in [
+        (UnixLocalApiPolicy::Preserve, None),
+        (UnixLocalApiPolicy::Disable, Some(false)),
+    ] {
+        assert_eq!(
+            ManagedBindTarget::UnixSocket { local_api }.local_api_enabled(),
+            expected
+        );
+    }
+    for (local_api, expected) in [
+        (HttpLocalApiPolicy::Preserve, None),
+        (HttpLocalApiPolicy::Disable, Some(false)),
+        (HttpLocalApiPolicy::Enable, Some(true)),
+    ] {
+        let endpoint = LoopbackEndpoint::new(
+            crate::ManagementEndpoint::http("http://127.0.0.1:8384").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            ManagedBindTarget::LoopbackHttp {
+                endpoint,
+                local_api
+            }
+            .local_api_enabled(),
+            expected
+        );
+    }
+    assert!(LoopbackEndpoint::new(
+        crate::ManagementEndpoint::http("http://example.invalid:8384").unwrap()
+    )
+    .is_err());
+}
+
+impl std::fmt::Debug for LoopbackEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "LoopbackEndpoint({})",
+            crate::internal::redact::REDACTED_MARKER
+        )
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::parse_paths;
@@ -239,3 +381,9 @@ mod tests {
         assert!(!format!("{paths:?}").contains("owned space"));
     }
 }
+
+crate::internal::redact::private_debug!(ManagedBindTarget);
+
+crate::internal::redact::private_debug!(UnixLocalApiPolicy);
+
+crate::internal::redact::private_debug!(HttpLocalApiPolicy);

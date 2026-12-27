@@ -1,5 +1,5 @@
 //! Native GUI listener selections, separate from connection and process ownership.
-use crate::{Error, GuiAuthenticationConfig, PathStyle, ResponseDiagnostic, Result, TargetPath};
+use crate::{Error, GuiAuthenticationConfig, PathStyle, Result, TargetPath};
 use std::{collections::BTreeMap, fmt};
 
 /// A native bind authority or target Unix socket path. Debug omits its value.
@@ -12,12 +12,40 @@ enum Address {
     Unknown(String),
 }
 impl GuiListenAddress {
+    /// Bind a host or wildcard to a fixed or ephemeral TCP port.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for a malformed TCP authority or `LimitExceeded` if it exceeds the
+    /// listener text budget.
+    pub fn bind(host: &str, port: BindPort) -> Result<Self> {
+        crate::admin::preferences::check_text(
+            host,
+            crate::internal::limits::MAX_PATCH_TEXT_BYTES,
+            crate::error::context!("GuiListenAddress::bind", Validate, Some("host")),
+        )?;
+        Self::tcp(&format!("{host}:{}", port.wire())).map_err(|error| {
+            crate::core::validation_at(
+                error,
+                crate::error::context!("GuiListenAddress::bind", Validate, Some("host")),
+            )
+        })
+    }
     /// Select a native TCP bind authority, including a hostname, bracketed IPv6
     /// address or empty host. Port zero is explicit native ephemeral binding;
     /// callers must obtain a reachable connection address separately.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for a malformed TCP authority or `LimitExceeded` if it exceeds the
+    /// listener text budget.
     pub fn tcp(authority: &str) -> Result<Self> {
+        crate::admin::preferences::check_text(
+            authority,
+            crate::internal::limits::MAX_PATCH_TEXT_BYTES,
+            crate::error::context!("GuiListenAddress::tcp", Validate, Some("authority")),
+        )?;
         if authority.is_empty()
-            || authority.len() > 1024
             || authority.chars().any(char::is_control)
             || authority.parse::<std::net::SocketAddr>().is_err()
                 && !authority.rsplit_once(':').is_some_and(|(host, port)| {
@@ -25,18 +53,36 @@ impl GuiListenAddress {
                         && (host.is_empty() || url::Host::parse(host).is_ok())
                 })
         {
-            return Err(Error::InvalidConfiguration {
+            return Err(Error::InvalidInput {
                 reason: "GUI TCP binding requires a host and numeric port authority",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!(
+                    "GuiListenAddress::tcp",
+                    Validate,
+                    Some("authority")
+                ),
             });
         }
         Ok(Self(Address::Tcp(authority.into())))
     }
     /// Select an absolute Unix socket path using the target's syntax. Native
     /// local paths retain PathBuf through TargetPath; no filesystem access occurs.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` unless the path is an absolute Unix target path representable on
+    /// the wire.
     pub fn unix_socket(path: TargetPath) -> Result<Self> {
-        if path.style() != PathStyle::Unix || !path.to_protocol()?.starts_with('/') {
-            return Err(Error::InvalidPath {
+        let context =
+            || crate::error::context!("GuiListenAddress::unix_socket", Validate, Some("path"));
+        let value = path
+            .to_protocol()
+            .map_err(|error| crate::core::validation_at(error, context()))?;
+        if path.style() != PathStyle::Unix || !value.starts_with('/') {
+            return Err(Error::InvalidInput {
                 reason: "GUI Unix socket requires an absolute Unix target path",
+                issue: crate::InputIssue::Format,
+                context: context(),
             });
         }
         Ok(Self(Address::Socket(path)))
@@ -73,15 +119,14 @@ impl GuiListenAddress {
         }
         Self::tcp(&value).unwrap_or(Self(Address::Unknown(value)))
     }
-    fn wire(&self, style: PathStyle) -> Result<&str> {
+    fn wire(&self) -> Result<&str> {
         match &self.0 {
             Address::Tcp(v) => Ok(v),
-            Address::Socket(path) if style == PathStyle::Unix => path.to_protocol(),
-            Address::Socket(_) => Err(Error::InvalidConfiguration {
-                reason: "Unix GUI sockets require a Unix target",
-            }),
-            Address::Unknown(_) => Err(Error::InvalidConfiguration {
+            Address::Socket(path) => path.to_protocol(),
+            Address::Unknown(_) => Err(Error::InvalidInput {
                 reason: "unknown native GUI bind address cannot be submitted",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!("GuiListenerPatch::validate_for_target", Validate),
             }),
         }
     }
@@ -129,8 +174,10 @@ impl GuiSocketPermissions {
         match self {
             Self::NativeDefault => Ok(String::new()),
             Self::Mode(v) if *v <= 0o7777 => Ok(format!("{v:04o}")),
-            _ => Err(Error::InvalidConfiguration {
+            _ => Err(Error::InvalidInput {
                 reason: "GUI socket permissions must be a known default or mode up to 0o7777",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!("GuiListenerPatch::validate_for_target", Validate),
             }),
         }
     }
@@ -205,8 +252,10 @@ impl GuiListenerConfig {
     }
 }
 fn shape() -> Error {
-    Error::InvalidConfiguration {
+    Error::InvalidInput {
         reason: "native GUI listener does not match the required schema",
+        issue: crate::InputIssue::Missing,
+        context: crate::error::context!("AdminClient::gui_listener", Validate),
     }
 }
 
@@ -244,6 +293,30 @@ impl GuiListenerPatch {
         self
     }
     pub(crate) fn body(&self, style: PathStyle) -> Result<serde_json::Value> {
+        if style != PathStyle::Unix
+            && (self.permissions.is_some()
+                || matches!(self.address, Some(GuiListenAddress(Address::Socket(_)))))
+        {
+            return Err(Error::InvalidInput {
+                reason: "GUI sockets and their permissions require a Unix target",
+                issue: crate::InputIssue::Format,
+                context: crate::error::context!(
+                    "GuiListenerPatch::validate_for_target",
+                    Validate,
+                    Some("style")
+                )
+                .current(),
+            });
+        }
+        self.encode_fields().map_err(|error| {
+            crate::core::validation_at(
+                error,
+                crate::error::context!("GuiListenerPatch::validate_for_target", Validate),
+            )
+        })
+    }
+
+    fn encode_fields(&self) -> Result<serde_json::Value> {
         let mut body = serde_json::Map::new();
         if let Some(v) = self.enabled {
             body.insert("enabled".into(), v.into());
@@ -252,22 +325,14 @@ impl GuiListenerPatch {
             body.insert("useTLS".into(), v.into());
         }
         if let Some(v) = &self.address {
-            body.insert("address".into(), v.wire(style)?.into());
+            body.insert("address".into(), v.wire()?.into());
         }
         if let Some(v) = &self.permissions {
-            if style != PathStyle::Unix {
-                return Err(Error::InvalidConfiguration {
-                    reason: "GUI socket permissions require a Unix target",
-                });
-            }
             body.insert("unixSocketPermissions".into(), v.wire()?.into());
         }
-        if body.is_empty() {
-            return Err(Error::InvalidConfiguration {
-                reason: "GUI listener patch must contain at least one field",
-            });
-        }
-        Ok(body.into())
+        let body = serde_json::Value::Object(body);
+        crate::admin::preferences::validate_patch_budget(&body)?;
+        Ok(body)
     }
     pub(crate) fn matches(&self, actual: &GuiListenerConfig) -> bool {
         self.enabled.is_none_or(|v| v == actual.enabled)
@@ -300,7 +365,7 @@ pub struct GuiListenerUpdate {
     /// Previous stored listener selection, excluding known management credentials.
     pub previous_configuration: GuiListenerConfig,
     /// Exact private native acknowledgement, omitted by ordinary Debug.
-    pub acknowledgement: ResponseDiagnostic,
+    pub acknowledgement: crate::ResponseReceipt,
     pub(crate) requested: GuiListenerPatch,
 }
 impl GuiListenerUpdate {
@@ -310,3 +375,126 @@ impl GuiListenerUpdate {
         self.requested.matches(actual)
     }
 }
+
+impl GuiListenerPatch {
+    /// Count selected wire fields, including explicit clears.
+    pub fn selected_field_count(&self) -> usize {
+        usize::from(self.enabled.is_some())
+            + usize::from(self.address.is_some())
+            + usize::from(self.use_tls.is_some())
+            + usize::from(self.permissions.is_some())
+    }
+    /// Whether no fields were selected.
+    pub fn is_empty(&self) -> bool {
+        self.selected_field_count() == 0
+    }
+    /// Explicitly clear the selected setting.
+    pub fn clear_unix_socket_permissions(self) -> Self {
+        self.unix_socket_permissions(GuiSocketPermissions::NativeDefault)
+    }
+    /// Validate the selected fields for the specified target.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for an invalid field selection or incompatible values on the
+    /// selected target.
+    pub fn validate_for_target(&self, style: crate::PathStyle) -> crate::Result<()> {
+        self.body(style).map(drop)
+    }
+    /// Check intrinsic constraints. Use validate_for_target to check target compatibility.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for an invalid field selection or incompatible values.
+    pub fn validate(&self) -> crate::Result<()> {
+        self.validate_for_target(crate::PathStyle::Unix)
+            .map_err(|error| {
+                crate::core::validation_at(
+                    error,
+                    crate::error::context!("GuiListenerPatch::validate", Validate),
+                )
+            })
+    }
+}
+
+/// A fixed port or an explicit request for ephemeral binding.
+#[non_exhaustive]
+#[derive(Clone, Copy)]
+pub enum BindPort {
+    /// Bind to this port.
+    Fixed(crate::core::NonZeroPort),
+    /// Let the engine select the port.
+    Ephemeral,
+}
+impl BindPort {
+    pub(crate) fn wire(self) -> u16 {
+        match self {
+            Self::Fixed(port) => port.get(),
+            Self::Ephemeral => 0,
+        }
+    }
+}
+/// A management rotation key with at least 20 printable ASCII bytes.
+#[non_exhaustive]
+#[derive(Clone)]
+pub struct ReplacementApiKey(crate::ApiKey);
+impl ReplacementApiKey {
+    /// Validate the supplied value without performing I/O.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the replacement is shorter than 20 bytes or contains invalid
+    /// header characters. Returns `LimitExceeded` when input exceeds its size budget.
+    pub fn parse(value: &str) -> crate::Result<Self> {
+        crate::internal::validate::replacement_api_key(value).map_err(|failure| {
+            crate::core::bounded_input(
+                failure,
+                crate::LimitResource::CredentialBytes,
+                crate::InputIssue::Format,
+                crate::error::context!("ReplacementApiKey::parse", Validate, Some("value")),
+            )
+        })?;
+        crate::ApiKey::new(value).map(Self)
+    }
+}
+impl From<ReplacementApiKey> for crate::ApiKey {
+    fn from(value: ReplacementApiKey) -> Self {
+        value.0
+    }
+}
+impl std::fmt::Debug for ReplacementApiKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ReplacementApiKey({})",
+            crate::internal::redact::REDACTED_MARKER
+        )
+    }
+}
+#[test]
+fn replacement_and_bind_choices_are_explicit() {
+    assert_eq!(
+        GuiListenAddress::bind("[::1]", BindPort::Ephemeral)
+            .unwrap()
+            .tcp_authority(),
+        Some("[::1]:0")
+    );
+    assert_eq!(BindPort::Ephemeral.wire(), 0);
+    assert_eq!(
+        BindPort::Fixed(crate::core::NonZeroPort::new(42).unwrap()).wire(),
+        42
+    );
+    for size in [20, 4096] {
+        let _: crate::ApiKey = ReplacementApiKey::parse(&"a".repeat(size)).unwrap().into();
+    }
+    for key in [
+        "a".repeat(19),
+        "a".repeat(4097),
+        " ".repeat(20),
+        "\u{e9}".repeat(20),
+    ] {
+        assert!(ReplacementApiKey::parse(&key).is_err());
+    }
+}
+
+crate::internal::redact::private_debug!(BindPort);

@@ -64,7 +64,13 @@ async fn options_put_preserves_complete_native_values_and_checks_only_its_stale_
                 assert_eq!(receipt.configuration.extra["futureSecret"], KEY);
                 assert!(!format!("{receipt:?}").contains(KEY));
             }
-            "stale" => assert!(matches!(result, Err(Error::ConfigurationChanged))),
+            "stale" => assert!(matches!(
+                result,
+                Err(Error::StateChanged {
+                    kind: verysync_sidecar::operation::ChangeKind::Configuration,
+                    ..
+                })
+            )),
             _ => assert!(matches!(result, Err(Error::MutationOutcomeUnknown { .. }))),
         }
         let requests = server.finish().await?;
@@ -108,7 +114,13 @@ async fn complete_gui_put_can_migrate_listener_without_implicit_reconnect_or_roo
         )?;
         let result = client.admin().replace_gui_configuration(&desired).await;
         if stale {
-            assert!(matches!(result, Err(Error::ConfigurationChanged)));
+            assert!(matches!(
+                result,
+                Err(Error::StateChanged {
+                    kind: verysync_sidecar::operation::ChangeKind::Configuration,
+                    ..
+                })
+            ));
         } else {
             let receipt = result?;
             assert_eq!(receipt.acknowledgement.status(), 200);
@@ -142,18 +154,18 @@ async fn snapshot_target_path_style_is_checked_before_every_complete_save() -> T
     let foreign = Client::connect(second.options()?).await?;
     assert!(matches!(
         foreign.admin().replace_configuration(&snapshot).await,
-        Err(Error::InvalidPath { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert!(matches!(
         foreign
             .admin()
             .replace_options_configuration(&snapshot)
             .await,
-        Err(Error::InvalidPath { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert!(matches!(
         foreign.admin().replace_gui_configuration(&snapshot).await,
-        Err(Error::InvalidPath { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert_eq!(second.finish().await?.len(), 2);
     first.finish().await?;
@@ -181,7 +193,12 @@ async fn complete_gui_put_retains_denial_or_unknown_body_without_replaying_write
             write,
         ]);
         let server = ScriptedServer::start(replies).await?;
-        let client = Client::connect(server.options()?.request_timeout(request_timeout)?).await?;
+        let client = Client::connect(
+            server
+                .options()?
+                .request_timeout(verysync_sidecar::NonZeroTimeout::new(request_timeout).unwrap()),
+        )
+        .await?;
         let mut desired = client.admin().configuration().await?;
         desired.set_gui_preferences(&GuiPreferencesPatch::default().theme("dark"))?;
         let result = client.admin().replace_gui_configuration(&desired).await;
@@ -201,7 +218,7 @@ async fn complete_gui_put_retains_denial_or_unknown_body_without_replaying_write
 async fn complete_snapshot_edits_reject_invalid_secrets_modes_and_paths_without_changing_data(
 ) -> TestResult {
     use verysync_sidecar::{
-        admin::GuiAuthMode, admin::GuiSocketPermissions, network::NetworkPatch, ApiKey,
+        admin::GuiAuthMode, admin::GuiSocketPermissions, network::NetworkPatch,
     };
     let mut replies = handshake("windows");
     replies.extend([identity(), Reply::json(complete())]);
@@ -210,28 +227,28 @@ async fn complete_snapshot_edits_reject_invalid_secrets_modes_and_paths_without_
     let mut snapshot = client.admin().configuration().await?;
     let before = snapshot.native_document().clone();
     assert!(matches!(
-        snapshot.set_gui_api_key(&ApiKey::new("short")?),
-        Err(Error::InvalidCredential { .. })
+        verysync_sidecar::admin::ReplacementApiKey::parse("short"),
+        Err(Error::InvalidInput { .. })
     ));
     assert!(matches!(
         snapshot.set_gui_auth_mode(&GuiAuthMode::Unknown(KEY.into())),
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert!(matches!(
         snapshot
             .set_gui_preferences(&GuiPreferencesPatch::default().session_cookie_path("relative")),
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert!(matches!(
         snapshot.set_gui_listener(
             &GuiListenerPatch::default().unix_socket_permissions(GuiSocketPermissions::Mode(0o600))
         ),
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert!(matches!(
         snapshot
             .set_network_configuration(&NetworkPatch::default().reconnection_interval_seconds(0)),
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert!(snapshot.native_document() == &before);
     assert_eq!(server.finish().await?.len(), 4);

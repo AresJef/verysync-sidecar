@@ -52,7 +52,9 @@ async fn exercise_connection_limit(outgoing: bool) -> TestResult {
         .admin()
         .change_preferences(
             verysync_sidecar::admin::PreferenceChange::Network(&patch(1)),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?;
     crate::preferences::assert_completed(&update);
@@ -96,7 +98,10 @@ async fn exercise_connection_limit(outgoing: bool) -> TestResult {
                     verysync_sidecar::admin::PreferenceChange::Network(
                         &NetworkPatch::default().reconnection_interval_seconds(5),
                     ),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap(),
+                    ),
                 )
                 .await?,
         );
@@ -108,9 +113,7 @@ async fn exercise_connection_limit(outgoing: bool) -> TestResult {
                         .addresses(addresses.clone())
                         .allowed_transports(vec![DeviceTransport::Tcp])
                         .paused(true)
-                        .advanced_configuration(
-                            DeviceAdvancedPatch::default().num_connections(1),
-                        )?,
+                        .advanced_configuration(DeviceAdvancedPatch::default().num_connections(1)),
                 ),
             )
             .await?;
@@ -150,7 +153,10 @@ async fn exercise_connection_limit(outgoing: bool) -> TestResult {
             .admin()
             .change_preferences(
                 verysync_sidecar::admin::PreferenceChange::Network(&patch(0)),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                ),
             )
             .await?,
     );
@@ -162,7 +168,10 @@ async fn exercise_connection_limit(outgoing: bool) -> TestResult {
             .admin()
             .change_preferences(
                 verysync_sidecar::admin::PreferenceChange::Network(&patch(2)),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                ),
             )
             .await?,
     );
@@ -200,7 +209,10 @@ async fn exercise_connection_limit(outgoing: bool) -> TestResult {
                     &patch(original_limit)
                         .reconnection_interval_seconds(original.reconnection_interval_seconds),
                 ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                ),
             )
             .await?,
     );

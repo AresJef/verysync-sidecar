@@ -5,7 +5,7 @@ use verysync_sidecar::{
     admin::GeneralOptionsPatch, devices::CreateDeviceOptions, devices::DeviceCompression,
     devices::DevicePatch, folders::BandwidthPatch, folders::FolderState,
     folders::JoinFolderOptions, network::DeviceTransport, network::NetworkPatch, sync::EventKind,
-    sync::EventOptions, sync::EventStreamItem, sync::FileDownloadProgress, *,
+    sync::EventStreamItem, sync::EventStreamPolicy, sync::FileDownloadProgress, *,
 };
 
 async fn received_bytes(client: &Client, peer: &DeviceId) -> TestResult<u64> {
@@ -54,7 +54,10 @@ async fn native_progress_interval_enables_disables_and_restores_actual_transfer_
                             .overwrite_remote_device_names_on_connect(false)
                             .disable_system_sleep_on_sync(false),
                     ),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap(),
+                    ),
                 )
                 .await?,
         );
@@ -66,7 +69,10 @@ async fn native_progress_interval_enables_disables_and_restores_actual_transfer_
                     verysync_sidecar::admin::PreferenceChange::Network(
                         &NetworkPatch::default().reconnection_interval_seconds(5),
                     ),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap(),
+                    ),
                 )
                 .await?,
         );
@@ -96,10 +102,17 @@ async fn native_progress_interval_enables_disables_and_restores_actual_transfer_
             .change_preferences(
                 verysync_sidecar::admin::PreferenceChange::Bandwidth(
                     &BandwidthPatch::default()
-                        .max_receive_kib_per_second(256)
+                        .max_receive_kib_per_second(
+                            verysync_sidecar::RateLimitKibPerSecond::Limited(
+                                std::num::NonZeroU32::new(256).unwrap(),
+                            ),
+                        )
                         .limit_in_lan(true),
                 ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                ),
             )
             .await?,
     );
@@ -117,12 +130,24 @@ async fn native_progress_interval_enables_disables_and_restores_actual_transfer_
     let af = a
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                rw,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     let bf = b
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(ro, TargetPath::local(&received)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                ro,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&received).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     a.client()
         .folders()
@@ -165,7 +190,10 @@ async fn native_progress_interval_enables_disables_and_restores_actual_transfer_
                     verysync_sidecar::admin::PreferenceChange::General(
                         &GeneralOptionsPatch::default().progress_update_interval_seconds(selected),
                     ),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap(),
+                    ),
                 )
                 .await?,
         );
@@ -218,14 +246,18 @@ async fn native_progress_interval_enables_disables_and_restores_actual_transfer_
         .await??;
         let mut events = b
             .client()
+            .sync()
             .subscribe_events(
-                EventOptions::default()
-                    .poll_interval(Duration::from_millis(20))?
+                verysync_sidecar::sync::ManagementEventSource::default(),
+                EventStreamPolicy::default()
+                    .poll_interval(
+                        verysync_sidecar::NonZeroTimeout::new(Duration::from_millis(20)).unwrap(),
+                    )?
                     .queue_capacity(128)?
                     .reconnect_attempts(0)?,
             )
             .await?;
-        let mut last_id = events.cursor().last_id;
+        let mut last_id = events.cursor().last_id();
         assert!(!received.join(&name).try_exists()?);
         b.client()
             .folders()
@@ -247,8 +279,8 @@ async fn native_progress_interval_enables_disables_and_restores_actual_transfer_
                         EventStreamItem::Event(event) => event,
                         _ => return Err("native progress event continuity lost".into()),
                     };
-                    assert!(event.cursor.last_id > last_id);
-                    last_id = event.cursor.last_id;
+                    assert!(event.cursor.last_id() > last_id);
+                    last_id = event.cursor.last_id();
                     if let EventKind::Unknown(kind) = &event.kind {
                         *kinds.entry(kind.clone()).or_default() += 1;
                         if kind == "DownloadProgress" {

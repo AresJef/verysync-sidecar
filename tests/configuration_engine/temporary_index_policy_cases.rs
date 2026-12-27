@@ -8,8 +8,8 @@ use verysync_sidecar::{
     devices::DeviceCompression, devices::DevicePatch, folders::BandwidthPatch,
     folders::BlockPullOrder, folders::FolderAdvancedPatch, folders::FolderState,
     folders::JoinFolderOptions, network::DeviceTransport, network::NetworkPatch, raw::RawMethod,
-    raw::RawRequest, raw::RequestEffect, sync::EventKind, sync::EventOptions,
-    sync::EventStreamItem, sync::IndexFileInfo, *,
+    raw::RawRequest, raw::RequestEffect, sync::EventKind, sync::EventStreamItem,
+    sync::EventStreamPolicy, sync::IndexFileInfo, *,
 };
 
 fn advertised_block_count(
@@ -206,7 +206,10 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
                             .disable_system_sleep_on_sync(false)
                             .progress_update_interval_seconds(1),
                     ),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap(),
+                    ),
                 )
                 .await?,
         );
@@ -218,7 +221,10 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
                     verysync_sidecar::admin::PreferenceChange::Network(
                         &NetworkPatch::default().reconnection_interval_seconds(5),
                     ),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap(),
+                    ),
                 )
                 .await?,
         );
@@ -238,9 +244,7 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
                         .addresses(addresses)
                         .compression(DeviceCompression::Never)
                         .allowed_transports(vec![DeviceTransport::Tcp])
-                        .advanced_configuration(
-                            DeviceAdvancedPatch::default().num_connections(1),
-                        )?,
+                        .advanced_configuration(DeviceAdvancedPatch::default().num_connections(1)),
                 ),
             )
             .await?;
@@ -259,12 +263,24 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
     let af = a
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(rw, TargetPath::local(&source)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                rw,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&source).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     let bf = b
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(ro, TargetPath::local(&received)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                ro,
+                TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&received).unwrap()),
+            )
+            .paused(true),
+        )
         .await?;
     assert!(
         b.client()
@@ -317,10 +333,15 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
             .change_preferences(
                 verysync_sidecar::admin::PreferenceChange::Bandwidth(
                     &BandwidthPatch::default()
-                        .max_send_kib_per_second(256)
+                        .max_send_kib_per_second(verysync_sidecar::RateLimitKibPerSecond::Limited(
+                            std::num::NonZeroU32::new(256).unwrap(),
+                        ))
                         .limit_in_lan(true),
                 ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap(),
+                ),
             )
             .await?,
     );
@@ -343,7 +364,11 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
     // receiver progress alone is never a substitute.
     let mut remote_events = a
         .client()
-        .subscribe_events(EventOptions::default().reconnect_attempts(0)?)
+        .sync()
+        .subscribe_events(
+            verysync_sidecar::sync::ManagementEventSource::default(),
+            EventStreamPolicy::default().reconnect_attempts(0)?,
+        )
         .await?;
     for (phase, selected) in [1_i64, 512, 1].into_iter().enumerate() {
         assert!(
@@ -360,7 +385,10 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
                     verysync_sidecar::admin::PreferenceChange::General(
                         &GeneralOptionsPatch::default().temp_index_min_blocks(selected),
                     ),
-                    verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                    verysync_sidecar::OperationOptions::new(
+                        verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                            .unwrap(),
+                    ),
                 )
                 .await?,
         );
@@ -400,7 +428,10 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
         let indexed = a
             .client()
             .sync()
-            .index_file_info(&af.configuration.id, &TargetPath::local(&name))
+            .index_file_info(
+                &af.configuration.id,
+                &TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&name).unwrap()),
+            )
             .await?;
         assert!(indexed.global.num_blocks > 1 && indexed.global.num_blocks < 512);
         let receiver_folder = b.client().folders().get(&bf.configuration.id).await?;
@@ -449,13 +480,13 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
                     let raw = a
                         .client()
                         .raw_request(
-                            &RawRequest::new(
+                            RawRequest::new(
                                 RawMethod::Get,
                                 ["rest", "db", "file"],
                                 RequestEffect::ReadOnly,
                             )?
-                            .query("folder", af.configuration.id.as_str())
-                            .query("file", &name),
+                            .query("folder", af.configuration.id.as_str())?
+                            .query("file", &name)?,
                         )
                         .await?;
                     assert_eq!(raw.status(), 200);
@@ -532,7 +563,7 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
                                         "total_blocks":file.total_blocks,"pulled_blocks":file.pulled_blocks,
                                         "pulling_blocks":file.pulling_blocks,"bytes_done":file.bytes_done,
                                         "bytes_total":file.bytes_total}))}),
-                                Err(Error::Http { response }) | Err(Error::Api { response, .. }) =>
+                                Err(Error::Http { response, .. }) | Err(Error::Api { response, .. }) =>
                                     serde_json::json!({"kind":"native-error","status":response.status()}),
                                 Err(_) => serde_json::json!({"kind":"other-error"}),
                             };

@@ -18,10 +18,9 @@ affected by a native handler reload; inspect them separately.
 
 ```no_run
 use verysync_sidecar::{admin::GuiPreferencesPatch, ManagedInstance};
-use std::time::Duration;
 
 async fn protect_metrics(core: &mut ManagedInstance) -> verysync_sidecar::Result<()> {
-    let update = core.change_preferences(verysync_sidecar::admin::PreferenceChange::Gui(&GuiPreferencesPatch::default().metrics_without_auth(false)), verysync_sidecar::OperationOptions::new(Duration::from_secs(10))).await?;
+    let update = core.change_preferences(verysync_sidecar::admin::PreferenceChange::Gui(&GuiPreferencesPatch::default().metrics_without_auth(false)), verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(10)?)).await?;
     println!("Metrics preference readback: {:?}", update.completion());
     Ok(())
 }
@@ -47,14 +46,13 @@ VerySync account session. Reporting an LDAP selector does not verify LDAP login.
 32 random bytes encoded as ASCII. It sends no request and changes no credential.
 
 ```no_run
-use std::time::Duration;
-use verysync_sidecar::{ApiKey, ManagedInstance};
+use verysync_sidecar::{admin::ReplacementApiKey, ManagedInstance};
 
-async fn rotate_owned_key(core: &mut ManagedInstance) -> verysync_sidecar::Result<()> {
-    let proposed = ApiKey::generate()?;
+async fn rotate_owned_key(core: &mut ManagedInstance, secret: &str) -> verysync_sidecar::Result<()> {
+    let proposed = ReplacementApiKey::parse(secret)?;
     // Retain the proposed key until the outcome is reconciled, including when
     // the rotation future is cancelled by the caller.
-    let rotation = core.rotate_api_key(proposed.clone(), Duration::from_secs(10)).await?;
+    let rotation = core.rotate_api_key(proposed.clone(), verysync_sidecar::NonZeroTimeout::from_secs(10)?).await?;
     if rotation.requested_key_matches && rotation.previous_key_rejected {
         // The owner has adopted the freshly authenticated management connection.
     }
@@ -62,7 +60,7 @@ async fn rotate_owned_key(core: &mut ManagedInstance) -> verysync_sidecar::Resul
 }
 ```
 
-`admin().rotate_api_key()` performs one PATCH containing only the replacement `apiKey`.
+`admin().rotate_management_api_key()` performs one PATCH containing only the replacement `apiKey`.
 The replacement must differ from the connection's current key and contain at
 least 20 ASCII bytes, matching the library's owned-state restart admission.
 Existing GUI settings are retained. A total caller-selected deadline covers the
@@ -111,7 +109,7 @@ reports actual username readback and password presence; a separate GUI login
 verifies the supplied password. The owned-instance method adopts the API-key
 connection authenticated after GUI reload, without restarting the core.
 
-`GuiSession::login()` sends no API key. It reads the native CSRF cookie, submits
+`GuiSession::login` sends no API key. It reads the native CSRF cookie, submits
 one local/LDAP login, then checks version and full identity with the resulting
 session cookie. An expected identity also checks the seven-character CSRF suffix
 before password submission. Forum-account login is not selected. Cookies remain
@@ -119,11 +117,10 @@ in memory and the returned session does not retain the supplied password.
 
 ```no_run
 use verysync_sidecar::{admin::GuiCredentials, admin::GuiLoginOptions, admin::GuiSession, ManagedInstance};
-use std::time::Duration;
 
 async fn use_gui_session(core: &mut ManagedInstance) -> verysync_sidecar::Result<()> {
     let credentials = GuiCredentials::new("explicit-gui-user", "caller-supplied-password")?;
-    core.set_local_gui_credentials(&credentials, Duration::from_secs(10)).await?;
+    core.set_local_gui_credentials(&credentials, verysync_sidecar::NonZeroTimeout::from_secs(10)?).await?;
     let session = GuiSession::login(GuiLoginOptions::new(core.client().endpoint().clone(), credentials)
             .expected_device_id(core.client().instance().device_id.clone())).await.map_err(verysync_sidecar::Error::from)?;
     let status = session.system_status().await?;
@@ -142,7 +139,7 @@ session cookie omitted HttpOnly, Secure and SameSite attributes. The SDK keeps
 that credential outside a browser cookie store and preserves explicit endpoint
 and TLS choices. It does not change the official server's cookie policy.
 
-Use `GuiSession::login()` for
+Use `GuiSession::login` for
 callers whose next action depends on how far sign-in got. A final 401 or 403
 from the sign-in request confirms a refusal even
 if the diagnostic reply cannot be read. Inspect `cause()` for the refusal and
@@ -164,9 +161,12 @@ async fn login(options: GuiLoginOptions) -> Result<GuiSession, GuiLoginError> {
 ```
 
 The single `GuiSession::login` entry point returns `GuiLoginError`.
-Inspect its refusal and diagnostic evidence before converting it to `Error`
-with `?` or `Error::from`. Conversion retains the earlier error contract,
-including a possible `MutationOutcomeUnknown` for an oversized rejection body.
+Check `GuiLoginError::phase` before converting with `?` or `Error::from`.
+For `LoginOutcomeUnknown` and `SessionCookieUnavailable`, conversion preserves
+`Error::MutationOutcomeUnknown`. The server may have issued a session.
+A confirmed HTTP 401 or 403 remains an authentication or access refusal even
+if reading the rejection body fails. Inspect that secondary failure with
+`GuiLoginError::rejection_body_error()` or, after conversion, `Error::secondary_error()`.
 Session lifetime depends on the selected program and its configuration.
 
 `system_status()`, `version()` and `gui_authentication()` perform typed session
@@ -207,18 +207,17 @@ is not evidence of a reload. Account for concurrent GUI users before changing mo
 
 ```no_run
 use verysync_sidecar::{admin::GuiAuthMode, admin::LdapPatch, admin::LdapTransport, ManagedInstance};
-use std::time::Duration;
 
 async fn configure_private_ldap(core: &mut ManagedInstance) -> verysync_sidecar::Result<()> {
     let update = core.client().admin().change_preferences(verysync_sidecar::admin::PreferenceChange::Ldap(&LdapPatch::default()
-            .address("127.0.0.1:389")
+            .address(verysync_sidecar::admin::HostPort::parse("127.0.0.1:389")?)
             .bind_dn("uid=%s,dc=example,dc=test")
             .transport(LdapTransport::Plain)
             .insecure_skip_verify(false)
             .search_base_dn("")
-            .search_filter("")), verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))).await?;
+            .search_filter("")), verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(30)?)).await?;
     if update.completion().eq(&verysync_sidecar::OperationCompletion::Completed) {
-        core.set_gui_auth_mode(&GuiAuthMode::Ldap, Duration::from_secs(10)).await?;
+        core.set_gui_auth_mode(&GuiAuthMode::Ldap, verysync_sidecar::NonZeroTimeout::from_secs(10)?).await?;
     }
     Ok(())
 }

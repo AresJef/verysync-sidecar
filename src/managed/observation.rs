@@ -36,29 +36,46 @@ impl ManagedInstance {
     /// Pass the same generation into a new wait after a timeout. A replacement
     /// is rejected. This does not trigger normal or forced termination, release
     /// the state directory, or change the owning handle's lifecycle policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the managed identity or generation cannot be verified. Inspect the
+    /// observation separately before assuming the process has stopped.
     pub async fn observe_control_exit(
         &self,
         generation: &ManagedControlGeneration,
-        limit: Duration,
+        timeout: crate::NonZeroTimeout,
     ) -> Result<ManagedExitObservation> {
-        let start = Instant::now();
-        let deadline = shutdown::deadline(limit)?;
-        if matches!(
-            self.check_control_generation(generation),
-            ManagedGenerationStatus::Replaced | ManagedGenerationStatus::DifferentDevice
-        ) {
-            self.require_control_generation(generation)?;
-        }
+        crate::error::at_entry!("ManagedInstance::observe_control_exit", async move {
+            let start = Instant::now();
+            let deadline = shutdown::deadline(timeout).map_err(|error| {
+                crate::core::validation_at(
+                    error,
+                    crate::error::context!(
+                        "ManagedInstance::observe_control_exit",
+                        Validate,
+                        Some("timeout")
+                    ),
+                )
+            })?;
+            if matches!(
+                self.check_control_generation(generation),
+                ManagedGenerationStatus::Replaced | ManagedGenerationStatus::DifferentDevice
+            ) {
+                self.require_control_generation(generation)?;
+            }
 
-        let outcome = match tokio::time::timeout_at(deadline, self.observe_exit()).await {
-            Ok(report) => ManagedExitObservationOutcome::Exited(report?),
-            Err(_) => ManagedExitObservationOutcome::TimedOut,
-        };
-        Ok(ManagedExitObservation {
-            generation: generation.clone(),
-            waited: start.elapsed(),
-            observed_at: SystemTime::now(),
-            outcome,
+            let outcome = match tokio::time::timeout_at(deadline, self.observe_exit()).await {
+                Ok(report) => ManagedExitObservationOutcome::Exited(report?),
+                Err(_) => ManagedExitObservationOutcome::TimedOut,
+            };
+            Ok(ManagedExitObservation {
+                generation: generation.clone(),
+                waited: start.elapsed(),
+                observed_at: SystemTime::now(),
+                outcome,
+            })
         })
+        .await
     }
 }

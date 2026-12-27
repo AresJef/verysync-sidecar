@@ -8,84 +8,86 @@ async fn local_sync_target_syntax_subpaths_and_unbounded_pages_are_refused_befor
 ) -> TestResult {
     use verysync_sidecar::{
         sync::CreateLocalSyncJob, sync::LocalSyncJobId, sync::LocalSyncJobPatch,
-        sync::LocalSyncMode, sync::LocalSyncPreviewId, sync::StorageEndpoint, PathStyle,
-        TargetPath,
+        sync::LocalSyncMode, PathStyle, TargetPath,
     };
     let server = ScriptedServer::start(vec![linux_version(), identity()]).await?;
     let client = Client::connect(server.options()?).await?;
-    let unix = StorageEndpoint::local(TargetPath::remote(PathStyle::Unix, "/synthetic/source")?)?;
-    let windows = StorageEndpoint::local(TargetPath::remote(
-        PathStyle::Windows,
-        r"C:\synthetic\source",
-    )?)?;
+    let unix = verysync_sidecar::sync::StorageTarget::new(
+        verysync_sidecar::sync::StorageBackend::Basic(TargetPath::remote(
+            PathStyle::Unix,
+            "/synthetic/source",
+        )?),
+        1,
+        verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+    )?;
+    let windows = verysync_sidecar::sync::StorageTarget::new(
+        verysync_sidecar::sync::StorageBackend::Basic(TargetPath::remote(
+            PathStyle::Windows,
+            r"C:\synthetic\source",
+        )?),
+        1,
+        verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+    )?;
     for label in ["", "   ", "\t"] {
         assert!(CreateLocalSyncJob::new(
             label,
             unix.clone(),
             unix.clone(),
-            LocalSyncMode::MirrorAToB
+            LocalSyncMode::MirrorAToB {
+                delete_extraneous: false
+            }
         )
         .is_err());
-        assert!(LocalSyncJobPatch::default().label(label).is_err());
+        assert!(LocalSyncJobPatch::default()
+            .label(label)
+            .validate()
+            .is_err());
     }
     let options = CreateLocalSyncJob::new(
         "explicit synthetic label",
         windows,
         unix.clone(),
-        LocalSyncMode::MirrorAToB,
+        LocalSyncMode::MirrorAToB {
+            delete_extraneous: false,
+        },
     )?;
     assert!(matches!(
         client.local_sync().create_job(&options).await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
-    for path in ["../escape", "/absolute", "a//b", "a/./b", r"a\b"] {
-        assert!(matches!(
-            client
-                .local_sync()
-                .browse_storage_endpoint(&unix, path)
-                .await,
-            Err(Error::InvalidConfiguration { .. })
-        ));
+    for path in ["../escape", "/absolute", "a//b", "a/./b"] {
+        assert!(verysync_sidecar::RelativeSubpath::parse(path).is_err());
     }
     for name in ["", "..", "a/b"] {
-        assert!(matches!(
-            client
-                .local_sync()
-                .create_storage_directory(&unix, "", name)
-                .await,
-            Err(Error::InvalidConfiguration { .. })
-        ));
+        assert!(verysync_sidecar::files::PathSegment::parse(name).is_err());
     }
     let job = LocalSyncJobId::parse("synthetic-job")?;
-    let preview = LocalSyncPreviewId::parse("synthetic-preview")?;
     for limit in [0, 1001] {
         assert!(matches!(
-            client
-                .local_sync()
-                .preview_actions(&job, &preview, 0, limit)
-                .await,
-            Err(Error::InvalidConfiguration { .. })
+            verysync_sidecar::PageSize::new(limit),
+            Err(Error::InvalidInput { .. })
         ));
     }
     assert!(matches!(
-        client.local_sync().history(None, 0, 100).await,
-        Err(Error::InvalidConfiguration { .. })
+        verysync_sidecar::ListPage::new(0, 100),
+        Err(Error::InvalidInput { .. })
     ));
     assert!(matches!(
         client
             .local_sync()
             .update_job(&job, &LocalSyncJobPatch::default())
             .await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
-    assert!(CreateLocalSyncJob::new(
+    let two_way = CreateLocalSyncJob::new(
         "explicit two-way job",
         unix.clone(),
         unix.clone(),
-        LocalSyncMode::Bidirectional
-    )?
-    .delete_extraneous(true)
-    .is_err());
+        LocalSyncMode::Bidirectional {
+            conflict_policy: verysync_sidecar::sync::LocalSyncConflictPolicy::Manual,
+        },
+    )?;
+    assert_eq!(serde_json::to_value(two_way)?["deleteExtraneous"], false);
     assert_eq!(server.finish().await?.len(), 2);
     Ok(())
 }
@@ -96,10 +98,36 @@ async fn local_sync_scoped_put_preserves_credentials_unknown_fields_and_exact_it
     use verysync_sidecar::{sync::LocalSyncJobId, sync::LocalSyncJobPatch};
     let id = LocalSyncJobId::parse("private /?% job")?;
     let original = serde_json::json!({"jobId":id.as_str(),"label":"old private label","group":"retained group",
-        "sideA":{"fsType":"basic","uri":"/private/source","transfers":2,"unknownEndpoint":{"value":7}},
+        "sideA":{"fsType":"basic","uri":"/private/source","transfers":2,"connectTimeoutSec":7},
         "sideB":{"fsType":"sftp","uri":"sftp://private.invalid/target","transfers":4,"password":"retained synthetic password"},
         "mode":"mirror_a_to_b","enabled":true,"syncOnStartup":false,"deleteExtraneous":false,
         "unknownSetting":{"future":true},"scheduleMode":"off"});
+    let mut unknown = original.clone();
+    unknown["sideA"]["unknownEndpoint"] = serde_json::json!({"value":7});
+    let refused = ScriptedServer::start(vec![
+        linux_version(),
+        identity(),
+        identity(),
+        Reply::json(unknown),
+    ])
+    .await?;
+    let client = Client::connect(refused.options()?).await?;
+    let result = client
+        .local_sync()
+        .update_job(
+            &id,
+            &LocalSyncJobPatch::default().label("new private label"),
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(verysync_sidecar::Error::InvalidInput { .. })
+    ));
+    assert!(refused
+        .finish()
+        .await?
+        .iter()
+        .all(|request| request.starts_with("GET ")));
     let mut updated = original.clone();
     updated["label"] = serde_json::json!("new private label");
     let server = ScriptedServer::start(vec![
@@ -118,7 +146,7 @@ async fn local_sync_scoped_put_preserves_credentials_unknown_fields_and_exact_it
         .local_sync()
         .update_job(
             &id,
-            &LocalSyncJobPatch::default().label("new private label")?,
+            &LocalSyncJobPatch::default().label("new private label"),
         )
         .await?;
     assert!(result.requested_fields_match);
@@ -150,9 +178,15 @@ async fn local_sync_scoped_put_preserves_credentials_unknown_fields_and_exact_it
 #[tokio::test]
 async fn local_sync_http_success_error_envelope_is_unknown_once_and_changed_identity_prevents_probe(
 ) -> TestResult {
-    use verysync_sidecar::{sync::StorageEndpoint, PathStyle, TargetPath};
-    let endpoint =
-        StorageEndpoint::local(TargetPath::remote(PathStyle::Unix, "/synthetic/source")?)?;
+    use verysync_sidecar::{PathStyle, TargetPath};
+    let endpoint = verysync_sidecar::sync::StorageTarget::new(
+        verysync_sidecar::sync::StorageBackend::Basic(TargetPath::remote(
+            PathStyle::Unix,
+            "/synthetic/source",
+        )?),
+        1,
+        verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+    )?;
     let server = ScriptedServer::start(vec![
         linux_version(),
         identity(),
@@ -164,7 +198,7 @@ async fn local_sync_http_success_error_envelope_is_unknown_once_and_changed_iden
     .await?;
     let client = Client::connect(server.options()?).await?;
     assert!(
-        matches!(client.local_sync().probe_storage_endpoint(&endpoint).await,Err(Error::MutationOutcomeUnknown{source,..})if matches!(source.as_ref(),Error::Api{response,..}if response.status()==200))
+        matches!(client.local_sync().probe_storage_endpoint(&endpoint).await,Err(Error::MutationOutcomeUnknown { source,.. })if matches!(source.as_ref(),Error::Api { response,.. }if response.status()==200))
     );
     let requests = server.finish().await?;
     let writes = requests
@@ -180,7 +214,7 @@ async fn local_sync_http_success_error_envelope_is_unknown_once_and_changed_iden
     )?;
     assert_eq!(
         body,
-        serde_json::json!({"fsType":"basic","uri":"/synthetic/source","transfers":2})
+        serde_json::json!({"fsType":"basic","uri":"/synthetic/source","transfers":1,"connectTimeoutSec":0})
     );
     let other = "BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB";
     let server = ScriptedServer::start(vec![
@@ -249,8 +283,10 @@ async fn local_sync_selection_and_resolution_keep_native_shapes_and_exact_previe
             .count,
         1
     );
-    let resolution =
-        LocalSyncConflictResolution::at_path("private/中文 %.txt", LocalSyncConflictSide::B)?;
+    let resolution = LocalSyncConflictResolution::at_path(
+        &verysync_sidecar::RelativeSubpath::parse("private/\u{4e2d}\u{6587} %.txt")?,
+        LocalSyncConflictSide::B,
+    )?;
     assert!(!format!("{resolution:?}").contains("private"));
     let replaced = client
         .local_sync()
@@ -279,7 +315,7 @@ async fn local_sync_selection_and_resolution_keep_native_shapes_and_exact_previe
     );
     assert_eq!(
         body(posts[2])?,
-        serde_json::json!({"path":"private/中文 %.txt","recursive":false,"side":"b"})
+        serde_json::json!({"path":"private/\u{4e2d}\u{6587} %.txt","recursive":false,"side":"b"})
     );
     Ok(())
 }
@@ -294,21 +330,22 @@ async fn local_sync_events_report_internal_sequence_holes_without_consuming_queu
     let event = |sequence| serde_json::json!({"sequence":sequence,"jobId":"","type":"future_native_kind","time":"native-time","private":KEY});
     let server=ScriptedServer::start(vec![linux_version(),status(),status(),status(),Reply::json(serde_json::json!({"events":[event(1),event(3)],"cursor":3,"reset":false,"missed":false})),status()]).await?;
     let client = Client::connect(server.options()?).await?;
-    let mut stream = client
-        .local_sync()
-        .subscribe_events(LocalSyncEventOptions::default().wait_seconds(0)?)?;
+    let mut stream = client.local_sync().subscribe_events(
+        LocalSyncEventOptions::default()
+            .wait(verysync_sidecar::sync::LocalSyncEventWait::ImmediateZero)?,
+    )?;
     assert!(
         matches!(stream.next().await,Some(Ok(LocalSyncEventStreamItem::Event{event,..}))if event.sequence==1&&event.kind=="future_native_kind")
     );
-    assert_eq!(stream.cursor().last_sequence, 1);
+    assert_eq!(stream.cursor().last_sequence(), 1);
     assert_eq!(stream.buffered_items(), 2);
     assert!(
-        matches!(stream.next().await,Some(Ok(LocalSyncEventStreamItem::Gap(g)))if g.reason==EventGapReason::MissingEvents&&g.previous.last_sequence==1&&g.resume_from.last_sequence==2)
+        matches!(stream.next().await,Some(Ok(LocalSyncEventStreamItem::Gap(g)))if g.reason==EventGapReason::MissingEvents&&g.previous.last_sequence()==1&&g.resume_from.last_sequence()==2)
     );
     assert!(
         matches!(stream.next().await,Some(Ok(LocalSyncEventStreamItem::Event{event,..}))if event.sequence==3)
     );
-    assert_eq!(stream.cursor().last_sequence, 3);
+    assert_eq!(stream.cursor().last_sequence(), 3);
     assert!(!format!("{stream:?}").contains(KEY));
     assert_eq!(
         server
@@ -341,9 +378,10 @@ async fn local_sync_empty_poll_and_cancellation_keep_the_full_consumed_cursor() 
     )
     .await?;
     let client = Client::connect(server.options()?).await?;
-    let mut stream = client
-        .local_sync()
-        .subscribe_events(LocalSyncEventOptions::default().wait_seconds(0)?)?;
+    let mut stream = client.local_sync().subscribe_events(
+        LocalSyncEventOptions::default()
+            .wait(verysync_sidecar::sync::LocalSyncEventWait::ImmediateZero)?,
+    )?;
     let before = stream.cursor().clone();
     let cancellation = stream.cancellation_handle();
     let cancel = tokio::spawn(async move {
@@ -353,9 +391,12 @@ async fn local_sync_empty_poll_and_cancellation_keep_the_full_consumed_cursor() 
     });
     assert!(stream.next().await.is_none());
     cancel.await??;
-    assert_eq!(stream.cursor().device_id, before.device_id);
-    assert_eq!(stream.cursor().engine_started_at, before.engine_started_at);
-    assert_eq!(stream.cursor().last_sequence, before.last_sequence);
+    assert_eq!(stream.cursor().device_id(), before.device_id());
+    assert_eq!(
+        stream.cursor().engine_started_at(),
+        before.engine_started_at()
+    );
+    assert_eq!(stream.cursor().last_sequence(), before.last_sequence());
     assert_eq!(stream.buffered_items(), 0);
     assert_eq!(server.finish().await?.len(), 7);
     println!("Local Sync consumption evidence: the empty poll was processed and the whole cursor remained unchanged after cancellation.");
@@ -394,29 +435,30 @@ async fn local_sync_new_start_time_warns_before_resuming_after_delivered_unknown
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
-    let mut stream = client
-        .local_sync()
-        .subscribe_events(LocalSyncEventOptions::default().wait_seconds(0)?)?;
+    let mut stream = client.local_sync().subscribe_events(
+        LocalSyncEventOptions::default()
+            .wait(verysync_sidecar::sync::LocalSyncEventWait::ImmediateZero)?,
+    )?;
     assert!(matches!(stream.next().await,
         Some(Ok(LocalSyncEventStreamItem::Event { event, .. })) if event.kind == "initial-event"
     ));
     let previous = stream.cursor().clone();
-    assert_eq!(previous.last_sequence, 1);
-    assert!(previous.engine_started_at.is_none());
+    assert_eq!(previous.last_sequence(), 1);
+    assert!(previous.engine_started_at().is_none());
     assert!(
         matches!(stream.next().await, Some(Ok(LocalSyncEventStreamItem::Gap(g)))
             if g.reason == EventGapReason::EngineStartTimeChanged
-            && g.previous.device_id == previous.device_id
-            && g.previous.engine_started_at == previous.engine_started_at
-            && g.previous.last_sequence == previous.last_sequence
-            && g.resume_from.last_sequence == 0
-            && g.resume_from.engine_started_at.as_deref() == Some("boot-known")
+            && g.previous.device_id() == previous.device_id()
+            && g.previous.engine_started_at() == previous.engine_started_at()
+            && g.previous.last_sequence() == previous.last_sequence()
+            && g.resume_from.last_sequence() == 0
+            && g.resume_from.engine_started_at() == Some("boot-known")
         )
     );
     assert!(matches!(stream.next().await,
         Some(Ok(LocalSyncEventStreamItem::Event { event, cursor }))
-        if event.kind == "first-event-on-observed-engine" && cursor.last_sequence == 1
-        && cursor.engine_started_at.as_deref() == Some("boot-known")
+        if event.kind == "first-event-on-observed-engine" && cursor.last_sequence() == 1
+        && cursor.engine_started_at() == Some("boot-known")
     ));
     assert_eq!(server.finish().await?.len(), 14);
     println!("Local Sync consumption evidence: unknown generation event, continuity gap, then the new generation's first event.");
@@ -473,7 +515,7 @@ async fn local_sync_event_observation_change_discards_cross_generation_batch() -
         .local_sync()
         .subscribe_events(LocalSyncEventOptions::default())?;
     assert!(
-        matches!(stream.next().await,Some(Ok(LocalSyncEventStreamItem::Gap(g)))if g.reason==EventGapReason::ObservationChanged&&g.resume_from.last_sequence==0&&g.resume_from.engine_started_at.as_deref()==Some("boot-b"))
+        matches!(stream.next().await,Some(Ok(LocalSyncEventStreamItem::Gap(g)))if g.reason==EventGapReason::ObservationChanged&&g.resume_from.last_sequence()==0&&g.resume_from.engine_started_at()==Some("boot-b"))
     );
     assert_eq!(stream.buffered_items(), 0);
     assert_eq!(server.finish().await?.len(), 6);
@@ -514,7 +556,7 @@ async fn local_sync_control_wrong_operation_never_posts_and_unknown_ack_never_re
             .control_operation(&id, &operation, LocalSyncOperationControl::Stop)
             .await;
         if wrong {
-            assert!(matches!(result, Err(Error::InvalidConfiguration { .. })));
+            assert!(matches!(result, Err(Error::InvalidInput { .. })));
         } else {
             assert!(matches!(result, Err(Error::MutationOutcomeUnknown { .. })));
         }
@@ -562,7 +604,7 @@ async fn local_sync_events_excessive_or_nonmonotonic_batches_fail_without_trunca
             Some(Err(Error::InvalidResponse { .. }))
         ));
         assert!(stream.next().await.is_none());
-        assert_eq!(stream.cursor().last_sequence, 0);
+        assert_eq!(stream.cursor().last_sequence(), 0);
         assert_eq!(server.finish().await?.len(), 6);
     }
     Ok(())
@@ -580,14 +622,15 @@ async fn local_sync_native_reset_and_missed_flags_remain_explicit_when_resuming(
         let status = || Reply::json(serde_json::json!({"myID":ID,"startTime":"boot-a"}));
         let server=ScriptedServer::start(vec![linux_version(),status(),status(),status(),Reply::json(serde_json::json!({"events":[{"sequence":sequence,"type":"native-kind","time":"native-time"}],"cursor":sequence,"reset":reset,"missed":!reset})),status()]).await?;
         let client = Client::connect(server.options()?).await?;
-        let cursor = LocalSyncEventCursor {
-            device_id: client.instance().device_id.clone(),
-            engine_started_at: Some("boot-a".into()),
-            last_sequence: last,
-        };
+        let cursor = LocalSyncEventCursor::new(
+            client.instance().device_id.clone(),
+            Some("boot-a".into()),
+            last,
+        )
+        .unwrap();
         let mut stream = client
             .local_sync()
-            .subscribe_events(LocalSyncEventOptions::default().resume(cursor))?;
+            .subscribe_events(LocalSyncEventOptions::default().resume_from(cursor)?)?;
         assert!(
             matches!(stream.next().await,Some(Ok(LocalSyncEventStreamItem::Gap(g)))if g.reason==EventGapReason::ResumedContinuityUnverified)
         );
@@ -597,12 +640,12 @@ async fn local_sync_native_reset_and_missed_flags_remain_explicit_when_resuming(
             EventGapReason::MissingEvents
         };
         assert!(
-            matches!(stream.next().await,Some(Ok(LocalSyncEventStreamItem::Gap(g)))if g.reason==expected&&g.previous.last_sequence==last&&g.resume_from.last_sequence==sequence-1)
+            matches!(stream.next().await,Some(Ok(LocalSyncEventStreamItem::Gap(g)))if g.reason==expected&&g.previous.last_sequence()==last&&g.resume_from.last_sequence()==sequence-1)
         );
         assert!(
             matches!(stream.next().await,Some(Ok(LocalSyncEventStreamItem::Event{event,..}))if event.sequence==sequence)
         );
-        assert_eq!(stream.cursor().last_sequence, sequence);
+        assert_eq!(stream.cursor().last_sequence(), sequence);
         assert_eq!(server.finish().await?.len(), 6);
     }
     Ok(())
@@ -630,14 +673,16 @@ async fn local_sync_automation_put_reports_normalization_and_preserves_unselecte
     .await?;
     let client = Client::connect(server.options()?).await?;
     let patch = LocalSyncJobPatch::default()
-        .watch_changes(true, 10)?
+        .watch_policy(verysync_sidecar::sync::LocalSyncWatchPolicy::Enabled {
+            check_interval_minutes: 10,
+        })
         .schedule(LocalSyncSchedule::interval(60)?)
         .schedule(LocalSyncSchedule::calendar(
             vec![LocalSyncCalendarRule::new(
                 vec![1, 7],
                 vec!["12:34".to_owned()],
             )?],
-            "UTC",
+            verysync_sidecar::sync::ScheduleTimezone::named("UTC")?,
         )?);
     let result = client.local_sync().update_job(&id, &patch).await?;
     assert!(!result.requested_fields_match);
@@ -690,7 +735,7 @@ async fn local_sync_repair_refuses_stale_reviewed_settings_active_work_and_non_t
     let client = Client::connect(server.options()?).await?;
     assert!(matches!(
         client.local_sync().rebuild_markers(&expected).await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     let requests = server.finish().await?;
     assert_eq!(requests.len(), 4);
@@ -715,7 +760,7 @@ async fn local_sync_repair_refuses_stale_reviewed_settings_active_work_and_non_t
         let client = Client::connect(server.options()?).await?;
         assert!(matches!(
             client.local_sync().recover_baseline(&expected).await,
-            Err(Error::InvalidConfiguration { .. })
+            Err(Error::InvalidInput { .. })
         ));
         let requests = server.finish().await?;
         assert_eq!(requests.len(), 6);
@@ -728,7 +773,7 @@ async fn local_sync_repair_refuses_stale_reviewed_settings_active_work_and_non_t
     let client = Client::connect(server.options()?).await?;
     assert!(matches!(
         client.local_sync().recover_baseline(&mirror).await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert_eq!(server.finish().await?.len(), 2);
     Ok(())
@@ -799,30 +844,21 @@ async fn local_sync_baseline_wrong_ack_job_or_changed_preview_is_unknown_without
 #[tokio::test]
 async fn local_sync_complete_patch_refuses_incompatible_fresh_settings_and_target_syntax(
 ) -> TestResult {
-    use verysync_sidecar::{
-        sync::LocalSyncConflictPolicy, sync::LocalSyncJobId, sync::LocalSyncJobPatch,
-        sync::LocalSyncMode, sync::StorageEndpoint, PathStyle, TargetPath,
-    };
+    use verysync_sidecar::{sync::LocalSyncJobId, sync::LocalSyncJobPatch, PathStyle, TargetPath};
     let version = linux_version;
     let id = LocalSyncJobId::parse("synthetic-job")?;
     for case in 0..4 {
         let mut original = local_sync_repair_job_fixture();
-        let patch = match case {
-            0 => LocalSyncJobPatch::default().delete_extraneous(true),
-            1 => {
-                original["mode"] = "mirror_a_to_b".into();
-                LocalSyncJobPatch::default().conflict_policy(LocalSyncConflictPolicy::Manual)
-            }
+        match case {
+            0 => original["deleteExtraneous"] = true.into(),
+            1 => original["mode"] = "invalid-mirror".into(),
             2 => {
-                original["mode"] = "mirror_a_to_b".into();
+                original["mode"] = "bisync".into();
                 original["deleteExtraneous"] = true.into();
-                LocalSyncJobPatch::default().mode(LocalSyncMode::Bidirectional)
             }
-            _ => {
-                original["mode"] = "unknown-future".into();
-                LocalSyncJobPatch::default().delete_extraneous(true)
-            }
-        };
+            _ => original["mode"] = "unknown-future".into(),
+        }
+        let patch = LocalSyncJobPatch::default().enabled(false);
         let server = ScriptedServer::start(vec![
             version(),
             identity(),
@@ -833,7 +869,7 @@ async fn local_sync_complete_patch_refuses_incompatible_fresh_settings_and_targe
         let client = Client::connect(server.options()?).await?;
         assert!(matches!(
             client.local_sync().update_job(&id, &patch).await,
-            Err(Error::InvalidConfiguration { .. })
+            Err(Error::InvalidInput { .. })
         ));
         let requests = server.finish().await?;
         assert_eq!(requests.len(), 4);
@@ -841,14 +877,20 @@ async fn local_sync_complete_patch_refuses_incompatible_fresh_settings_and_targe
     }
     let server = ScriptedServer::start(vec![version(), identity()]).await?;
     let client = Client::connect(server.options()?).await?;
-    let windows =
-        StorageEndpoint::local(TargetPath::remote(PathStyle::Windows, r"C:\synthetic\new")?)?;
+    let windows = verysync_sidecar::sync::StorageTarget::new(
+        verysync_sidecar::sync::StorageBackend::Basic(TargetPath::remote(
+            PathStyle::Windows,
+            r"C:\synthetic\new",
+        )?),
+        1,
+        verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+    )?;
     assert!(matches!(
         client
             .local_sync()
-            .update_job(&id, &LocalSyncJobPatch::default().side_a(windows))
+            .update_job(&id, &LocalSyncJobPatch::default().target_a(windows))
             .await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert_eq!(server.finish().await?.len(), 2);
     Ok(())
@@ -856,12 +898,10 @@ async fn local_sync_complete_patch_refuses_incompatible_fresh_settings_and_targe
 #[tokio::test]
 async fn local_sync_endpoint_replacement_keeps_other_secrets_and_known_cleared_ignore_null(
 ) -> TestResult {
-    use verysync_sidecar::{
-        sync::LocalSyncJobId, sync::LocalSyncJobPatch, sync::StorageEndpoint, PathStyle, TargetPath,
-    };
+    use verysync_sidecar::{sync::LocalSyncJobId, sync::LocalSyncJobPatch, PathStyle, TargetPath};
     let original = local_sync_repair_job_fixture();
     let mut updated = original.clone();
-    updated["sideA"] = serde_json::json!({"fsType":"basic","uri":"/new/synthetic","transfers":3,"nativeDefault":7});
+    updated["sideA"] = serde_json::json!({"fsType":"basic","uri":"/new/synthetic","transfers":3,"connectTimeoutSec":0,"nativeDefault":7});
     updated["ignoreLines"] = serde_json::Value::Null;
     updated["parallelFileOps"] = 2.into();
     let server = ScriptedServer::start(vec![
@@ -876,16 +916,22 @@ async fn local_sync_endpoint_replacement_keeps_other_secrets_and_known_cleared_i
     ])
     .await?;
     let client = Client::connect(server.options()?).await?;
-    let endpoint = StorageEndpoint::local(TargetPath::remote(PathStyle::Unix, "/new/synthetic")?)?
-        .parallel_transfers(3)?;
+    let endpoint = verysync_sidecar::sync::StorageTarget::new(
+        verysync_sidecar::sync::StorageBackend::Basic(TargetPath::remote(
+            PathStyle::Unix,
+            "/new/synthetic",
+        )?),
+        3,
+        verysync_sidecar::sync::NativeTimeoutOverride::NativeDefault,
+    )?;
     let result = client
         .local_sync()
         .update_job(
             &LocalSyncJobId::parse("synthetic-job")?,
             &LocalSyncJobPatch::default()
-                .side_a(endpoint)
-                .ignore_lines(Vec::new())?
-                .parallel_file_operations(2)?,
+                .target_a(endpoint)
+                .ignore_lines(Vec::new())
+                .parallel_file_operations(2),
         )
         .await?;
     assert!(result.requested_fields_match);
@@ -898,7 +944,7 @@ async fn local_sync_endpoint_replacement_keeps_other_secrets_and_known_cleared_i
         serde_json::from_str(writes[0].split("\r\n\r\n").nth(1).ok_or("missing body")?)?;
     assert_eq!(
         body["sideA"],
-        serde_json::json!({"fsType":"basic","uri":"/new/synthetic","transfers":3})
+        serde_json::json!({"fsType":"basic","uri":"/new/synthetic","transfers":3,"connectTimeoutSec":0})
     );
     assert_eq!(body["sideB"], original["sideB"]);
     assert_eq!(body["futureSetting"], original["futureSetting"]);
@@ -942,7 +988,7 @@ async fn local_sync_complete_failed_run_is_data_while_error_envelopes_still_fail
                     .is_some_and(|error| error.contains(KEY)));
                 assert!(!format!("{run:?}").contains(KEY));
             }
-            "wrong-job" => assert!(matches!(result, Err(Error::InvalidConfiguration { .. }))),
+            "wrong-job" => assert!(matches!(result, Err(Error::InvalidInput { .. }))),
             _ => assert!(matches!(result, Err(Error::Api { .. }))),
         }
         let requests = server.finish().await?;
@@ -955,6 +1001,186 @@ async fn local_sync_complete_failed_run_is_data_while_error_envelopes_still_fail
             "request line {:?}",
             requests.last().unwrap().lines().next()
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_utf8_in_failed_run_summary_does_not_authorize_a_second_post() -> TestResult {
+    use verysync_sidecar::sync::{LocalSyncJobId, LocalSyncPreviewId, LocalSyncSelection};
+    let preview = Reply::json(
+        serde_json::json!({"id":"preview","jobId":"job","operationId":"operation","count":1,"expiresAt":"native-time","scanIssueCount":0}),
+    );
+    let mut run = Reply::json(
+        serde_json::json!({"id":"run","jobId":"job","started":"native-time","finished":"0001-01-01T00:00:00Z","count":1,"error":"native failure","summary":{"completed":0,"failed":0,"skipped":0,"ext":"X"}}),
+    );
+    let index = run.body.iter().position(|&b| b == b'X').unwrap();
+    run.body[index] = 0xff;
+    let body = run.body.clone();
+    let (finished, exited) = tokio::sync::oneshot::channel();
+    let server = ScriptedServer::watch_for_extra_requests(
+        vec![
+            linux_version(),
+            identity(),
+            identity(),
+            preview,
+            identity(),
+            run,
+        ],
+        exited,
+    )
+    .await?;
+    let client = Client::connect(server.options()?).await?;
+    let error = client
+        .local_sync()
+        .run_preview(
+            &LocalSyncJobId::parse("job")?,
+            &LocalSyncPreviewId::parse("preview")?,
+            &LocalSyncSelection::all(),
+        )
+        .await
+        .unwrap_err();
+    finished.send(()).map_err(|_| "traffic observer stopped")?;
+    assert!(matches!(error, Error::MutationOutcomeUnknown { .. }));
+    assert!(matches!(
+        error.operation_cause(),
+        Error::InvalidResponse { .. }
+    ));
+    assert_eq!(error.http_status(), Some(200));
+    assert_eq!(error.response().unwrap().body_bytes(), body);
+    let traffic = server.finish().await?;
+    assert_eq!(traffic.len(), 6);
+    assert!(traffic[..5]
+        .iter()
+        .all(|request| request.starts_with("GET ")));
+    assert!(traffic[5].starts_with("POST "));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_releases_buffered_frames_without_acknowledging_the_tail() -> TestResult {
+    use verysync_sidecar::sync::{LocalSyncEventOptions, LocalSyncEventStreamItem};
+    let boot = || Reply::json(serde_json::json!({"myID":ID,"startTime":"boot"}));
+    let events:Vec<_>=(1..=3).map(|sequence|serde_json::json!({"sequence":sequence,"time":"now","type":"future","private":KEY.repeat(64)})).collect();
+    let batch =
+        Reply::json(serde_json::json!({"events":events,"cursor":3,"reset":false,"missed":false}));
+    let server =
+        ScriptedServer::start(vec![linux_version(), boot(), boot(), boot(), batch, boot()]).await?;
+    let client = Client::connect(server.options()?).await?;
+    let mut stream = client
+        .local_sync()
+        .subscribe_events(LocalSyncEventOptions::default())?;
+    assert!(
+        matches!(stream.next().await,Some(Ok(LocalSyncEventStreamItem::Event{event,..})) if event.sequence==1)
+    );
+    assert_eq!(stream.buffered_items(), 2);
+    assert!(stream.buffered_bytes() > 0);
+    stream.cancellation_handle().cancel();
+    assert_eq!(stream.buffered_items(), 0);
+    assert_eq!(stream.buffered_bytes(), 0);
+    assert!(stream.next().await.is_none());
+    assert_eq!(stream.cursor().last_sequence(), 1);
+    assert_eq!(server.finish().await?.len(), 6);
+    Ok(())
+}
+
+#[tokio::test]
+async fn storage_directory_and_conflict_scopes_preserve_unix_backslashes() -> TestResult {
+    use verysync_sidecar::{
+        files::PathSegment, folders::FolderScope, sync::*, PathStyle, RelativeSubpath, TargetPath,
+    };
+    let target = StorageTarget::new(
+        StorageBackend::Basic(TargetPath::remote(PathStyle::Unix, "/source")?),
+        1,
+        NativeTimeoutOverride::NativeDefault,
+    )?;
+    let name = PathSegment::parse(r"a\b")?;
+    let entry =
+        serde_json::json!({"path":name.as_str(),"directory":true,"size":0,"modified":"now"});
+    let server = ScriptedServer::start(vec![
+        linux_version(),
+        identity(),
+        identity(),
+        Reply::json(entry.clone()),
+        identity(),
+        Reply::json(serde_json::json!({"path":"","entries":[entry]})),
+    ])
+    .await?;
+    let client = Client::connect(server.options()?).await?;
+    let created = client
+        .local_sync()
+        .create_storage_directory(&target, &FolderScope::Root, &name)
+        .await?;
+    assert_eq!(created.path, name.as_str());
+    let requests = server.finish().await?;
+    let body: serde_json::Value =
+        serde_json::from_str(requests[3].split_once("\r\n\r\n").ok_or("missing body")?.1)?;
+    assert_eq!(body["name"], name.as_str());
+    let exact = LocalSyncConflictResolution::at_path(
+        &RelativeSubpath::parse(name.as_str())?,
+        LocalSyncConflictSide::A,
+    )?;
+    let root = LocalSyncConflictResolution::subtree(&FolderScope::Root, LocalSyncConflictSide::B)?;
+    assert_eq!(serde_json::to_value(exact)?["path"], name.as_str());
+    assert_eq!(serde_json::to_value(root)?["path"], "");
+    Ok(())
+}
+
+#[tokio::test]
+async fn directory_paths_follow_the_backend_namespace() -> TestResult {
+    use verysync_sidecar::{
+        files::PathSegment, folders::FolderScope, sync::*, PathStyle, RelativeSubpath, TargetPath,
+    };
+    let windows =
+        || Reply::json(serde_json::json!({"version":"v2.33.2","os":"windows","arch":"amd64"}));
+    let basic_windows = StorageBackend::Basic(TargetPath::remote(PathStyle::Windows, r"C:\data")?);
+    let basic_unix = StorageBackend::Basic(TargetPath::remote(PathStyle::Unix, "/data")?);
+    let sftp = StorageBackend::Sftp {
+        uri: StorageRemoteUri::parse(StorageProtocol::Sftp, "sftp://host/data")?,
+        key: None,
+        channels: None,
+        compression: None,
+        insecure_tls: None,
+    };
+    for (version, backend, parent, leaf) in [
+        (windows(), basic_windows, "records/2026", "reports"),
+        (linux_version(), basic_unix, r"old\records", r"records\2026"),
+        (windows(), sftp, r"old\records", r"records\2026"),
+    ] {
+        let target = StorageTarget::new(backend, 1, NativeTimeoutOverride::NativeDefault)?;
+        let scope = FolderScope::Subpath(RelativeSubpath::parse(parent)?);
+        let name = PathSegment::parse(leaf)?;
+        let expected = format!("{parent}/{leaf}");
+        let entry = serde_json::json!({"path":expected,"directory":true,"size":0,"modified":"now"});
+        let server = ScriptedServer::start(vec![
+            version,
+            identity(),
+            identity(),
+            Reply::json(entry.clone()),
+            identity(),
+            Reply::json(serde_json::json!({"path":parent,"entries":[entry]})),
+        ])
+        .await?;
+        let client = Client::connect(server.options()?).await?;
+        let created = client
+            .local_sync()
+            .create_storage_directory(&target, &scope, &name)
+            .await?;
+        assert_eq!(created.path, expected);
+        let requests = server.finish().await?;
+        assert_eq!(requests.len(), 6);
+        let body = |index: usize| -> TestResult<serde_json::Value> {
+            Ok(serde_json::from_str(
+                requests[index]
+                    .split_once("\r\n\r\n")
+                    .ok_or("missing body")?
+                    .1,
+            )?)
+        };
+        let mkdir = body(3)?;
+        assert_eq!(mkdir["parent"], parent);
+        assert_eq!(mkdir["name"], leaf);
+        assert_eq!(body(5)?["path"], parent);
     }
     Ok(())
 }

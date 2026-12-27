@@ -210,10 +210,18 @@ pub type ResponseBodyGate = (
 );
 impl ScriptedServer {
     /// Serve one response per expected request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the fixture cannot bind or inspect its loopback listener.
     pub async fn start(replies: Vec<Reply>) -> TestResult<Self> {
         Self::with_signal(replies, None).await
     }
     /// Notify the caller when a selected request arrives.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the fixture cannot bind or inspect its loopback listener.
     pub async fn with_signal(
         replies: Vec<Reply>,
         signal: Option<(usize, tokio::sync::oneshot::Sender<()>)>,
@@ -221,6 +229,10 @@ impl ScriptedServer {
         Self::with_controls(replies, signal, None).await
     }
     /// Optionally pause a response mid-body to test client serialization.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the fixture cannot bind or inspect its loopback listener.
     pub async fn with_controls(
         replies: Vec<Reply>,
         signal: Option<(usize, tokio::sync::oneshot::Sender<()>)>,
@@ -229,6 +241,10 @@ impl ScriptedServer {
         Self::serve(replies, signal, body_gate, None, None).await
     }
     /// Hold a reply while accepting subsequent requests.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the fixture cannot bind or inspect its loopback listener.
     pub async fn with_deferred_reply(
         replies: Vec<Reply>,
         deferred: ResponseBodyGate,
@@ -236,6 +252,10 @@ impl ScriptedServer {
         Self::serve(replies, None, None, Some(deferred), None).await
     }
     /// Reject additional requests until the client exits.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the fixture cannot bind or inspect its loopback listener.
     pub async fn watch_for_extra_requests(
         replies: Vec<Reply>,
         client_exited: tokio::sync::oneshot::Receiver<()>,
@@ -443,6 +463,10 @@ impl ScriptedServer {
         })
     }
     /// Connect with the synthetic key and prefixed endpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the synthetic endpoint or key fails validation.
     pub fn options(&self) -> verysync_sidecar::Result<ConnectOptions> {
         Ok(ConnectOptions::new(
             ManagementEndpoint::http(&self.base)?,
@@ -450,6 +474,10 @@ impl ScriptedServer {
         ))
     }
     /// Join the worker and return every recorded request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the worker is unavailable, fails to join or reports a script failure.
     pub async fn finish(mut self) -> TestResult<Vec<String>> {
         self.task
             .take()

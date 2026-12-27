@@ -3,9 +3,9 @@ use super::{associate, connected, options, private_tcp, received, TestResult};
 use std::{fs, path::PathBuf, time::Duration};
 use verysync_sidecar::{
     devices::DeviceAdvancedPatch, devices::DevicePatch, folders::FolderIntroductionChange,
-    folders::FolderIntroductionObservationError, folders::FolderIntroductionReadStage,
-    folders::JoinFolderOptions, network::DeviceTransport, Client, DeviceId, FolderId,
-    ManagedInstance, OperationOptions, TargetPath,
+    folders::FolderIntroductionReadStage, folders::JoinFolderOptions, network::DeviceTransport,
+    operation::ChangeKind, Client, DeviceId, Error, FolderId, ManagedInstance, OperationOptions,
+    TargetPath,
 };
 
 async fn set_introducer(client: &Client, via: &DeviceId, trusted: bool, keep: bool) -> TestResult {
@@ -13,7 +13,7 @@ async fn set_introducer(client: &Client, via: &DeviceId, trusted: bool, keep: bo
         DeviceAdvancedPatch::default()
             .introducer(trusted)
             .skip_introduction_removals(keep),
-    )?;
+    );
     let update = client.devices().update(via, &patch).await?;
     assert!(update.requested_fields_match);
     let actual = update.configuration.advanced_configuration()?;
@@ -77,7 +77,9 @@ async fn restart_receiver(
     receiver
         .restart(
             None,
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(20)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(20)).unwrap(),
+            ),
         )
         .await?
         .transition
@@ -92,14 +94,16 @@ async fn introduction(
     folder: &FolderId,
     via: &DeviceId,
     introduced: &DeviceId,
-) -> Result<[bool; 3], FolderIntroductionObservationError> {
+) -> Result<[bool; 3], Error> {
     let report = client
         .folders()
         .observe_introduction(
             folder,
             via,
             introduced,
-            OperationOptions::new(Duration::from_secs(5)),
+            OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(5)).unwrap(),
+            ),
         )
         .await
         .map_err(|error| {
@@ -147,10 +151,10 @@ async fn wait_for_introduction(
                     return Ok(values);
                 }
                 Ok(values) => last_stable = Some(values),
-                Err(FolderIntroductionObservationError::Changed {
+                Err(Error::StateChanged{kind:ChangeKind::Introduction{
                     stage: FolderIntroductionReadStage::CompareSnapshots,
                     changes,
-                }) if !changes.is_empty()
+                },..}) if !changes.is_empty()
                     && changes.iter().all(|change| {
                         matches!(
                             change,
@@ -236,7 +240,13 @@ async fn observe_introduction(keep: bool, probe_direct_data: bool) -> TestResult
         let joined = node
             .client()
             .folders()
-            .join(&JoinFolderOptions::new(code, TargetPath::local(path)).paused(true))
+            .join(
+                &JoinFolderOptions::new(
+                    code,
+                    TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(path).unwrap()),
+                )
+                .paused(true),
+            )
             .await?;
         folders.push(joined.configuration.id);
     }
@@ -446,7 +456,12 @@ async fn observe_introduction(keep: bool, probe_direct_data: bool) -> TestResult
         third
             .client()
             .sync()
-            .request_scan_subpaths(third_folder, &[TargetPath::local(&direct.0)])
+            .request_scan_subpaths(
+                third_folder,
+                &[TargetPath::local(
+                    verysync_sidecar::LocalAbsolutePath::parse(&direct.0).unwrap(),
+                )],
+            )
             .await?;
         let mut expected = samples.clone();
         expected.push(direct.clone());
@@ -489,7 +504,12 @@ async fn observe_introduction(keep: bool, probe_direct_data: bool) -> TestResult
             introducer
                 .client()
                 .sync()
-                .request_scan_subpaths(source_folder, &[TargetPath::local(&fresh.0)])
+                .request_scan_subpaths(
+                    source_folder,
+                    &[TargetPath::local(
+                        verysync_sidecar::LocalAbsolutePath::parse(&fresh.0).unwrap(),
+                    )],
+                )
                 .await?;
             samples.push(fresh);
             received(
@@ -585,7 +605,7 @@ async fn observe_introduction(keep: bool, probe_direct_data: bool) -> TestResult
         eprintln!("native introducer shutdown: requesting normal exit for {role}");
         let stop = node
             .shutdown(verysync_sidecar::OperationOptions::new(
-                Duration::from_secs(30),
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
             ))
             .await
             .and_then(crate::lifecycle::confirmed_exit)?;

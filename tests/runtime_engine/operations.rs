@@ -20,7 +20,15 @@ async fn prepare(
     std::fs::write(path.join("original.bin"), b"synthetic original scan sample")?;
     client
         .folders()
-        .create(&CreateFolderOptions::new(id.clone(), TargetPath::local(path.clone())).paused(true))
+        .create(
+            &CreateFolderOptions::new(
+                id.clone(),
+                TargetPath::local(
+                    verysync_sidecar::LocalAbsolutePath::parse(path.clone()).unwrap(),
+                ),
+            )
+            .paused(true),
+        )
         .await?;
     // Fixture-only watcher setup; typed advanced settings have a separate gate.
     let setup = RawRequest::new(
@@ -29,7 +37,7 @@ async fn prepare(
         RequestEffect::MayModify,
     )?
     .json_body(&json!({"fsWatcherEnabled":false}))?;
-    assert_eq!(client.raw_request(&setup).await?.status(), 200);
+    assert_eq!(client.raw_request(setup).await?.status(), 200);
     assert_eq!(
         client.folders().get(id).await?.extra["fsWatcherEnabled"],
         false
@@ -68,13 +76,13 @@ async fn real_scan_observation_requires_actual_entry_exit_and_index_effect() -> 
     }
     let (ack, completed) = tokio::join!(
         client.folders().request_scan(&id),
-        observation.wait(Duration::from_secs(20))
+        observation.wait(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(20)).unwrap())
     );
     ack?;
     let completed = completed?;
     assert_eq!(completed.folder_id, id);
     assert_eq!(completed.exited_to, FolderState::Idle);
-    assert!(completed.ended.last_id > completed.started.last_id);
+    assert!(completed.ended.last_id() > completed.started.last_id());
     assert_eq!(completed.snapshot.local_files, Some(1281));
     assert_eq!(observation.phase(), ScanPhase::Ended);
     let progress_reported = completed.progress.is_some();
@@ -118,7 +126,9 @@ async fn cancelling_observation_never_stops_an_independently_submitted_scan() ->
     // The test caller owns this independent modifying request, not the observer.
     let request = tokio::spawn(async move { requester.folders().request_scan(&target).await });
     assert!(matches!(
-        observation.wait(Duration::from_millis(1)).await,
+        observation
+            .wait(verysync_sidecar::NonZeroTimeout::new(Duration::from_millis(1)).unwrap())
+            .await,
         Err(Error::Timeout { .. })
     ));
     observation.close().await?;
@@ -137,11 +147,11 @@ async fn cancelling_observation_never_stops_an_independently_submitted_scan() ->
     client.folders().set_paused(&id, true).await?;
     assert!(matches!(
         client.sync().observe_next_scan(&id).await,
-        Err(Error::ScanNotIdle)
+        Err(Error::ScanNotIdle { .. })
     ));
     assert!(matches!(
         client.folders().request_scan(&id).await,
-        Err(Error::ScanNotIdle)
+        Err(Error::ScanNotIdle { .. })
     ));
     let exit = crate::lifecycle::shutdown(&mut instance).await?;
     assert!(exit.tree_stopped && !exit.forced);

@@ -64,7 +64,10 @@ async fn unapproved_inbound_stop_retains_truthful_deadline_and_explicit_owned_cl
             .remove(
                 &b_id,
                 verysync_sidecar::devices::DeviceRemovalMode::Direct,
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap()
+                )
             )
             .await?
             .configuration_absent
@@ -74,7 +77,7 @@ async fn unapproved_inbound_stop_retains_truthful_deadline_and_explicit_owned_cl
     );
     let (mode, exit) = match b
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)
@@ -85,7 +88,11 @@ async fn unapproved_inbound_stop_retains_truthful_deadline_and_explicit_owned_cl
             match tokio::time::timeout(Duration::from_secs(2), b.wait_for_exit()).await {
                 Ok(exit) => ("normal_after_deadline_without_retry", exit?),
                 Err(_) => {
-                    let exit = b.force_stop(Duration::from_secs(10)).await?;
+                    let exit = b
+                        .force_stop(
+                            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+                        )
+                        .await?;
                     (
                         if exit.forced {
                             "explicit_owned_force_after_unobserved_exit"
@@ -107,7 +114,7 @@ async fn unapproved_inbound_stop_retains_truthful_deadline_and_explicit_owned_cl
     assert_eq!(std::fs::read(root.join("sample.bin"))?, sample);
     let sender_exit = a
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
@@ -126,7 +133,7 @@ async fn typed_device_ignore_blocks_actual_attempts_persists_and_preserves_confi
 ) -> TestResult {
     async fn config(client: &Client) -> TestResult<Value> {
         let response = client
-            .raw_request(&RawRequest::new(
+            .raw_request(RawRequest::new(
                 RawMethod::Get,
                 ["rest", "config"],
                 RequestEffect::ReadOnly,
@@ -186,7 +193,7 @@ async fn typed_device_ignore_blocks_actual_attempts_persists_and_preserves_confi
     let response = a
         .client()
         .raw_request(
-            &RawRequest::new(
+            RawRequest::new(
                 RawMethod::Patch,
                 ["rest", "config", "options"],
                 RequestEffect::MayModify,
@@ -223,7 +230,7 @@ async fn typed_device_ignore_blocks_actual_attempts_persists_and_preserves_confi
     ));
     assert!(matches!(
         b.client().devices().ignore(&b_id).await,
-        Err(Error::LocalDeviceProtected)
+        Err(Error::LocalDeviceProtected { .. })
     ));
     let before = unrelated(config(b.client()).await?);
     assert!(b.client().devices().ignored_devices().await?.is_empty());
@@ -283,7 +290,7 @@ async fn typed_device_ignore_blocks_actual_attempts_persists_and_preserves_confi
     assert_eq!(serde_json::to_value(&remaining[0])?, other);
     assert!(matches!(
         b.client().devices().unignore(&a_id).await,
-        Err(Error::DeviceNotIgnored)
+        Err(Error::DeviceNotIgnored { .. })
     ));
     assert!(matches!(
         b.client().devices().get(&a_id).await,
@@ -299,14 +306,15 @@ async fn typed_device_ignore_blocks_actual_attempts_persists_and_preserves_confi
     drained(&proxy).await?;
     let (exit, mode) = match b
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)
     {
         Ok(exit) => (exit, "normal"),
         Err(Error::Timeout { .. }) => (
-            b.force_stop(Duration::from_secs(10)).await?,
+            b.force_stop(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap())
+                .await?,
             "explicit_force_after_normal_deadline",
         ),
         Err(error) => return Err(error.into()),
@@ -367,7 +375,7 @@ async fn connection(client: &Client, peer: &DeviceId, expected: bool) -> TestRes
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let response = client
-                .raw_request(&RawRequest::new(
+                .raw_request(RawRequest::new(
                     RawMethod::Get,
                     ["rest", "system", "connections"],
                     RequestEffect::ReadOnly,
@@ -468,7 +476,7 @@ async fn actual_folder_offer_dismiss_ignore_unignore_and_explicit_read_only_acce
     assert!(b.client().folders().pending_folders(None).await?.is_empty());
     assert!(matches!(
         b.client().devices().dismiss_pending(&a_id).await,
-        Err(Error::PendingOfferNotFound)
+        Err(Error::PendingOfferNotFound { .. })
     ));
     let a_addr = listener(a.client()).await?;
     let b_addr = listener(b.client()).await?;
@@ -508,9 +516,14 @@ async fn actual_folder_offer_dismiss_ignore_unignore_and_explicit_read_only_acce
             .client()
             .folders()
             .join(
-                &JoinFolderOptions::new(prepared, TargetPath::local(path.clone()))
-                    .label(label)
-                    .paused(true),
+                &JoinFolderOptions::new(
+                    prepared,
+                    TargetPath::local(
+                        verysync_sidecar::LocalAbsolutePath::parse(path.clone()).unwrap(),
+                    ),
+                )
+                .label(label)
+                .paused(true),
             )
             .await?
             .configuration;
@@ -562,7 +575,7 @@ async fn actual_folder_offer_dismiss_ignore_unignore_and_explicit_read_only_acce
     );
     assert!(matches!(
         b.client().folders().dismiss_offer(first, &a_id).await,
-        Err(Error::PendingOfferNotFound)
+        Err(Error::PendingOfferNotFound { .. })
     ));
     offer(b.client(), second, &a_id, true).await?;
     assert!(!received.exists() && b.client().folders().list().await?.is_empty());
@@ -629,7 +642,7 @@ async fn actual_folder_offer_dismiss_ignore_unignore_and_explicit_read_only_acce
     assert!(!unignored.is_ignored);
     assert!(matches!(
         b.client().folders().unignore(first, &a_id).await,
-        Err(Error::FolderNotIgnored)
+        Err(Error::FolderNotIgnored { .. })
     ));
     reconnect(a.client(), b.client(), &a_id, &b_id).await?;
     let announced = offer(b.client(), first, &a_id, true).await;
@@ -655,7 +668,15 @@ async fn actual_folder_offer_dismiss_ignore_unignore_and_explicit_read_only_acce
     let joined = b
         .client()
         .folders()
-        .join(&JoinFolderOptions::new(prepared, TargetPath::local(received.clone())).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                prepared,
+                TargetPath::local(
+                    verysync_sidecar::LocalAbsolutePath::parse(received.clone()).unwrap(),
+                ),
+            )
+            .paused(true),
+        )
         .await?;
     assert!(
         joined.submitted_key_matches
@@ -664,7 +685,11 @@ async fn actual_folder_offer_dismiss_ignore_unignore_and_explicit_read_only_acce
     );
     assert_eq!(joined.permission, SharePermission::ReadOnly);
     use verysync_sidecar::{folders::FolderPeerChange, OperationCompletion, OperationOptions};
-    let limit = || OperationOptions::new(Duration::from_secs(10));
+    let limit = || {
+        OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
+        )
+    };
     let shares = b
         .client()
         .folders()
@@ -748,7 +773,7 @@ async fn actual_folder_offer_dismiss_ignore_unignore_and_explicit_read_only_acce
             .folders()
             .unshare_from(&joined.configuration.id, &b_id)
             .await,
-        Err(Error::LocalDeviceProtected)
+        Err(Error::LocalDeviceProtected { .. })
     ));
     eprintln!("private invitation stage: actual normal process-tree exits");
     for instance in [&mut b, &mut a] {

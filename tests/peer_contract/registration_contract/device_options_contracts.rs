@@ -76,7 +76,9 @@ async fn device_workflow_separates_configuration_from_live_connection() -> TestR
                 &DeviceId::parse(&remote)?,
                 true,
                 Some(false),
-                OperationOptions::new(Duration::from_secs(3)),
+                OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(3)).unwrap(),
+                ),
             )
             .await?;
         assert_eq!(report.outcome, outcome, "{name}: {report:?}");
@@ -138,12 +140,14 @@ async fn advanced_device_defaults_preserve_absence_and_submit_only_selected_fiel
             .introducer(true)
             .certificate_name(KEY)
             .introduced_by(Some(DeviceId::parse(ID)?)),
-    )?;
+    );
     let receipt = client
         .admin()
         .change_preferences(
             verysync_sidecar::admin::PreferenceChange::DeviceDefaults(&patch),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30)).unwrap(),
+            ),
         )
         .await?;
     assert!(matches!(receipt.original, Ok(Some(_))));
@@ -201,7 +205,7 @@ async fn advanced_device_partial_mismatch_remains_false_and_unknown_source_stays
                 DeviceAdvancedPatch::default()
                     .num_connections(2)
                     .auto_accept_folders(true),
-            )?,
+            ),
         )
         .await?;
     assert!(!receipt.requested_fields_match);
@@ -233,6 +237,7 @@ async fn invalid_advanced_device_inputs_fail_before_requests() -> TestResult {
     ] {
         assert!(DevicePatch::default()
             .advanced_configuration(patch)
+            .validate()
             .is_err());
     }
     assert!(matches!(
@@ -240,10 +245,13 @@ async fn invalid_advanced_device_inputs_fail_before_requests() -> TestResult {
             .admin()
             .change_preferences(
                 verysync_sidecar::admin::PreferenceChange::DeviceDefaults(&DevicePatch::default()),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30))
+                verysync_sidecar::OperationOptions::new(
+                    verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(30))
+                        .unwrap()
+                )
             )
             .await,
-        Err(Error::InvalidConfiguration { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert_eq!(server.finish().await?.len(), 2);
     Ok(())
@@ -298,7 +306,7 @@ async fn malformed_selected_device_readback_is_unknown_for_create_update_and_def
         let server = ScriptedServer::start(replies).await?;
         let client = Client::connect(server.options()?).await?;
         let patch = DevicePatch::default()
-            .advanced_configuration(DeviceAdvancedPatch::default().num_connections(2))?;
+            .advanced_configuration(DeviceAdvancedPatch::default().num_connections(2));
         let error = match operation {
             "create" => client
                 .devices()
@@ -319,7 +327,12 @@ async fn malformed_selected_device_readback_is_unknown_for_create_update_and_def
                     .admin()
                     .change_preferences(
                         verysync_sidecar::admin::PreferenceChange::DeviceDefaults(&patch),
-                        verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                        verysync_sidecar::OperationOptions::new(
+                            verysync_sidecar::NonZeroTimeout::new(std::time::Duration::from_secs(
+                                30,
+                            ))
+                            .unwrap(),
+                        ),
                     )
                     .await?;
                 assert!(matches!(report.original, Ok(Some(_))));

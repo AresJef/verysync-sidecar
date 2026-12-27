@@ -268,11 +268,18 @@ mod unix {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let options = ConnectOptions::new(
-                ManagementEndpoint::unix_socket(fixture.state_dir().join("gui.sock"))?,
+                ManagementEndpoint::unix_socket(
+                    verysync_sidecar::LocalAbsolutePath::parse(
+                        fixture.state_dir().join("gui.sock"),
+                    )
+                    .unwrap(),
+                )?,
                 ApiKey::new(fixture.api_key())?,
             )
             .expected_device_id(DeviceId::parse(fixture.device_id())?)
-            .request_timeout(Duration::from_millis(500))?;
+            .request_timeout(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_millis(500)).unwrap(),
+            );
             match Client::connect(options).await {
                 Ok(client) => return Ok(client),
                 Err(error) => {
@@ -289,12 +296,19 @@ mod unix {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let options = ConnectOptions::new(
-                ManagementEndpoint::unix_socket(fixture.state_dir().join("gui.sock"))?,
+                ManagementEndpoint::unix_socket(
+                    verysync_sidecar::LocalAbsolutePath::parse(
+                        fixture.state_dir().join("gui.sock"),
+                    )
+                    .unwrap(),
+                )?,
                 ApiKey::new("synthetic-wrong-probe-key")?,
             )
-            .request_timeout(Duration::from_millis(500))?;
+            .request_timeout(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_millis(500)).unwrap(),
+            );
             match Client::connect(options).await {
-                Err(verysync_sidecar::Error::AccessDenied { response })
+                Err(verysync_sidecar::Error::AccessDenied { response, .. })
                     if response.status() == 403 =>
                 {
                     return Ok(())

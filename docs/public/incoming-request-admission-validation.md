@@ -5,7 +5,7 @@ under the tested conditions. This test observes actual admitted work and file
 delivery under load. The controlled loopback case requires no live tracker
 registration or Tier 2 probe. A settings reply only shows the stored limit.
 
-`GeneralOptionsPatch::max_concurrent_incoming_request_kib()` selects the native
+`GeneralOptionsPatch::max_concurrent_incoming_request_kib` selects the native
 incoming request byte budget. The typed options update and full configuration
 replacement APIs preserve the signed native setting. A successful write or
 readback alone does not demonstrate its runtime effect.

@@ -155,17 +155,13 @@ async fn directory_helpers_refuse_foreign_path_syntax_and_changed_identity_befor
     let wrong = TargetPath::remote(PathStyle::Windows, r"C:\synthetic")?;
     assert!(matches!(
         client.admin().target_directories(&wrong).await,
-        Err(Error::InvalidPath { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert!(matches!(
         client.admin().create_target_directory(&wrong).await,
-        Err(Error::InvalidPath { .. })
+        Err(Error::InvalidInput { .. })
     ));
-    assert!(client
-        .admin()
-        .create_target_directory(&TargetPath::local(""))
-        .await
-        .is_err());
+    assert!(TargetPath::remote(PathStyle::Unix, "").is_err());
     let path = TargetPath::remote(PathStyle::Unix, "/synthetic")?;
     assert!(matches!(
         client.admin().create_target_directory(&path).await,
@@ -230,13 +226,16 @@ async fn native_path_browse_guards_style_and_backend_before_io_and_rejects_bad_r
     let server = ScriptedServer::start(vec![linux_version(), identity()]).await?;
     let client = Client::connect(server.options()?).await?;
     for backend in [String::new(), "bad\nselector".into(), "x".repeat(129)] {
-        assert!(matches!(
-            client
-                .admin()
-                .browse_target_paths(&TargetPathBrowseOptions::default().filesystem(backend))
-                .await,
-            Err(Error::InvalidConfiguration { .. })
-        ));
+        let oversized = backend.len() > 128;
+        assert!(match client
+            .admin()
+            .browse_target_paths(&TargetPathBrowseOptions::default().filesystem(backend))
+            .await
+        {
+            Err(Error::InvalidInput { .. }) => !oversized,
+            Err(Error::LimitExceeded { limit: 128, .. }) => oversized,
+            _ => false,
+        });
     }
     assert!(matches!(
         client
@@ -246,7 +245,7 @@ async fn native_path_browse_guards_style_and_backend_before_io_and_rejects_bad_r
                     .current(TargetPath::remote(PathStyle::Windows, "C:\\prefix")?)
             )
             .await,
-        Err(Error::InvalidPath { .. })
+        Err(Error::InvalidInput { .. })
     ));
     assert_eq!(server.finish().await?.len(), 2);
     for response in [

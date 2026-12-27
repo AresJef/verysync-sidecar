@@ -33,7 +33,7 @@ maps; the raw request API is available for caller-verified advanced operations.
 ```no_run
 # async fn example(client: &verysync_sidecar::Client, selected_relay: &str) -> verysync_sidecar::Result<()> {
 use verysync_sidecar::network::RelayProbeResult;
-let result = client.network().probe_relay(selected_relay).await?;
+let result = client.network().probe_relay(&verysync_sidecar::network::RelayUrl::parse(selected_relay)?).await?;
 match result.result {
     RelayProbeResult::Success => { /* Inspect result.error as well. */ }
     RelayProbeResult::Failed => { /* The engine reported a failed probe. */ }

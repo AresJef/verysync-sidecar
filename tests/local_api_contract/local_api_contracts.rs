@@ -54,7 +54,7 @@ async fn local_api_disabled_response_is_not_license_denial_or_activation() -> Te
     let error = LocalApiClient::connect(options(&server)?)
         .await
         .unwrap_err();
-    assert!(matches!(error, Error::Http { response } if response.status() == 404));
+    assert!(matches!(error, Error::Http { response, .. } if response.status() == 404));
     let requests = server.finish().await?;
     assert_eq!(requests.len(), 1);
     no_ambient_auth(&requests);
@@ -70,13 +70,13 @@ async fn local_api_raw_stays_under_prefix_encodes_components_and_preserves_nativ
     let server = ScriptedServer::start(vec![version("v2.33.2"), identity(), native]).await?;
     let client = LocalApiClient::connect(options(&server)?).await?;
     let response = client
-        .raw(
+        .raw_request(
             RawRequest::new(
                 RawMethod::Get,
                 ["folders", "a/b%20"],
                 RequestEffect::ReadOnly,
             )?
-            .query("path", "a &b"),
+            .query("path", "a &b")?,
         )
         .await?;
     assert_eq!(response.status(), 403);
@@ -103,7 +103,7 @@ async fn local_api_changed_identity_prevents_raw_mutation() -> TestResult {
     let client = LocalApiClient::connect(options(&server)?).await?;
     assert!(matches!(
         client
-            .raw(RawRequest::new(
+            .raw_request(RawRequest::new(
                 RawMethod::Post,
                 ["system", "shutdown"],
                 RequestEffect::MayModify
@@ -149,16 +149,21 @@ async fn local_api_response_limit_and_timeout_do_not_retry() -> TestResult {
     )])
     .await?;
     assert!(matches!(
-        LocalApiClient::connect(options(&server)?.response_limit(128)?).await,
-        Err(Error::ResponseTooLarge { .. })
+        LocalApiClient::connect(
+            options(&server)?.response_limit(verysync_sidecar::ResponseLimit::new(128).unwrap())
+        )
+        .await,
+        Err(Error::LimitExceeded { .. })
     ));
     assert_eq!(server.finish().await?.len(), 1);
     let mut slow = version("v2.33.2");
     slow.delay = Duration::from_millis(250);
     let server = ScriptedServer::start(vec![slow]).await?;
     assert!(matches!(
-        LocalApiClient::connect(options(&server)?.request_timeout(Duration::from_millis(50))?)
-            .await,
+        LocalApiClient::connect(options(&server)?.request_timeout(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_millis(50)).unwrap()
+        ))
+        .await,
         Err(Error::Timeout { .. })
     ));
     assert_eq!(server.finish().await?.len(), 1);
@@ -167,20 +172,17 @@ async fn local_api_response_limit_and_timeout_do_not_retry() -> TestResult {
 
 #[test]
 fn local_api_options_reject_unbounded_limits_and_unix_transport() -> TestResult {
-    let endpoint = ManagementEndpoint::http("http://127.0.0.1:12345/")?;
-    assert!(LocalApiConnectOptions::new(endpoint.clone())?
-        .request_timeout(Duration::ZERO)
-        .is_err());
-    assert!(LocalApiConnectOptions::new(endpoint)?
-        .response_limit(0)
-        .is_err());
+    let _endpoint = ManagementEndpoint::http("http://127.0.0.1:12345/")?;
+    assert!(verysync_sidecar::NonZeroTimeout::new(Duration::ZERO).is_err());
+    assert!(verysync_sidecar::ResponseLimit::new(0).is_err());
     #[cfg(unix)]
-    assert!(
-        LocalApiConnectOptions::new(ManagementEndpoint::unix_socket(std::path::Path::new(
+    assert!(LocalApiConnectOptions::new(ManagementEndpoint::unix_socket(
+        verysync_sidecar::LocalAbsolutePath::parse(std::path::Path::new(
             "/private/tmp/synthetic-local-api.sock"
-        ))?)
-        .is_err()
-    );
+        ))
+        .unwrap()
+    )?)
+    .is_err());
     Ok(())
 }
 
@@ -218,7 +220,7 @@ async fn local_api_typed_folder_projection_does_not_invent_a_gui_label_or_expose
 #[tokio::test]
 async fn local_api_typed_license_envelopes_are_distinct_from_raw_and_http_denials() -> TestResult {
     use verysync_sidecar::{
-        folders::SelectiveAction, folders::SelectiveScope, sync::ListPage, FolderId,
+        folders::FolderScope, folders::SelectiveAction, sync::ListPage, FolderId,
     };
     for operation in 0..3 {
         let replies = vec![
@@ -234,7 +236,7 @@ async fn local_api_typed_license_envelopes_are_distinct_from_raw_and_http_denial
         let id = FolderId::parse("local-folder")?;
         let error = match operation {
             0 => client
-                .browse_folder(&id, &SelectiveScope::FolderRoot)
+                .browse_folder(&id, &FolderScope::Root)
                 .await
                 .unwrap_err(),
             1 => client
@@ -242,11 +244,7 @@ async fn local_api_typed_license_envelopes_are_distinct_from_raw_and_http_denial
                 .await
                 .unwrap_err(),
             _ => client
-                .request_selection(
-                    &id,
-                    &SelectiveScope::FolderRoot,
-                    SelectiveAction::RemoveFromAll,
-                )
+                .request_selection(&id, &FolderScope::Root, SelectiveAction::RemoveFromAll)
                 .await
                 .unwrap_err(),
         };
@@ -267,7 +265,7 @@ async fn local_api_typed_license_envelopes_are_distinct_from_raw_and_http_denial
 #[tokio::test]
 async fn local_api_scan_uses_encoded_target_subpath_and_requires_native_scanning_marker(
 ) -> TestResult {
-    use verysync_sidecar::{folders::SelectiveScope, FolderId, PathStyle, TargetPath};
+    use verysync_sidecar::{folders::FolderScope, FolderId};
     for valid in [true, false] {
         let acknowledgement = if valid {
             serde_json::json!({"ok":"scanning"})
@@ -284,7 +282,9 @@ async fn local_api_scan_uses_encoded_target_subpath_and_requires_native_scanning
         ])
         .await?;
         let client = LocalApiClient::connect(options(&server)?).await?;
-        let scope = SelectiveScope::Path(TargetPath::remote(PathStyle::Unix, "nested/a b%file")?);
+        let scope = FolderScope::Subpath(
+            verysync_sidecar::RelativeSubpath::parse("nested/a b%file").unwrap(),
+        );
         let result = client
             .request_scan(&FolderId::parse("local-folder")?, &scope)
             .await;
@@ -303,7 +303,7 @@ async fn local_api_scan_uses_encoded_target_subpath_and_requires_native_scanning
 
 #[tokio::test]
 async fn local_api_paused_or_invalid_scope_never_submits_a_scan() -> TestResult {
-    use verysync_sidecar::{folders::SelectiveScope, FolderId, PathStyle, TargetPath};
+    use verysync_sidecar::{folders::FolderScope, FolderId};
     let server = ScriptedServer::start(vec![
         local_version(),
         identity(),
@@ -314,14 +314,13 @@ async fn local_api_paused_or_invalid_scope_never_submits_a_scan() -> TestResult 
     let client = LocalApiClient::connect(options(&server)?).await?;
     let id = FolderId::parse("local-folder")?;
     let error = client
-        .request_scan(&id, &SelectiveScope::FolderRoot)
+        .request_scan(&id, &FolderScope::Root)
         .await
         .unwrap_err();
-    assert!(matches!(error, Error::ScanNotIdle));
-    let invalid = SelectiveScope::Path(TargetPath::remote(PathStyle::Unix, "../outside")?);
+    assert!(matches!(error, Error::ScanNotIdle { .. }));
     assert!(matches!(
-        client.request_scan(&id, &invalid).await,
-        Err(Error::InvalidPath { .. })
+        verysync_sidecar::RelativeSubpath::parse("../outside"),
+        Err(Error::InvalidInput { .. })
     ));
     let requests = server.finish().await?;
     assert_eq!(requests.len(), 4);
@@ -406,7 +405,7 @@ async fn local_api_plain_http_denial_and_future_envelopes_do_not_invent_entitlem
 async fn local_api_scan_and_selection_wait_for_the_shared_write_before_preflight() -> TestResult {
     use std::future::{poll_fn, Future};
     use std::task::Poll;
-    use verysync_sidecar::{folders::SelectiveAction, folders::SelectiveScope, FolderId};
+    use verysync_sidecar::{folders::FolderScope, folders::SelectiveAction, FolderId};
 
     for selection in [false, true] {
         let (body_started, start) = tokio::sync::oneshot::channel();
@@ -447,21 +446,18 @@ async fn local_api_scan_and_selection_wait_for_the_shared_write_before_preflight
             } else {
                 request.json_body(&serde_json::json!({"paused":true}))?
             };
-            changing.raw(request).await
+            changing.raw_request(request).await
         });
         start.await?;
         let id = FolderId::parse("local-folder")?;
         let mut followup = std::pin::pin!(async {
             if selection {
                 client
-                    .request_selection(&id, &SelectiveScope::FolderRoot, SelectiveAction::Select)
+                    .request_selection(&id, &FolderScope::Root, SelectiveAction::Select)
                     .await
                     .map(drop)
             } else {
-                client
-                    .request_scan(&id, &SelectiveScope::FolderRoot)
-                    .await
-                    .map(drop)
+                client.request_scan(&id, &FolderScope::Root).await.map(drop)
             }
         });
         assert!(poll_fn(|cx| Poll::Ready(followup.as_mut().poll(cx).is_pending())).await);
@@ -473,7 +469,7 @@ async fn local_api_scan_and_selection_wait_for_the_shared_write_before_preflight
         if selection {
             assert!(matches!(error, Error::FolderNotFound { .. }));
         } else {
-            assert!(matches!(error, Error::ScanNotIdle));
+            assert!(matches!(error, Error::ScanNotIdle { .. }));
         }
         let requests = server.finish().await?;
         assert_eq!(requests.len(), 6);
@@ -495,7 +491,7 @@ async fn local_api_scan_and_selection_wait_for_the_shared_write_before_preflight
     let selected = client
         .request_selection(
             &FolderId::parse("local-folder")?,
-            &SelectiveScope::FolderRoot,
+            &FolderScope::Root,
             SelectiveAction::Select,
         )
         .await?;
@@ -510,5 +506,88 @@ async fn local_api_scan_and_selection_wait_for_the_shared_write_before_preflight
         1
     );
     println!("Local-API clone ordering evidence: paused scan and removed selection sent zero POSTs; eligible selection sent one.");
+    Ok(())
+}
+
+#[tokio::test]
+async fn raw_modification_losing_its_reply_is_uncertain_and_never_replayed() -> TestResult {
+    let server = ScriptedServer::start(vec![
+        version("v2.33.2"),
+        identity(),
+        identity(),
+        Reply::status(0),
+    ])
+    .await?;
+    let client = LocalApiClient::connect(options(&server)?).await?;
+    let request = RawRequest::new(RawMethod::Post, ["fixture"], RequestEffect::MayModify)?;
+    let error = client.raw_request(request).await.unwrap_err();
+    assert!(error.is_outcome_unknown());
+    assert!(matches!(error.operation_cause(), Error::Transport { .. }));
+    assert!(!error.is_transient_read_error());
+    let requests = server.finish().await?;
+    assert_eq!(requests.len(), 4);
+    assert!(requests[3].starts_with("POST /prefix/rest/localapi/fixture "));
+    assert_eq!(
+        requests.iter().filter(|r| r.starts_with("POST ")).count(),
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn typed_controls_bound_refusals_while_raw_preserves_headers_and_body() -> TestResult {
+    let refusal = |size| Reply {
+        body: vec![b'x'; size],
+        headers: "X-Private: first\r\nX-Private: second\r\n".into(),
+        ..Reply::status(403)
+    };
+    let server = ScriptedServer::start(vec![
+        linux_version(),
+        identity(),
+        identity(),
+        refusal(4096),
+        identity(),
+        refusal(4097),
+        identity(),
+        refusal(8192),
+    ])
+    .await?;
+    let client = LocalApiClient::connect(
+        options(&server)?.response_limit(verysync_sidecar::ResponseLimit::new(4096)?),
+    )
+    .await?;
+    for size in [4096, 4097, 8192] {
+        let error = client.devices().await.unwrap_err();
+        let response = error.response().ok_or("missing refusal")?;
+        assert_eq!(response.status(), 403);
+        assert_eq!(response.original_len(), Some(size));
+        assert_eq!(response.body_bytes(), &[b'x'; 4096]);
+        assert_eq!(response.is_body_complete(), size == 4096);
+        assert_eq!(response.is_truncated(), size > 4096);
+    }
+    let requests = server.finish().await?;
+    assert_eq!(requests.len(), 8);
+    for [status, devices] in requests[2..].as_chunks::<2>().0 {
+        assert!(status.starts_with("GET /prefix/rest/localapi/system/status "));
+        assert!(devices.starts_with("GET /prefix/rest/localapi/config/devices "));
+    }
+
+    let server = ScriptedServer::start(vec![linux_version(), identity(), refusal(8192)]).await?;
+    let client = LocalApiClient::connect(options(&server)?).await?;
+    let raw = client
+        .raw_request(RawRequest::new(
+            RawMethod::Get,
+            ["config", "devices"],
+            RequestEffect::ReadOnly,
+        )?)
+        .await?;
+    assert_eq!(raw.status(), 403);
+    assert_eq!(raw.body_bytes(), &[b'x'; 8192]);
+    let values: Vec<_> = raw
+        .headers()
+        .filter_map(|(name, value)| (name == "x-private").then_some(value))
+        .collect();
+    assert_eq!(values, [b"first".as_slice(), b"second".as_slice()]);
+    assert_eq!(server.finish().await?.len(), 3);
     Ok(())
 }

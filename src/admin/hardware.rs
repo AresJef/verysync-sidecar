@@ -274,13 +274,27 @@ impl NativeBlockPartition {
     /// Interpret nonempty mount text with the connected target's path syntax.
     /// This does not establish a live mount, expand placeholders, or access files.
     /// Values deserialized outside a Client lack target context and return an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the mount point cannot be represented in the selected target
+    /// syntax.
     pub fn mount_point(&self) -> crate::Result<Option<crate::TargetPath>> {
         if self.native_mount_point.is_empty() {
             return Ok(None);
         }
-        let style = self.path_style.ok_or(crate::Error::InvalidConfiguration {
+        let style = self.path_style.ok_or(crate::Error::InvalidInput {
             reason: "native partition lacks target path context",
+            issue: crate::InputIssue::Format,
+            context: crate::error::context!("NativeBlockPartition::mount_point", Validate),
         })?;
-        crate::TargetPath::remote(style, self.native_mount_point.clone()).map(Some)
+        crate::TargetPath::remote(style, self.native_mount_point.clone())
+            .map_err(|error| {
+                crate::core::validation_at(
+                    error,
+                    crate::error::context!("NativeBlockPartition::mount_point", Validate),
+                )
+            })
+            .map(Some)
     }
 }

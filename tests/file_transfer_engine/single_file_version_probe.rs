@@ -22,7 +22,7 @@ async fn native_version_binding_for_single_file_resume() -> TestResult {
         let path = profile.join(name);
         fs::write(&path, first)?;
         let mtime = fs::metadata(&path)?.modified()?;
-        let resource = volume.clone().child(name)?;
+        let resource = volume.clone().child(&verysync_sidecar::files::PathSegment::parse(name).unwrap())?;
         let first_sum = core
             .client()
             .files().resource_checksum(&resource, ResourceChecksum::Sha256)
@@ -33,8 +33,8 @@ async fn native_version_binding_for_single_file_resume() -> TestResult {
         }
         route.push(name);
         let read = RawRequest::new(RawMethod::Get, route, RequestEffect::ReadOnly)?
-            .query("algo", "none");
-        let original = core.client().raw_request(&read).await?;
+            .query("algo", "none")?;
+        let original = core.client().raw_request(read.clone()).await?;
         let exact_original = original.status() == 200 && original.body_bytes() == first;
         let original_etag = header(&original, "etag");
         let original_modified = header(&original, "last-modified");
@@ -51,15 +51,15 @@ async fn native_version_binding_for_single_file_resume() -> TestResult {
             .client()
             .files().resource_checksum(&resource, ResourceChecksum::Sha256)
             .await?;
-        let changed = core.client().raw_request(&read).await?;
+        let changed = core.client().raw_request(read.clone()).await?;
         let wrong_validator = read
             .clone()
             .header("Range", "bytes=4-8")?
             .header("If-Range", "\"synthetic-never-matches\"")?;
-        let wrong_range = core.client().raw_request(&wrong_validator).await?;
+        let wrong_range = core.client().raw_request(wrong_validator).await?;
         let old_validator = if let Some(value) = original_etag.as_deref().or(original_modified.as_deref()) {
             let request = read.header("Range", "bytes=4-8")?.header("If-Range", value)?;
-            let result = core.client().raw_request(&request).await?;
+            let result = core.client().raw_request(request.clone()).await?;
             Some(json!({"status":result.status(), "range":header(&result,"content-range"),
                         "changed_suffix":result.body_bytes()==&second[4..=8], "whole_changed":result.body_bytes()==second}))
         } else {
@@ -127,7 +127,9 @@ async fn native_resume_qualification_large_source_exposes_stable_digest_with_bou
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
-        let resource = base.child("synthetic-resume-large.bin")?;
+        let resource = base.child(
+            &verysync_sidecar::files::PathSegment::parse("synthetic-resume-large.bin").unwrap(),
+        )?;
         let metadata = core.client().files().resource_info(&resource).await?;
         assert!(!metadata.is_dir && metadata.size == total);
         let mut checksum_us = Vec::new();
@@ -148,12 +150,12 @@ async fn native_resume_qualification_large_source_exposes_stable_digest_with_bou
             .files()
             .download_resource(
                 &resource,
-                &destination,
+                &verysync_sidecar::LocalAbsolutePath::parse(&destination).unwrap(),
                 None,
-                &verysync_sidecar::files::ResourceTransferOptions {
-                    max_bytes: total,
-                    deadline: Duration::from_secs(25),
-                },
+                &verysync_sidecar::files::ResourceTransferOptions::new(
+                    verysync_sidecar::ByteLimit::new(total).unwrap(),
+                    verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(25)).unwrap(),
+                ),
             )
             .await?;
         let transfer_us = start.elapsed().as_micros();

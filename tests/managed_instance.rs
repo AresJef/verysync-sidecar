@@ -24,7 +24,10 @@ fn source() -> TestResult<LocalProgram> {
         std::env::var_os("VERYSYNC_TEST_BINARY")
             .ok_or("explicit private test binary is required")?,
     );
-    Ok(LocalProgram::new(path)?.expected_sha256(expected_sha256()?))
+    Ok(
+        LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(path)?)
+            .expected_sha256(expected_sha256()?),
+    )
 }
 
 fn expected_sha256() -> TestResult<[u8; 32]> {
@@ -35,13 +38,20 @@ fn expected_sha256() -> TestResult<[u8; 32]> {
 
 fn options(program: LocalProgram, path: &std::path::Path) -> TestResult<ManagedOptions> {
     #[cfg(unix)]
-    let endpoint = ManagementEndpoint::unix_socket(path.join("gui.sock"))?;
+    let endpoint = ManagementEndpoint::unix_socket(
+        verysync_sidecar::LocalAbsolutePath::parse(path.join("gui.sock")).unwrap(),
+    )?;
     #[cfg(windows)]
     let endpoint = {
         let listener = crate::test_net::bind_loopback_excluding_default()?;
         ManagementEndpoint::http(&format!("http://{}", listener.local_addr()?))?
     };
-    Ok(ManagedOptions::new(program, path, endpoint)?.startup_timeout(Duration::from_secs(25))?)
+    Ok(ManagedOptions::new(
+        program,
+        verysync_sidecar::LocalAbsolutePath::parse(path).unwrap(),
+        crate::test_net::managed_bind_target(path, &endpoint)?,
+    )?
+    .startup_timeout(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(25)).unwrap()))
 }
 
 async fn start_checked(settings: ManagedOptions) -> verysync_sidecar::Result<ManagedInstance> {
@@ -94,7 +104,7 @@ async fn stop_via_explicit_management(instance: &mut ManagedInstance) -> TestRes
         ["rest", "system", "shutdown"],
         RequestEffect::MayModify,
     )?;
-    let response = instance.client().raw_request(&request).await?;
+    let response = instance.client().raw_request(request).await?;
     assert!((200..300).contains(&response.status()));
     let exit = tokio::time::timeout(Duration::from_secs(12), instance.wait_for_exit()).await??;
     assert_eq!(exit.code, Some(0));
@@ -143,7 +153,9 @@ async fn start_authenticate_reuse_identity_and_reject_state_conflict() -> TestRe
         .create(
             &verysync_sidecar::folders::CreateFolderOptions::new(
                 folder_id.clone(),
-                verysync_sidecar::TargetPath::local(&sample),
+                verysync_sidecar::TargetPath::local(
+                    verysync_sidecar::LocalAbsolutePath::parse(&sample).unwrap(),
+                ),
             )
             .paused(true),
         )
@@ -153,7 +165,7 @@ async fn start_authenticate_reuse_identity_and_reject_state_conflict() -> TestRe
     let original_config: serde_json::Value = serde_json::from_slice(
         instance
             .client()
-            .raw_request(&config_request)
+            .raw_request(config_request.clone())
             .await?
             .body_bytes(),
     )?;
@@ -212,7 +224,7 @@ async fn start_authenticate_reuse_identity_and_reject_state_conflict() -> TestRe
     let reused_config: serde_json::Value = serde_json::from_slice(
         second
             .client()
-            .raw_request(&config_request)
+            .raw_request(config_request.clone())
             .await?
             .body_bytes(),
     )?;
@@ -243,7 +255,7 @@ async fn start_wrong_executable_checksum_never_generates_identity() -> TestResul
         ManagedInstance::start(options(binary, &path)?)
             .await
             .map_err(verysync_sidecar::Error::from),
-        Err(Error::ProgramRejected { .. })
+        Err(Error::InvalidArtifact { .. })
     ));
     assert!(!path.join("key.pem").exists());
     assert!(!path.join("cert.pem").exists());
@@ -269,7 +281,7 @@ async fn start_refuses_existing_application_state_without_rewriting_files() -> T
         .map_err(verysync_sidecar::Error::from);
     assert!(matches!(
         result,
-        Err(Error::UnmanagedState | Error::LocalIo { .. })
+        Err(Error::UnmanagedState { .. } | Error::LocalIo { .. })
     ));
     assert_eq!(Sha256::digest(std::fs::read(&canary)?), before);
     assert!(!path.join(".verysync-sidecar-state").exists());
@@ -305,7 +317,7 @@ async fn shutdown_confirms_exit_keeps_files_and_another_instance() -> TestResult
     let identity = first.client().instance().device_id.clone();
     let exit = match first
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)
@@ -326,7 +338,7 @@ async fn shutdown_confirms_exit_keeps_files_and_another_instance() -> TestResult
     other.client().system_status().await?;
     let already = first
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(1),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(1)).unwrap(),
         ))
         .await?
         .original?;
@@ -335,7 +347,7 @@ async fn shutdown_confirms_exit_keeps_files_and_another_instance() -> TestResult
     assert_eq!(reused.client().instance().device_id, identity);
     if let Err(error) = reused
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)
@@ -344,7 +356,10 @@ async fn shutdown_confirms_exit_keeps_files_and_another_instance() -> TestResult
         return Err(error.into());
     }
     let other_pid = other.process_id();
-    let forced = match other.force_stop(Duration::from_secs(10)).await {
+    let forced = match other
+        .force_stop(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap())
+        .await
+    {
         Ok(exit) => exit,
         Err(error) => {
             print_owned_group(other_pid);
@@ -365,7 +380,7 @@ async fn shutdown_timeout_retains_owner_until_the_real_root_resumes() -> TestRes
     let start = std::time::Instant::now();
     let result = instance
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_millis(300),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_millis(300)).unwrap(),
         ))
         .await
         .and_then(|report| report.original);
@@ -401,7 +416,7 @@ async fn shutdown_management_failure_does_not_force_the_owned_instance() -> Test
         ["rest", "config", "gui"],
         RequestEffect::ReadOnly,
     )?;
-    let response = instance.client().raw_request(&query).await?;
+    let response = instance.client().raw_request(query).await?;
     assert!((200..300).contains(&response.status()));
     let mut gui: serde_json::Value = serde_json::from_slice(response.body_bytes())?;
     assert_eq!(gui["enabled"], true);
@@ -415,7 +430,7 @@ async fn shutdown_management_failure_does_not_force_the_owned_instance() -> Test
         RequestEffect::MayModify,
     )?
     .json_body(&gui)?;
-    let setup_response = match instance.client().raw_request(&patch).await {
+    let setup_response = match instance.client().raw_request(patch).await {
         Ok(response) => {
             assert!((200..300).contains(&response.status()));
             "acknowledged"
@@ -458,7 +473,7 @@ async fn shutdown_management_failure_does_not_force_the_owned_instance() -> Test
     }
     let result = instance
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(2),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(2)).unwrap(),
         ))
         .await
         .and_then(|report| report.original);
@@ -480,10 +495,12 @@ async fn shutdown_management_failure_does_not_force_the_owned_instance() -> Test
             .map_err(verysync_sidecar::Error::from),
         Err(Error::ManagedStateInUse { .. })
     ));
-    assert!(instance.force_stop(Duration::ZERO).await.is_err());
+    assert!(verysync_sidecar::NonZeroTimeout::new(Duration::ZERO).is_err());
     assert!(paused.is_paused()?);
     drop(paused);
-    let exit = instance.force_stop(Duration::from_secs(10)).await?;
+    let exit = instance
+        .force_stop(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap())
+        .await?;
     assert!(exit.forced && exit.tree_stopped);
     println!("public managed shutdown failure evidence: {{\"actual_management_credential_changed\":true,\"setup_configuration_independently_persisted\":true,\"setup_response_kind\":\"{setup_response}\",\"typed_failure_kind\":\"{failure_kind}\",\"retained_root_still_alive\":true,\"state_still_exclusive\":true,\"invalid_deadline_did_not_stop\":true,\"force_requires_explicit_call\":true}}");
     Ok(())
@@ -557,7 +574,9 @@ async fn restart_preserves_identity_folders_settings_and_samples() -> TestResult
         .create(
             &verysync_sidecar::folders::CreateFolderOptions::new(
                 folder_id.clone(),
-                verysync_sidecar::TargetPath::local(&sample),
+                verysync_sidecar::TargetPath::local(
+                    verysync_sidecar::LocalAbsolutePath::parse(&sample).unwrap(),
+                ),
             )
             .paused(true),
         )
@@ -566,23 +585,19 @@ async fn restart_preserves_identity_folders_settings_and_samples() -> TestResult
     let before: serde_json::Value = serde_json::from_slice(
         instance
             .client()
-            .raw_request(&read_config)
+            .raw_request(read_config.clone())
             .await?
             .body_bytes(),
     )?;
-    assert!(instance
-        .restart(
-            None,
-            verysync_sidecar::OperationOptions::new(Duration::ZERO)
-        )
-        .await
-        .is_err());
+    assert!(verysync_sidecar::NonZeroTimeout::new(Duration::ZERO).is_err());
     assert_eq!(instance.process_id(), old_pid);
     instance.client().system_status().await?;
     instance
         .restart(
             None,
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(25)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(25)).unwrap(),
+            ),
         )
         .await?
         .transition
@@ -618,7 +633,7 @@ async fn restart_preserves_identity_folders_settings_and_samples() -> TestResult
     let after: serde_json::Value = serde_json::from_slice(
         instance
             .client()
-            .raw_request(&read_config)
+            .raw_request(read_config.clone())
             .await?
             .body_bytes(),
     )?;
@@ -630,7 +645,7 @@ async fn restart_preserves_identity_folders_settings_and_samples() -> TestResult
     assert_eq!(after["gui"]["apiKey"], before["gui"]["apiKey"]);
     instance
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
@@ -651,8 +666,13 @@ async fn managed_restart_workflow_keeps_shutdown_evidence_and_rejects_replaced_i
     let retained = root.path().join("retained.bin");
     let sample = b"owned restart workflow retains this sample";
     std::fs::write(&retained, sample)?;
-    let plan = || OperationOptions::new(Duration::from_secs(35));
-    let incorrect = LocalProgram::new(program.path())?.expected_sha256([0; 32]);
+    let plan = || {
+        OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(35)).unwrap(),
+        )
+    };
+    let incorrect = LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(program.path())?)
+        .expected_sha256([0; 32]);
     let partial = core.restart(Some(incorrect), plan()).await?;
     assert_eq!(
         partial.completion(),
@@ -667,7 +687,7 @@ async fn managed_restart_workflow_keeps_shutdown_evidence_and_rejects_replaced_i
     assert!(partial.startup_attempted);
     assert!(matches!(
         partial.startup_error,
-        Some(Error::ProgramRejected { .. })
+        Some(Error::InvalidArtifact { .. })
     ));
     assert!(partial.shutdown.request.dispatched);
     let ended = partial
@@ -696,7 +716,7 @@ async fn managed_restart_workflow_keeps_shutdown_evidence_and_rejects_replaced_i
     );
     assert!(!refused.shutdown.request.dispatched);
     assert!(
-        matches!(refused.startup_error, Some(Error::IdentityMismatch { expected, actual })
+        matches!(refused.startup_error, Some(Error::IdentityMismatch { expected, actual, .. })
         if expected == original_device && actual == foreign)
     );
     assert_eq!(std::fs::read(&generation_file)?, record_before);
@@ -723,7 +743,7 @@ async fn managed_restart_workflow_keeps_shutdown_evidence_and_rejects_replaced_i
     assert_eq!(std::fs::read(retained)?, sample);
     let stopped = core
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(15),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
@@ -764,9 +784,10 @@ async fn restart_rejects_changed_program_and_readiness_timeout_then_can_retry() 
     drop(listener);
     let state = root.path().join("state");
     let settings = ManagedOptions::new(
-        LocalProgram::new(&copy)?.expected_sha256(checksum),
-        &state,
-        endpoint,
+        LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(&copy)?)
+            .expected_sha256(checksum),
+        verysync_sidecar::LocalAbsolutePath::parse(&state).unwrap(),
+        crate::test_net::managed_bind_target(&state, &endpoint)?,
     )?;
     let mut instance = start_checked(settings).await?;
     assert!(managed_startup::inventory(&copy)
@@ -775,7 +796,7 @@ async fn restart_rejects_changed_program_and_readiness_timeout_then_can_retry() 
     let identity = instance.client().instance().device_id.clone();
     instance
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
@@ -786,12 +807,14 @@ async fn restart_rejects_changed_program_and_readiness_timeout_then_can_retry() 
     let rejected = instance
         .restart(
             None,
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(5)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(5)).unwrap(),
+            ),
         )
         .await?;
     assert!(rejected.transition.is_none());
     assert!(
-        matches!(rejected.startup_error, Some(Error::ProgramRejected { .. })),
+        matches!(rejected.startup_error, Some(Error::InvalidArtifact { .. })),
         "{rejected:?}"
     );
     assert_eq!(instance.wait_for_exit().await?.code, Some(0));
@@ -802,7 +825,9 @@ async fn restart_rejects_changed_program_and_readiness_timeout_then_can_retry() 
     let not_ready = instance
         .restart(
             None,
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(2)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(2)).unwrap(),
+            ),
         )
         .await?;
     assert!(not_ready.transition.is_none());
@@ -838,7 +863,9 @@ async fn restart_rejects_changed_program_and_readiness_timeout_then_can_retry() 
     instance
         .restart(
             None,
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(25)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(25)).unwrap(),
+            ),
         )
         .await?
         .transition
@@ -847,7 +874,7 @@ async fn restart_rejects_changed_program_and_readiness_timeout_then_can_retry() 
     instance.client().system_status().await?;
     instance
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
@@ -880,7 +907,9 @@ async fn restart_stop_timeout_retains_the_old_owner_without_a_second_start() -> 
     let result = instance
         .restart(
             None,
-            verysync_sidecar::OperationOptions::new(Duration::from_millis(300)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_millis(300)).unwrap(),
+            ),
         )
         .await?;
     assert!(!result.startup_attempted && result.transition.is_none());
@@ -903,7 +932,7 @@ async fn restart_stop_timeout_retains_the_old_owner_without_a_second_start() -> 
     #[cfg(any(target_os = "linux", windows))]
     let old_exit = instance
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::from_secs(10)?,
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
@@ -912,7 +941,9 @@ async fn restart_stop_timeout_retains_the_old_owner_without_a_second_start() -> 
     instance
         .restart(
             None,
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(25)),
+            verysync_sidecar::OperationOptions::new(
+                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(25)).unwrap(),
+            ),
         )
         .await?
         .transition
@@ -920,7 +951,7 @@ async fn restart_stop_timeout_retains_the_old_owner_without_a_second_start() -> 
     assert_eq!(instance.client().system_status().await?.device_id, identity);
     instance
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
@@ -962,7 +993,7 @@ async fn supervisor_records_real_capture_reset_and_keeps_management_responsive()
     }.await;
     let exit = instance
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(15),
+            verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(15)).unwrap(),
         ))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
