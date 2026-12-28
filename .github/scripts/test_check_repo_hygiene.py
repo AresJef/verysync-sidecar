@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 CHECK = Path(__file__).with_name("check-repo-hygiene.py").resolve()
+LINTS = '[lints.rust]\nunsafe_code = "deny"\n'
 CONFIG = """scripts:
   setup: |
     echo ready
@@ -50,9 +51,9 @@ class HygieneTests(unittest.TestCase):
         self.write("orca.yaml", CONFIG)
         self.write("AGENTS.md", "[Guide](docs/agents-md-refs/guide.md#usage)\n")
         self.write("CLAUDE.md", "@AGENTS.md\n")
-        self.write("docs/agents-md-refs/guide.md", "[Back](../../AGENTS.md) [Web](https://example.com) "
+        self.write("docs/agents-md-refs/guide.md", "# Usage\n[Back](../../AGENTS.md) [Web](https://example.com) "
                    "[Mail](mailto:test@example.invalid) [Here](#usage)\n")
-        self.write("Cargo.toml", '[package]\ninclude = ["/src/**/*.rs", "/docs/public/**/*.md"]\n')
+        self.write("Cargo.toml", LINTS + '[package]\ninclude = ["/src/**/*.rs", "/docs/public/**/*.md"]\n')
         self.write("src/lib.rs", "// \u4e2d\n")
         self.write("tests/example.rs", "// \u6587\n")
         self.commit()
@@ -298,6 +299,7 @@ PATH="$ORIGINAL_PATH" exec git "$@"
         self.commit()
         self.check()
         self.write(".github/scripts/check-repo-hygiene.py", CHECK.read_bytes())
+        self.write(".github/scripts/markdown_links.py", CHECK.with_name("markdown_links.py").read_bytes())
         summary = self.parent / "summary"
         env = dict(self.env, GITHUB_SHA=self.git("rev-parse", "HEAD"), GITHUB_STEP_SUMMARY=str(summary),
                    PR_BASE="", BASE_REF="")
@@ -309,6 +311,48 @@ PATH="$ORIGINAL_PATH" exec git "$@"
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(self.base + "..HEAD", summary.read_text())
                 self.assertIn("witness.crate", result.stderr)
+
+    def test_linked_helper_never_executes(self):
+        marker = self.parent / "executed"
+        helper = ".github/scripts/markdown_links.py"
+        for name in (helper, ".github/scripts", ".github"):
+            self.write(".github/scripts/check-repo-hygiene.py", CHECK.read_bytes())
+            self.write(helper, f"from pathlib import Path\nPath({str(marker)!r}).touch()\n")
+            path = self.root / name
+            outside = path.rename(self.parent / path.name)
+            path.symlink_to(outside, target_is_directory=outside.is_dir())
+            for flags in (["-B", "-S"], ["-I", "-B", "-S"]):
+                with self.subTest(name=name, flags=flags):
+                    result = subprocess.run(
+                        [sys.executable, *flags, self.root / ".github/scripts" / CHECK.name, "--help"],
+                        env=self.env, cwd=self.parent, capture_output=True, text=True)
+                    self.assertFalse(marker.exists())
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertTrue(result.stderr.startswith(f"{name}:1 [link] "), result.stderr)
+            path.unlink()
+
+    def test_helper_must_be_a_matching_regular_file(self):
+        entry = self.root / ".github/scripts" / CHECK.name
+        self.write(".github/scripts/check-repo-hygiene.py", CHECK.read_bytes())
+        helper = entry.with_name("markdown_links.py")
+        for kind in ("missing", "directory", "changed"):
+            with self.subTest(kind=kind):
+                if kind == "directory":
+                    helper.mkdir()
+                if kind == "changed":
+                    helper.rmdir()
+                    helper.write_text("raise AssertionError()\n")
+                with patch("os.path.samestat", return_value=False), self.assertRaises(SystemExit) as error:
+                    runpy.run_path(str(entry))
+                self.assertTrue(str(error.exception).startswith(".github/scripts/markdown_links.py:1 [link] "))
+
+    def test_range_does_not_replay_document_or_lint_checks(self):
+        self.write("AGENTS.md", "[Old](#missing)\n")
+        self.write("Cargo.toml", '[package]\ninclude = ["/src/**/*.rs"]\n')
+        self.commit()
+        self.git("restore", "--source", self.base, "AGENTS.md", "Cargo.toml")
+        self.commit()
+        self.check(None, "--range", self.base + "..HEAD")
 
     def test_range_validation(self):
         self.check("empty-range", "--range", "HEAD..HEAD")
@@ -338,6 +382,105 @@ PATH="$ORIGINAL_PATH" exec git "$@"
                 else:
                     (self.root / path).unlink()
 
+    def test_markdown_links_and_references(self):
+        self.write("docs/public/page.md", '## Test & CI Craft Rules\n<a name="legacy"></a>\n')
+        self.git("add", "docs/public/page.md")
+        self.write("AGENTS.md", """# Workspace & Isolation
+[Here](#workspace--isolation) [there](docs/public/page.md#test--ci-craft-rules)
+<a href="docs/public/page.md#leg%61cy">Legacy</a> <img src="src/lib.rs">
+<span id="local"></span> [id](#local)
+[guide][Test
+ Label] [Usage][]
+
+[test label]: docs/public/page.md
+[usage]: docs/agents-md-refs/guide.md#usage
+
+`[missing][] [bad](#missing) <img src="missing">`
+```
+[missing][wrong] [bad](missing) <a href="missing">
+```
+""")
+        self.check()
+
+    def test_markdown_diagnostics_hide_destinations(self):
+        for source, rule in [
+            ("[bad](#privateMarker)", "broken-anchor"),
+            ("[bad](#)", "broken-anchor"),
+            ("[bad](src/lib.rs#privateMarker)", "broken-anchor"),
+            ('<a href="docs/agents-md-refs/guide.md#privateMarker">x</a>', "broken-anchor"),
+            ('<img src="privateMarker">', "relative-link"),
+            ('<a href="privateMarker">x</a>', "relative-link"),
+            ("[guide][ref]\n\n[ref]: privateMarker", "relative-link"),
+            ('<a href="privateMarker>', "invalid-markdown"),
+            ('<img src="privateMarker" src="other">', "invalid-markdown"),
+            ("[bad](../privateMarker)", "relative-link"),
+            ("[bad](docs%5CprivateMarker)", "relative-link"),
+            ("[bad](privateMarker%zz)", "relative-link"),
+            ("[bad](privateMarker%ff)", "relative-link"),
+            ("[bad](#privateMarker%ff)", "broken-anchor"),
+            ("[text][privateMarker]\n\n[privateMark]: AGENTS.md", "undefined-reference"),
+            ("[privateMarker][]", "undefined-reference"),
+        ]:
+            with self.subTest(source=source):
+                self.write("AGENTS.md", source + "\n")
+                output = self.check(rule)
+                self.assertNotIn("privateMarker", output)
+                self.assertEqual(json.loads(output)["errors"], [{"rule": rule, "path": "AGENTS.md"}])
+
+    def test_malformed_anchor_target_reports_only_source(self):
+        self.write("AGENTS.md", "[one](docs/public/page.md#here)\n")
+        for content in (b"privateMarker\xff", b'<img src="privateMarker>', b"# \099\0"):
+            with self.subTest(content=content):
+                self.write("docs/public/page.md", content)
+                self.git("add", "docs/public/page.md")
+                output = self.check("broken-anchor")
+                self.assertNotIn("privateMarker", output)
+                self.assertEqual(json.loads(output)["errors"],
+                                 [{"rule": "broken-anchor", "path": "AGENTS.md"}])
+
+    def test_anchor_targets_checked_before_read_and_cached_per_audit(self):
+        audit = runpy.run_path(str(CHECK))["audit"]
+        targets = ("docs/archive/private.md", "docs/public/leaf.md", "docs/linked/page.md")
+        for name in (*targets, "docs/public/safe.md"):
+            self.write(name, "# Here\n")
+        self.git("add", "-f", "docs")
+        for name in ("docs/public/leaf.md", "docs/linked"):
+            path = self.root / name
+            outside = path.rename(self.parent / path.name)
+            path.symlink_to(outside, target_is_directory=outside.is_dir())
+        self.write("AGENTS.md", "".join(f"[link]({name}#here)\n" for name in targets)
+                   + "[one](docs/public/safe.md#here) [two](docs/public/safe.md#here)\n")
+        args = SimpleNamespace(check_workspace=False, range=None)
+        safe = self.root / "docs/public/safe.md"
+        original_open = Path.open
+        for content, broken in [("# Here\n", 0), ("# Changed\n", 2)]:
+            self.write("docs/public/safe.md", content)
+            errors = []
+            with patch.dict(os.environ, self.env), patch.object(
+                    Path, "open", autospec=True, side_effect=original_open) as opened:
+                audit(self.root, args, lambda rule, path: errors.append((rule, path)))
+            reads = [call.args[0].resolve() for call in opened.call_args_list]
+            self.assertEqual(reads.count(safe), 1)
+            for name in targets:
+                self.assertNotIn((self.root / name).resolve(), reads)
+            self.assertEqual(errors.count(("relative-link", "AGENTS.md")), len(targets))
+            self.assertEqual(errors.count(("broken-anchor", "AGENTS.md")), broken)
+
+    def test_manifest_requires_unsafe_code_deny(self):
+        package = '[package]\ninclude = ["/src/**/*.rs"]\n'
+        for prefix in ("", "[lints.rust]\n", LINTS.replace("deny", "warn"),
+                       LINTS.replace("deny", "allow")):
+            with self.subTest(prefix=prefix):
+                self.write("Cargo.toml", prefix + package)
+                data = json.loads(self.check("unsafe-code"))
+                self.assertEqual(data["errors"], [{"rule": "unsafe-code", "path": "Cargo.toml"}])
+        self.write("Cargo.toml", '[package]\ninclude = ["/.gitignore"]\n')
+        data = json.loads(self.check("unsafe-code"))
+        self.assertCountEqual(data["errors"], [
+            {"rule": "unsafe-code", "path": "Cargo.toml"},
+            {"rule": "package-include", "path": ".gitignore"},
+        ])
+
     def test_packaging(self):
         original = (self.root / "Cargo.toml").read_text()
         self.check()
@@ -349,7 +492,7 @@ PATH="$ORIGINAL_PATH" exec git "$@"
         for pattern in ("orca.yaml", ".github/**", "/AGENTS.md", "/CLAUDE.md",
                         "/docs/agents-md-refs/**/*.md", "/docs/**", "**/*.py"):
             with self.subTest(pattern=pattern):
-                self.write("Cargo.toml", f'[package]\ninclude = ["{pattern}"]\n')
+                self.write("Cargo.toml", LINTS + f'[package]\ninclude = ["{pattern}"]\n')
                 self.check("package-include")
 
     def install_cargo_stub(self):

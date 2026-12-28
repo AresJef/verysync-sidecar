@@ -7,10 +7,50 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import stat
 import subprocess
 import sys
 import tomllib
-from urllib.parse import unquote
+from types import ModuleType
+
+
+def is_link(info):
+    return (stat.S_ISLNK(info.st_mode)
+            or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT))
+
+
+def checked_entry(path, expected):
+    info = path.lstat()
+    if is_link(info) or not expected(info.st_mode):
+        raise ValueError("invalid path component")
+    return info
+
+
+def read_verified(path, info):
+    with path.open("rb") as stream:
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
+            raise ValueError("file changed")
+        return stream.read()
+
+
+def load_markdown_links():
+    scripts = Path(__file__).absolute().parent
+    helper = scripts / "markdown_links.py"
+    try:
+        for path in (scripts.parent, scripts, helper):
+            info = checked_entry(path, stat.S_ISREG if path == helper else stat.S_ISDIR)
+        source = read_verified(helper, info)
+    except (OSError, ValueError):
+        relative = path.relative_to(scripts.parent.parent).as_posix()
+        sys.exit(f"{relative}:1 [link] invalid Markdown helper path")
+    module = ModuleType(helper.stem)
+    module.__file__ = str(helper)
+    exec(compile(source, str(helper), "exec"), vars(module))
+    return module
+
+
+markdown_links = load_markdown_links()
+
 
 ENV_NAMES = (".env", ".env.*", ".envrc", ".envrc.*")
 FORBIDDEN = (
@@ -217,11 +257,21 @@ def check_content(path, raw, report):
 
 def check_manifest(root, tracked, report):
     try:
-        with (root / "Cargo.toml").open("rb") as manifest:
-            rules = tomllib.load(manifest)["package"]["include"]
+        manifest = tomllib.loads((root / "Cargo.toml").read_bytes().decode())
+    except (ValueError, OSError):
+        report("package-include", "Cargo.toml")
+        return
+    try:
+        unsafe_code = manifest["lints"]["rust"]["unsafe_code"]
+    except (KeyError, TypeError):
+        unsafe_code = None
+    if unsafe_code != "deny":
+        report("unsafe-code", "Cargo.toml")
+    try:
+        rules = manifest["package"]["include"]
         if not isinstance(rules, list) or not rules or not all(isinstance(r, str) for r in rules):
             raise ValueError
-    except (KeyError, TypeError, ValueError, OSError):
+    except (KeyError, TypeError, ValueError):
         report("package-include", "Cargo.toml")
         return
     protected = ROOT_TEXT | {"docs/agents-md-refs", ".github"}
@@ -251,20 +301,59 @@ def check_manifest(root, tracked, report):
                     break
 
 
-def check_docs(root, tracked, path, text, report):
+def link_target(root, tracked, target):
+    if target not in tracked or forbidden(target):
+        raise ValueError("invalid document target")
+    path = root
+    parts = target.split("/")
+    for part in parts[:-1]:
+        path = path / part
+        checked_entry(path, stat.S_ISDIR)
+    path = path / parts[-1]
+    return path, checked_entry(path, stat.S_ISREG)
+
+
+def check_docs(root, tracked, path, text, documents, report):
     if path == "AGENTS.md" and len(text.splitlines()) > 150:
         report("agents-lines", path)
     if path == "CLAUDE.md" and text != "@AGENTS.md\n":
         report("claude-pointer", path)
-    for match in re.finditer(r"(?:\]\(\s*|^\s*\[[^\]]+\]:\s*)(?:<([^>]+)>|([^\s)]+))", text, re.M):
-        link = match[1] or match[2]
-        if link.lower().startswith(("http://", "https://", "mailto:", "#")):
+    if "\0" in text:
+        return  # Already reported by check_content. NUL is reserved for code spans.
+    try:
+        if path not in documents:
+            documents[path] = markdown_links.markdown_document(text)
+        _, links = documents[path]
+        definitions, references = markdown_links.reference_labels(text)
+    except ValueError:
+        report("invalid-markdown", path)
+        return
+    if not references <= definitions:
+        report("undefined-reference", path)
+    for link in links:
+        if link.lower().startswith(("http://", "https://", "mailto:")):
             continue
-        dest = unquote(re.split("[?#]", link)[0])
-        target = Path(os.path.normpath(Path(path).parent / dest))
-        if (target.as_posix() not in tracked or not (root / target).is_file()
-                or not (root / target).resolve().is_relative_to(root)):
+        try:
+            target, fragment = markdown_links.relative_destination(path, link, "relative-link")
+            file, info = link_target(root, tracked, target)
+        except (ValueError, OSError):
             report("relative-link", path)
+            continue
+        if fragment is None:
+            continue
+        try:
+            anchor = markdown_links.decode_fragment(fragment)
+            if not anchor or not target.endswith(".md"):
+                raise ValueError
+            if target not in documents:
+                source = read_verified(file, info).decode()
+                if "\0" in source:
+                    raise ValueError
+                documents[target] = markdown_links.markdown_document(source)
+            if anchor not in documents[target][0]:
+                report("broken-anchor", path)
+        except (ValueError, OSError):
+            report("broken-anchor", path)
 
 
 def audit(root, args, report):
@@ -369,7 +458,11 @@ def audit(root, args, report):
 
     for folder in ("docs", ".github", "docs/agents-md-refs", ".github/scripts",
                    ".github/workflows", "Cargo.toml"):
-        if (root / folder).is_symlink():
+        try:
+            info = (root / folder).lstat()
+        except FileNotFoundError:
+            continue
+        if is_link(info):
             report("workspace-symlink", folder)
             return
     for directory, dirs, files in os.walk(root / "docs"):
@@ -377,21 +470,28 @@ def audit(root, args, report):
             p = Path(directory) / name
             if p.is_symlink() and not p.exists():
                 report("dangling-link", str(p.relative_to(root)))
-    paths = ROOT_TEXT | {str(p.relative_to(root)) for pattern in
+    paths = ROOT_TEXT | {p.relative_to(root).as_posix() for pattern in
                          ("docs/agents-md-refs/*.md", ".github/scripts/*.py")
                          for p in root.glob(pattern)}
+    documents = {}
     for path in sorted(paths):
         p = root / path
-        if p.is_symlink():
+        try:
+            info = p.lstat()
+        except FileNotFoundError:
+            if path in tracked:
+                report("missing-file", path)
+            continue
+        if is_link(info):
             report("workspace-symlink", path)
-        elif p.is_file():
+        elif stat.S_ISREG(info.st_mode):
             if forbidden(path):
                 continue
-            raw = p.read_bytes()
+            raw = read_verified(p, info)
             text = check_content(path, raw, lambda rule: report(rule, path))
             if path.endswith(".md") and text is not None:
-                check_docs(root, tracked, path, text, report)
-        elif p.exists() or path in tracked:
+                check_docs(root, tracked, path, text, documents, report)
+        else:
             report("missing-file", path)
     check_manifest(root, tracked, report)
     if args.check_workspace:
