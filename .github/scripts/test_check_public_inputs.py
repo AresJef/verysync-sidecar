@@ -18,7 +18,7 @@ class PublicInputs(unittest.TestCase):
         self.symbols = {name: {"kind": "struct", "impls": []}
                         for name in guard.PRIVATE | guard.IDS | guard.RECEIPTS | guard.PATCHES | {"PinnedVersion"}}
         for name in guard.IDS | {"PinnedVersion"}:
-            self.symbols[name]["impls"].append({"path": "core::str::traits::FromStr"})
+            self.symbols[name]["impls"].append({"path": "core::str::traits::FromStr", "parameter": "text"})
         for name in guard.PATCHES:
             self.symbols[name + "::is_empty"] = method({"primitive": "bool"})
             self.symbols[name + "::selected_field_count"] = method({"primitive": "usize"})
@@ -125,23 +125,43 @@ class PublicInputs(unittest.TestCase):
         self.assertEqual(result["Stream::read"]["docs"], "doc")
         self.assertEqual(result["EventCursor::1"]["visibility"], "public")
 
-    def test_from_str_uses_the_implementations_parameter(self):
+    def conversion_document(self, trait, name, parameter):
         def entry(name, **inner):
             return dict(name=name, inner=inner, attrs=[], docs="", span=None, visibility="public")
 
-        function = method({"generic": "Self"}, [["value", {"primitive": "str"}]])["signature"]
+        function = method({"generic": "Self"}, [[parameter, {"primitive": "str"}]])["signature"]
         block = {"is_negative": False, "is_synthetic": False, "blanket_impl": None,
-                 "for": {"resolved_path": {"id": 1}}, "trait": {"path": "core::str::traits::FromStr"},
-                 "items": [3]}
+                 "for": {"resolved_path": {"id": 1}}, "trait": {"path": trait}, "items": [3]}
         index = {"0": entry("sdk", module={"items": [1]}),
                  "1": dict(entry("Id", struct={"kind": "unit", "impls": [2]}), id=1),
                  "2": entry(None, impl=block),
-                 "3": entry("from_str", function=function)}
-        document = {"root": 0, "index": index}
-        self.assertEqual(guard.extract(document)["Id"]["impls"][0]["parameter"], "value")
-        del function["sig"]["inputs"]
-        with self.assertRaisesRegex(ValueError, "default Id::from_str malformed signature"):
-            guard.extract(document, "default")
+                 "3": entry(name, function=function)}
+        return {"root": 0, "index": index}
+
+    def test_conversion_parameters_come_from_each_method(self):
+        for trait, name, parameter in (("core::str::traits::FromStr", "from_str", "value"),
+                                       ("core::convert::TryFrom", "try_from", "payload")):
+            document = self.conversion_document(trait, name, parameter)
+            self.assertEqual(guard.extract(document)["Id"]["impls"][0]["parameter"], parameter)
+
+    def test_conversion_requires_a_single_named_parameter(self):
+        for trait, name in (("core::str::traits::FromStr", "from_str"), ("core::convert::TryFrom", "try_from")):
+            document = self.conversion_document(trait, name, "payload")
+            index = document["index"]
+            diagnostic = f"default Id::{name} malformed signature"
+            for items in ([], [4], None):
+                with self.subTest(name=name, items=items), self.assertRaisesRegex(ValueError, diagnostic):
+                    index["2"]["inner"]["impl"]["items"] = items
+                    guard.extract(document, "default")
+            index["2"]["inner"]["impl"]["items"] = [3]
+            invalid = [None, {}, {"sig": {"output": None}}]
+            invalid.extend(method(inputs=inputs)["signature"] for inputs in (
+                [], [["a", {}], ["b", {}]], [["a"]], [[None, {}]], [["self", {}]], [["", {}]],
+                [["a-b", {}]], [["_", {}]]))
+            for function in invalid:
+                with self.subTest(name=name, function=function), self.assertRaisesRegex(ValueError, diagnostic):
+                    index["3"]["inner"]["function"] = function
+                    guard.extract(document, "default")
 
     def test_complete_bound_profiles_only(self):
         binding = dict(commit="a" * 40, tree="b" * 40, target="test", toolchain="1.99.1", schema_version=61)

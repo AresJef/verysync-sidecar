@@ -84,7 +84,7 @@ class Errors(unittest.TestCase):
 
     def test_conversion_error_identity(self):
         for trait, associated in (("TryFrom", "Error"), ("FromStr", "Err")):
-            impl = dict(path="core::" + trait, associated={associated: {"primitive": "str"}})
+            impl = dict(path="core::" + trait, parameter="input", associated={associated: {"primitive": "str"}})
             self.symbols["Id"] = dict(kind="struct", impls=[DEBUG, impl])
             self.assertIn(trait, guard.check(self.symbols)[0])
             impl["associated"][associated] = {"resolved_path": {"path": "verysync_sidecar::Error"}}
@@ -220,7 +220,8 @@ class Errors(unittest.TestCase):
 
     def test_trait_parameter_pairing(self):
         self.symbols["admin::OfficialAccountStatus"] = dict(kind="enum", impls=[
-            {"path": "core::convert::TryFrom"}, {"path": "core::str::traits::FromStr"}])
+            {"path": "core::convert::TryFrom", "parameter": "value"},
+            {"path": "core::str::traits::FromStr", "parameter": "text"}])
         self.symbols["OnlyParse"] = dict(kind="struct", impls=[
             {"path": "core::str::traits::FromStr", "parameter": "value"}])
         self.assertEqual(self.locations('context!("OnlyParse::from_str", Validate, Some("value"))'), [])
@@ -233,6 +234,25 @@ class Errors(unittest.TestCase):
             self.assertEqual(len(errors), 1)
             self.assertIn("unknown public parameter", errors[0])
         self.assertIn("unknown public entry", self.locations('context!("OnlyParse::try_from", Validate, Some("value"))')[0])
+
+    def test_try_from_rejects_stale_parameter(self):
+        self.symbols["admin::OfficialAccountStatus"] = dict(kind="struct", impls=[
+            {"path": "core::convert::TryFrom", "parameter": "payload"}])
+        self.assertEqual(self.locations('context!("OfficialAccountStatus::try_from", Validate, Some("payload"))'), [])
+        errors = self.locations('context!("OfficialAccountStatus::try_from", Validate, Some("value"))')
+        self.assertEqual(len(errors), 1)
+        self.assertIn("unknown public parameter", errors[0])
+
+    def test_conversion_index_requires_parameter(self):
+        for trait, method, key in (("TryFrom", "try_from", "Error"), ("FromStr", "from_str", "Err")):
+            impl = dict(path="core::" + trait, associated={key: {"resolved_path": {"path": "verysync_sidecar::Error"}}})
+            self.symbols["Id"] = dict(kind="struct", impls=[DEBUG, impl])
+            expected = [f"Id::{method} missing or invalid parameter"]
+            self.assertEqual(guard.check(self.symbols), expected)
+            for parameter in (None, [], "", " ", "a-b", "_", "self"):
+                with self.subTest(trait=trait, parameter=parameter):
+                    impl["parameter"] = parameter
+                    self.assertEqual(guard.check(self.symbols), expected)
 
     def test_profile_union_and_short_names(self):
         def function(arg):

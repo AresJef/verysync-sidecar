@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PROFILES = {"minimal": ["--no-default-features"], "default": [], "all": ["--all-features"]}
 TOOLCHAIN = "1.99.1"
 SCHEMA = 61
+CONVERSION_METHODS = {"TryFrom": "try_from", "FromStr": "from_str"}
 PRIVATE = set("""
 ResourceTransferOptions StateCopyPolicy LocalApiHistoryFilter PinnedProgramSpec
 RestoreFileExpectation EventCursor LocalSyncEventCursor FolderObservationPosition AuditHistoryPolicy
@@ -31,6 +32,10 @@ SystemPreferencesPatch TransportPatch GeneralOptionsPatch CrashReportingPatch Gu
 LdapPatch FolderDefaultsPatch DevicePatch FolderScanPatch DeviceAdvancedPatch NetworkPatch
 GuiListenerPatch BandwidthPatch RelayServerPatch LocalSyncJobPatch FolderAdvancedPatch FolderPatch
 """.split())
+
+
+def valid_parameter(name):
+    return isinstance(name, str) and name.isidentifier() and name not in {"_", "self"}
 
 
 def function_signature(signature):
@@ -147,18 +152,25 @@ def extract(document, profile="rustdoc"):
             if block["for"].get("resolved_path", {}).get("id") != entry["id"]:
                 continue
             implementation = normalize(trait)
+            method = CONVERSION_METHODS.get(implementation["path"].split("::")[-1])
+            members = block.get("items")
+            if method:
+                diagnostic = f"{profile} {path}::{method} malformed signature.sig inputs or output"
+                if not isinstance(members, list):
+                    raise ValueError(diagnostic)
+                functions = [index.get(str(key)) for key in members]
+                if any(not isinstance(member, dict) or not isinstance(member.get("inner"), dict)
+                       for member in functions):
+                    raise ValueError(diagnostic)
+                matches = [member["inner"].get("function") for member in functions if member.get("name") == method]
+                sig = function_signature(matches[0]) if len(matches) == 1 else None
+                if sig is None or len(sig["inputs"]) != 1 or not valid_parameter(sig["inputs"][0][0]):
+                    raise ValueError(diagnostic)
+                implementation["parameter"] = sig["inputs"][0][0]
             implementation["associated"] = {
                 member["name"]: normalize(member["inner"]["assoc_type"]["type"])
-                for member in map(item, block["items"]) if "assoc_type" in member["inner"]
+                for member in map(item, members) if "assoc_type" in member["inner"]
             }
-            # FromStr implementations use different parameter names across public types.
-            if implementation["path"].endswith("::FromStr"):
-                for member in map(item, block["items"]):
-                    if member["name"] == "from_str":
-                        sig = function_signature(member["inner"].get("function"))
-                        if sig is None or len(sig["inputs"]) != 1:
-                            raise ValueError(f"{profile} {path}::from_str malformed signature.sig inputs or output")
-                        implementation["parameter"] = sig["inputs"][0][0]
             symbol["impls"].append(implementation)
     return symbols
 
@@ -721,7 +733,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--export-index", type=Path)
     args = parser.parse_args()
-    profiles = load_index(None)
+    try:
+        profiles = load_index(None)
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
     errors = []
     for profile, data in profiles.items():
         allowed = ALLOWED | ALL_ONLY if profile == "all" else ALLOWED

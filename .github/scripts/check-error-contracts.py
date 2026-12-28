@@ -177,9 +177,11 @@ def check(symbols):
             trait = impl["path"].split("::")[-1]
             if trait == "Error" and path not in DEDICATED | EVIDENCE | {"Error"}:
                 errors.append(f"unexpected error implementation {path}")
-            if trait in {"TryFrom", "FromStr"}:
+            if trait in public.CONVERSION_METHODS:
+                if not public.valid_parameter(impl.get("parameter")):
+                    errors.append(f"{path}::{public.CONVERSION_METHODS[trait]} missing or invalid parameter")
                 key = "Error" if trait == "TryFrom" else "Err"
-                error = impl["associated"].get(key) or {}
+                error = impl.get("associated", {}).get(key) or {}
                 if error.get("resolved_path", {}).get("path") != "verysync_sidecar::Error":
                     errors.append(f"{path} {trait} must return verysync_sidecar::Error")
         for ty in paths([item.get("signature"), item.get("impls")]):
@@ -240,10 +242,10 @@ def location_index(configurations):
                 parameters.setdefault(name, set())
             for impl in item.get("impls", []):
                 trait = impl["path"].split("::")[-1]
-                if trait == "TryFrom":
-                    parameters[name + "::try_from"].add("value")
-                elif trait == "FromStr":
-                    parameters[name + "::from_str"].add(impl.get("parameter", "text"))
+                method = public.CONVERSION_METHODS.get(trait)
+                # check() reports invalid metadata separately for each profile.
+                if method and public.valid_parameter(impl.get("parameter")):
+                    parameters[name + "::" + method].add(impl["parameter"])
 
     for name, inputs in parameters.items():
         owner, _, member = name.rpartition("::")
@@ -348,7 +350,10 @@ def main():
     parser.add_argument("--index", type=Path)
     args = parser.parse_args()
     errors = list(redaction_errors(public.ROOT / "src"))
-    profiles = public.load_index(args.index)
+    try:
+        profiles = public.load_index(args.index)
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
     for profile, data in profiles.items():
         errors.extend(f"{profile} {message}" for message in check(data["symbols"]))
     errors.extend(location_errors(public.ROOT / "src", *(data["symbols"] for data in profiles.values())))
