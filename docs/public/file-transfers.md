@@ -15,11 +15,11 @@ transfer bytes through the authenticated management connection. They do not
 register synchronization folders or promise delivery to other peers.
 
 `files().download_resource` streams a complete file or one finite inclusive
-`ResourceByteRange` to an absolute local `Path`. It uses `create_new`: an existing
-file or symbolic link is refused. The caller selects the destination; upstream
-Content-Disposition filenames are never used. Existing parent directories must
-already exist and belong to a location the caller trusts. This is not a
-filesystem sandbox against a concurrent actor changing those directories.
+`ResourceByteRange`. Pass the destination as `&LocalAbsolutePath` for both file
+and archive downloads. The client uses `create_new` and refuses an existing
+file or symbolic link. You choose the destination. The client ignores upstream
+Content-Disposition filenames. Use existing parent directories you trust.
+A concurrent actor could change those directories during the download.
 
 On the fixed v2.33.2 engine, a complete-file request disables the native
 directory archive branch on that same request. The engine's file response can
@@ -28,24 +28,25 @@ before a local destination is created. This relies on the fixed native handler
 and has no verified guarantee on other engine versions. Use an explicit archive
 method for a directory or a selection.
 
-Local parent components and directory links retain the controller operating
-system's own path semantics. The SDK does not lexically collapse a link followed
-by `..` or assume that Windows and POSIX resolve that input identically. Remote
-`ResourcePath` components instead retain the connected target's syntax and
-reject parent traversal. Case sensitivity and Unicode filename equivalence are
-properties of the actual target filesystem; the SDK does not normalize or fold
-the names to infer those properties.
+Construct download destinations and upload sources with `LocalAbsolutePath::parse`
+or `LocalAbsolutePath::new`. Both require a final file name and reject relative
+paths, `.` or `..` components and NUL (`\0`) without lexical normalization.
+An existing symbolic link in a trusted local parent directory follows the
+controller OS's path rules. A path containing `link/..` fails validation before
+the filesystem resolves the link. Remote `ResourcePath` components follow the
+connected target's syntax and reject parent traversal. Case sensitivity and
+Unicode filename equivalence depend on the target filesystem. The SDK does
+not normalize or fold names to infer those properties.
 
-A dedicated native test independently probes the filesystem before checking
-actual metadata/content/checksums and a download through a linked local parent.
-It exercises a real path exceeding 320 UTF-16 units, literal Chinese/percent/space
-names, case and Unicode-equivalent name pairs, and a remote directory link.
-Native paths that cannot be represented in the management protocol must return
-`InvalidInput` while preserving the complete native folder configuration. Local
-download destinations use native filesystem operations without that protocol
-conversion. A local macOS run has passed; complete
-current-source target evidence remains independently required. This test does
-not establish support beyond the target filesystem's own limits.
+An earlier macOS test probed the filesystem independently and checked metadata,
+content, checksums and a download through a linked local parent. It exercised
+a path exceeding 320 UTF-16 units, literal Chinese/percent/space names, case and
+Unicode-equivalent name pairs, and a remote directory link. These observations
+apply only to the tested filesystem. Each target still needs verification
+with the current source and a valid linked parent path. Native paths that the
+management protocol cannot represent must return `InvalidInput` while preserving
+the complete native folder configuration. Local downloads use native paths
+without that conversion.
 
 ```rust,no_run
 # async fn transfer(client: &verysync_sidecar::Client,
@@ -267,8 +268,8 @@ its Rust future. A native fault test explicitly force-stops the exact owned tree
 after a nonempty incomplete download, requires a connection/integrity error, and
 checks the retained bytes against the source prefix. It then explicitly restarts
 the same state, verifies identity and configuration, and downloads the complete
-source into a new destination without changing the old partial file. A local
-macOS run has passed; the current six-profile fault evidence remains required.
+source into a new destination without changing the old partial file. An earlier
+macOS run passed. The current six-profile fault evidence remains required.
 
 Ordinary receive failures flush accepted local writes before returning. A
 deadline can interrupt this flush. On failure or cancellation, a new output can remain empty
@@ -292,9 +293,10 @@ let observed = client.files().upload_resource(
 # }
 ```
 
-Uploads accept an absolute regular local file and reject a final symbolic link
-or Windows reparse point. The input is opened once, hashed with a fixed 64-KiB
-working buffer, rewound, and streamed with the observed length and byte bound.
+Uploads take a source `&LocalAbsolutePath` pointing to a regular file. They
+reject a final symbolic link or Windows reparse point. The input is opened
+once, hashed with a fixed 64-KiB working buffer, rewound, and streamed with
+the observed length and byte bound.
 Keep it immutable until the future completes. An open handle cannot prevent a
 separate writer from changing file contents. The known native acknowledgement
 must be followed by a matching remote SHA-256; an acknowledgement alone is not a

@@ -1,10 +1,10 @@
 # Device configuration
 
 Device removal changes the registration without requesting file deletion. Use
-`devices().remove()` when you also need to observe the connection
-close before removing the registration. With `devices().remove()`, verify the
-returned configuration and check the connection separately. VerySync can
-accept a device again while its sharing key is still valid.
+`DeviceRemovalMode::DisconnectFirst { timeout }` to confirm disconnection before
+removing the registration. With `DeviceRemovalMode::Direct`, verify the returned
+configuration and check the connection separately. VerySync can accept a device
+again while its sharing key is still valid.
 
 `client.devices().list()` and `client.devices().get()` read the configured identities, including
 the local identity. `devices().defaults()` reads the engine's current creation
@@ -60,7 +60,8 @@ separately. An update that already matches can return without writing. Read
 the report's connection observation to see whether that peer was connected
 when the core was queried.
 
-`devices().remove()` sends a single exact-ID DELETE with no deletion body or flag.
+`devices().remove(&peer, DeviceRemovalMode::Direct, options)` sends a single
+exact-ID DELETE with no deletion body or flag.
 It then reads one configuration snapshot for device absence and remaining folder
 associations. The library does not access local data paths. Local file retention
 and actual disconnect behavior require independent native validation; another
@@ -87,18 +88,20 @@ that distinction. Ordinary diagnostics omit upstream payload values.
 
 ## Explicitly disconnect before deleting a registration
 
-`devices().remove(&peer, timeout)` separately expresses a stronger
-operation: patch only this peer's pause field, require a present native connection
-entry reporting `connected=false`, then issue one DELETE and return its actual
-configuration snapshot. A missing connection row is not invented as a disconnected
-record. The positive total deadline includes clone-lock acquisition and all calls.
+`devices().remove(&peer, DeviceRemovalMode::DisconnectFirst { timeout }, options)`
+pauses only this peer if needed, requires a present native connection entry
+reporting `connected=false`, then issues one DELETE and returns the configuration
+snapshot. A missing connection row cannot confirm disconnection.
+`options` sets the overall operation deadline. The positive `timeout` bounds
+the disconnect-first sequence, including checkpoint saves, lock acquisition,
+disconnection, deletion and readback. The earlier deadline applies.
 The previous configuration in the result precedes the pause. No data path is
 opened and no modification is retried. Cancellation/failure can leave the peer
 paused or deleted; after a submitted modification, errors retain an unknown-outcome
 wrapper. Callers must reconcile state before retrying.
 
 This explicit operation does not revoke shared keys or promise the peer remains
-disconnected after deletion. The original `devices().remove()` remains a single
+disconnected after deletion. `DeviceRemovalMode::Direct` sends a single
 DELETE without an implicit pause or rejection policy. Native acceptance of these
 two semantics is recorded separately. The disconnect requirement belongs to the
 explicit operation and still requires actual connection observation and retained
@@ -195,10 +198,11 @@ source inheritance.
 ## Recover a device-removal result after an interruption
 
 Use a private receipt if your application might lose the reply or exit during
-removal. Prepare the exact remote ID with `client.devices().prepare_removal()`.
-Use `devices().prepare_removal()` if you first need VerySync to
-report that the peer has disconnected. That form can pause the peer once.
-An absent connection entry does not confirm a disconnect.
+removal. Call `client.devices().prepare_removal(&peer, mode)` with the exact
+remote ID. Choose `DeviceRemovalMode::Direct` for a single DELETE or
+`DeviceRemovalMode::DisconnectFirst { timeout }` to pause the peer if needed
+and confirm disconnection before deletion. An absent connection entry does
+not confirm a disconnect.
 
 Pass the single-use preparation to `devices().execute_removal()`.
 The save callback records the intent before the operation and a checkpoint
