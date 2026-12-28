@@ -1,53 +1,90 @@
 # Architecture invariants
 
-Use [engineering-craft.md](engineering-craft.md) for design decisions and review criteria.
+Use the [eleven shared foundations](engineering-craft.md#shared-internal-foundations-index)
+for cross-domain mechanics. Borrow domain clients from one `Client` to share
+credentials, serialization and budgets.
 
-## Source layout and ownership
+## Ownership and recovery
 
-The 14 entries under `src/` are `lib.rs`, `error.rs`, `core`, `internal`, `client`,
-`admin`, `devices`, `files`, `folders`, `local_api`, `managed`, `network`, `releases` and `sync`.
-The 12 public modules expose those last nine domains plus `capabilities`, `raw` and
-`operation`. Borrow `folders()`, `devices()`, `files()`, `sync()`, `local_sync()`,
-`network()`, `admin()` and `upgrades()` from one `Client` to share connection state.
+### Generation isolation
 
-- H1 keeps the ready generation separate from an incomplete start. Under both
-  locks verify the attempt, tree exit, device and selected program before recovery.
-  A stopped CLI change needs reconciliation in the same generation.
-- H2 binds a single managed upload to the owner, generation, location and target
-  digest. Keep its receipt available before observing installation.
-- H3 bounds the local archive copy and checks length and SHA-256. Extract only
-  from the same private handle and retain only that verified copy.
-- Reauthenticate after GUI credential changes. Share the lock and budget with
-  the replacement connection and let the managed owner adopt it without reentry.
-- Keep monitor policy in `src/managed/process.rs`. Clear inherited values and set
-  `VSMONITORED=yes` on Linux and for non-helper Windows launches. Requalify this
-  policy before changing the assertion `BASELINE_ENGINE_VERSION == "v2.33.2"`.
+Keep the ready generation separate from an incomplete start. Under both locks
+verify the attempt, generation, tree exit, device and selected program before
+recovery. Reconcile stopped CLI changes in that same generation. Refuse takeover
+or cleanup of unowned nonempty state, unknown external configuration or uncertain
+ownership. Reap only the owned Unix process group or Windows Job. Confirm tree
+exit and state release before reuse. Borrowed connections may request shutdown,
+but the reply proves acceptance only.
+
+After GUI credential changes reauthenticate, share the lock and budget with
+the replacement connection and let the managed owner adopt it without reentry.
+In [process.rs](../../src/managed/process.rs) clear inherited `VSMONITORED` and
+set `VSMONITORED=yes` on Linux and non-helper Windows launches. Requalify direct
+and helper behavior before changing `BASELINE_ENGINE_VERSION == "v2.33.2"`.
+
+### Upload-receipt binding
+
+Bind one managed upload to its owner, generation, location and target digest.
+Make the receipt available before observing installation. Bind receipts,
+write-ahead log checkpoints and independent cursors to their original targets.
+Revalidate source and prefix before resume. If publication is uncertain,
+reconcile read-only before any new action and protect existing files.
+
+### Single-handle verified extraction
+
+Bound the local archive copy, check length and pinned SHA-256 and extract only
+the selected regular file from that same private handle. Bound entry counts and
+expanded bytes, verify executable headers for the target and retain only the
+verified copy.
 
 ## Library scope
 
-- Ship one framework-independent Rust crate on crates.io, source and development history on GitHub, English API docs and
-  runnable examples. Keep the API async-only on the caller's Tokio runtime. Avoid blocking runtime threads while waiting. Use
-  internal modules and feature flags such as `download`. Exclude a standalone CLI. Servers, desktop clients and tools use the
-  same API. Callers choose roles, timing and order. Keep application login, business encryption, data formats, databases and
-  deployment policy out of defaults and acceptance criteria.
+- Expose one framework-independent API for servers, desktop clients and tools.
+  The host chooses roles, timing and order. Keep application policy out of
+  defaults and acceptance criteria. Keep blocking work off Tokio threads.
 - Control the official engine without reimplementing sync or its UI. Map every programmable free or licensed behavior in the
   [capability inventory](../capabilities.csv). Include behaviors discovered through the GUI.
 
-| Area | Coverage to investigate |
-| --- | --- |
-| Programs | Versions, start, stop, restart, upgrade and attachment |
-| Folders | Create, query, edit, remove, share details, permissions, join and invitations |
-| Connectivity | Devices, discovery, explicit addresses, trackers, NAT, UDP, relays and status |
-| Sync | Send and receive, pause and resume, rate limits, priority, scans, watchers, ignores and selection |
-| Observation | File, folder, device and global state, progress, events, indexes and trees |
-| Files | Browse, upload, download, move, rename, delete, preview, history, trash and restore |
-| Maintenance | Conflicts, indexes, identity repair, reset, logs, errors and network diagnostics |
-| Storage | Local, SMB, SFTP, FTP and WebDAV setup, execution, scheduling, conflicts and recovery |
-| Administration | Global settings, defaults, management authentication, LDAP, official accounts and licenses |
-| Other surfaces | Local-API, enterprise controls, official remote management and native helpers |
-
 Distinguish configuration, resource reads and explicit system actions for language, QR codes, wallpaper, static
 assets, metrics and opening folders. Count verified operations separately from routes, aliases and resources.
+
+## Input, error and resource contracts
+
+Apply the [public boundary vetoes](engineering-craft.md#public-input--output-veto-lines)
+across minimal, default and all features.
+
+- Construct validated values, then check combinations and recheck constraints
+  that depend on a target or merged state. Keep legacy reads distinct from
+  writable types. The 17 patch types select fields explicitly. Omission leaves
+  a field unchanged. Use `decode` for persisted `DeliveryReceipt`, `UpgradeReceipt`,
+  `ControlOperationReceipt` and `LocalSyncRunReceipt`. Require explicit effect
+  classification for raw calls under the same connection trust and limits.
+- Use [Error](../public/error-handling.md) as the shared classification.
+  `admin::GuiLoginError` and `managed::ManagedStartError` retain extra evidence
+  before conversion. `ErrorLocation` names the public entry and affected input.
+  Keep SDK dependency causes behind `OpaqueError` with only pure OS
+  `std::io::Error` leaves exposed. `ManagedLogError` and `FolderSyncError` carry
+  diagnostics. `CallbackError` preserves caller errors through `source()`.
+  Isolate unwinds during callback creation, polling and drop. Aborts cannot be
+  caught. Preserve prior submission evidence through callback failures.
+- Bound response diagnostics to 4 KiB each and 64 KiB per batch, process
+  diagnostics to 64 KiB. Expose raw data only by named accessors. Render via
+  `SafeTextPreview` with masking before truncation and explicit missing or
+  truncated states.
+- Admit at most 16 concurrent short blocking tasks process-wide on OS threads.
+  Before dispatch, release permits and guards on lock contention and back off
+  within the original deadline. Bound retry tables, native handles and process
+  reaping slots and reclaim idle resources.
+- Disable implicit transport retries, redirects, ambient proxies and transparent
+  decompression. Enforce header limits at each hop (128 fields and 64 KiB,
+  possibly less in the transport). Cap buffered bodies at 32 MiB, default
+  1 MiB. Check raw components, codec depth, byte counts and arithmetic before
+  allocation and during reads. Queueing, retries and verification share a deadline.
+- Apply backpressure to single subscriptions. Bound the shared ring by count
+  and bytes. Pause only a lagging reader on `Gap(SubscriberLagged)` until
+  explicit resync restores the current view. Lost history stays lost.
+  Bound cache and staging inventories, offer optional quotas and leave automatic
+  cleanup disabled by default. Protect active entries.
 
 ## API and outcomes
 
@@ -58,16 +95,18 @@ assets, metrics and opening folders. Count verified operations separately from r
 - Separate implementation, tested environments and live eligibility in guides and capability queries. Record version,
   platform, configuration, interface prerequisites, license and upstream defects. Distinguish unknown, unsupported,
   unlicensed, unverified and defective behavior even on HTTP success or empty output.
-- Validate typed inputs and external responses. Retain unknown fields and events where possible and represent unknown enum
-  values explicitly. Patch only supplied fields. Coordinate same-resource writes within a client. Use upstream revisions or
+- Validate external responses. Retain unknown fields and events where possible and represent unknown enum
+  values explicitly. Coordinate same-resource writes within a client. Use upstream revisions or
   conflict handling between managers without promising cross-process locks or transactions. Separate saved, restart pending,
   effective and partially failed changes.
 - Return matchable errors through `Result` for connection, HTTP, application body, authentication, authorization,
   compatibility, conflict, timeout and uncertain outcome. Keep useful upstream causes with secrets redacted. Ordinary failures
   must never panic or terminate the host.
 - Provide handles for observable long tasks with progress and completion waits. Cancelling a wait leaves submitted work
-  outstanding. Issue a separate stop only where supported. Bound retries to proven safe operations and reconcile uncertain
-  mutations before any repeat. Let callers consume event streams. Offer bounded, disableable reconnect with cursors where
+  outstanding. Issue a separate stop only where supported. Retry only allowlisted idempotent reads within the device budget,
+  never HTTP 4xx/5xx or TLS rejection. Preserve `MutationOutcomeUnknown` and
+  the original result after uncertain dispatch. Reconcile before any new write.
+  Offer bounded, disableable event reconnect with cursors where
   available. Report gaps explicitly. Never replay writes, change credentials or restart on reconnect. Report unexpected
   process exits and expose explicit restart. Keep supervision recipes in examples first.
 - Stream large files. Page or cap lists as supported. Bound queues, logs, reconnects and caches with documented or
@@ -127,12 +166,13 @@ assets, metrics and opening folders. Count verified operations separately from r
 - Accept each module against interface sources, typed calls, prerequisites, responses, readback, effects, failures and
   recovery. Test free use, license denial and authorized effects separately under
   [testing-and-isolation.md](testing-and-isolation.md). Missing resources stay unverified. Require agreed features, platforms,
-  docs and examples to meet their gates. Document every breaking change in a complete `0.1 → 0.2` migration guide for `0.2.0`.
-  Maintain SemVer compatibility throughout `0.2.x`. Follow [release-and-packaging.md](release-and-packaging.md) for
+  docs and examples to meet their gates. Document every breaking change in the
+  [0.3.0 migration guide](../public/migration-0.2-to-0.3.md).
+  Maintain SemVer compatibility throughout `0.3.x`. Follow [release-and-packaging.md](release-and-packaging.md) for
   formatting, lint, builds, examples, documentation, licensing and package integrity. Keep current behavior and important
   changes documented. Publish only verified, sanitized research and synthetic examples.
 
-## User-visible language
+## User-Visible Language
 
 Write natural English for developers, end users and maintainers across library output,
 errors and causes, warnings, prompts, confirmations, success, progress, cancellation,

@@ -3,72 +3,74 @@
 Use this guide to review a change against observable behavior. Cite the affected
 caller, boundary or test when rejecting a change. Line count alone proves little.
 
-## Nine Constitutional Principles (Audit Rubric)
+## Review principles
 
-| Principle | Pass signal | Reject trigger |
+Apply all twelve principles independently. A simpler implementation must preserve
+each applicable L1 safeguard and the evidence that establishes it.
+
+| # & Principle | Pass signal | Reject trigger |
 | --- | --- | --- |
-| Keep code clear | The normal path reads in order and failure states remain visible. | Dense branches hide outcomes or a wrapper only forwards to one implementation. |
-| Share implementation | Two or more sites enforcing one contract call the same implementation. | Callers copy validation or security decisions. |
-| Remove redundancy | One source owns each decision and obsolete branches leave with the change. | A second table, default or dead path can drift. |
-| Trust validated types | Boundaries validate input once and internal code uses the resulting type. | Layers recheck an invariant without new input or suppress a failure. |
-| Prefer proven tools | Rust standard APIs or existing crates implement the required semantics. | Custom parsing or a new dependency duplicates available behavior. |
-| Preserve security | Each applicable L1 safeguard has independent evidence. | Simpler code weakens even one protection or overstates verification. |
-| Keep maintenance local | Names describe behavior, errors retain causes and each exact pin cites a reproducible compile-time ABI assertion. | A generic error erases the failing operation or an exact pin lacks a reproducible compile-time ABI assertion. |
-| Retire legacy code | Caller and platform checks establish a migration path. | An ownerless shim, obsolete milestone or unexplained identifier survives. |
-| Fix root causes | A controlled comparison demonstrates the fix at the responsible boundary. | A platform exemption, extra wait or later success hides the original defect. |
+| 1. Host control | One framework-independent async crate uses caller Tokio and feature flags. Connecting, downloading, starting, stopping and upgrading require explicit runtime requests. | Builds touch the engine, the SDK implements sync, UI or CLI, or it takes over business authentication, encryption, models, deployment or host globals. |
+| 2. Evidence | Pin the verified official engine. Separate implementation, tested conditions and current entitlement. Record build, dispatch, reply and independently verified effects separately. | Silent version trials, invented enum meanings, HTTP 200, readback or idle state standing in for success, or a weaker check or longer wait masking a defect. |
+| 3. Typed intent | Validate values, combinations and target state. Preserve legacy reads, narrow options by use case and distinguish omission, clearing, unregistering and disk deletion. Raw calls declare effects and share trust and limits. | Implicit conversion, width-dependent wire values, broad options, lossy or normalized local paths, or inferred remote path style. |
+| 4. Ownership | Separate borrowed control from managed lifecycle. Require authenticated readiness, locked private state, matching device, program and generation, then confirmed tree exit and state release before reuse. | Treating a shutdown reply as exit, killing by name or taking over unknown configuration, ambiguous instances or unowned nonempty state. |
+| 5. Handles and trust | Protect the full path chain, check open handles, permissions and Windows DACLs, then publish atomically from private staging. Verify target, length, pinned SHA-256 and executable headers. Require strict TLS by default and explicit trust and proxy choices. | Reopening a verified archive by name, overwriting protected files, trusting a pathname across replacement, insecure downgrade or ambient proxy. |
+| 6. Single submission | Serialize client writes, check target and conflicts, preserve original evidence and reconcile uncertainty read-only. Retry only allowlisted idempotent reads within the device budget and original deadline. | Transport retries or redirects, retrying HTTP 4xx/5xx or TLS refusals, replay after cancellation, timeout or failed readback, cross-writer transaction claims or unverified resume. |
+| 7. Bounded resources | Check known limits before allocation, meter reads with checked arithmetic and stream large files. Bound resident counts, bytes, depth, workers, handles and queues. Share deadlines through verification. | Transparent decompression, duplicate large buffers, blocking Tokio, uncapped retry or reaper state, or automatic cleanup by default or of in-use data. |
+| 8. Structured outcomes | Classify failures by cause across domains. Preserve public location, stage, source, original outcome and separate evidence failures. Return typed next actions and isolate callback unwinds. | Panics on ordinary errors, exposed dependency types, parsing prose for decisions or losing a dispatched write when a callback fails. |
+| 9. Private diagnostics | Redact credentials, opaque IDs, paths, messages, receipts and payloads by default. Mask the complete source before clipping. Require explicit plaintext access. | Secret-bearing formatting, lost cause chains, missed JSON escapes or URL userinfo, unescaped controls or bidi controls, or silent truncation. |
+| 10. One owner per decision | Keep the normal path linear. Share repeated contracts, trust unchanged validated values and keep domain policy local. Prefer std and existing crates. | Dead paths, pass-through wrappers, duplicate policy, unjustified pins or widening unsafe scope beyond reviewed native blocks with individual `// SAFETY:` justifications. |
+| 11. High-signal tests | Pair positive and negative behavioral controls at the lightest sufficient layer. Isolate fixtures, preserve first failures and verify cleanup. Guard inventory, hygiene, public rustdoc contracts, offline snippets and report use. | Fragile implementation checks, sleep-based readiness, live public dependencies in blocking CI, missing prerequisites, early success, zero cases or unregistered skips. |
+| 12. Public delivery | Scan allowlisted English sources and every outgoing commit. Ship only licensed consumer inputs under all three size and count limits. Check links, external baselines, consumers, commit, package digest and acceptance evidence. | Private files, credentials, host paths, symlink inputs, engine binaries, internal CI, oversized inventories, incompatible patches, unmapped breaks or replayed release writes. |
 
-## True Security Floor vs Over-Defensive Bloat
+## Public Input & Output Veto Lines
 
-These nine L1 protections apply independently. Removing redundant work must preserve
-each applicable protection. The right column identifies work to remove.
+Reject a public change that violates any of these contracts.
 
-| Boundary | Preserve | Remove |
-| --- | --- | --- |
-| Credentials | Redact secrets in errors, logs and diagnostics. Never access `.env` files or real local Keychain development credentials. | Wrappers that discard the entire error chain to hide a secret. |
-| Files and archives | Prevent symlink and reparse point traversal, verify opened handles and bound extraction. | Repeated path checks that race the open. |
-| Path semantics | Use native local `Path` and `PathBuf` and explicit remote `PathStyle`. Reject loss. | String round trips and repeated validation of unchanged typed paths. |
-| Private state | Restrict state directories and keys with OS permissions and Windows DACLs. | Speculative cross-process locks without an ownership contract. |
-| Resources | Bound response reads, queues and logs before memory can be exhausted. | Buffering an entire body to check its size twice. |
-| Writes | Never blindly retry. Preserve `MutationOutcomeUnknown` and reconcile before repeating. | Swallowed errors, false success, doubled timeout budgets and arbitrary sleeps. |
-| Native code | Keep `unsafe_code = "deny"` except in minimal reviewed native modules. Justify each block with `// SAFETY:`. | Broad exemptions and layers that only forward unsafe calls. |
-| Isolation | Work in a separate Orca worktree with private build output and dedicated fixtures. Never contact active VerySync. | Compatibility shims that fall back to host state. |
-| Evidence | Distinguish build, transmission, API response and independently verified engine effect. | Counting missing prerequisites, zero cases, skips or unauthorized ignores as passes. |
+- Require validated types at business entries. Reject raw primitives and
+  implicit conversions. Keep input fields private and read-only outputs public.
+  Separate permissive read models from strict high-risk write types.
+  Construct single values first, then validate combinations, including target
+  and merged state when known. Decode persisted credentials and receipts explicitly.
+- Require infallible `*Patch` setters returning `Self`, `is_empty(&self) -> bool`,
+  `selected_field_count(&self) -> usize` and `validate*` methods. Update the
+  applicable `PRIVATE`, `IDS`, `RECEIPTS` and `PATCHES` sets in
+  [check-public-inputs.py](../../.github/scripts/check-public-inputs.py) and extend
+  the [boundary matrix](../../tests/input_validation_contract.rs) with each change.
+- Use `Error` or the existing `admin::GuiLoginError` and `managed::ManagedStartError`
+  at their specific boundaries. `OpaqueError`, `CallbackError`, `ManagedLogError`
+  and `FolderSyncError` carry causal evidence only. Reject parallel business
+  errors or leaked dependency errors. Use only public Rust names for
+  `ErrorLocation` entries, parameters and fields. Reject internal helpers,
+  private fields and JSON wire keys.
+- Exclude dynamic bodies from default `Debug`, `Display` and logs. Use exactly
+  `[REDACTED]` for masked values, no plaintext `Display` on sensitive IDs and
+  only `SafeTextPreview` for display of sensitive text.
+- Forbid bare `unwrap()` in production. Reserve `expect()` for locally provable
+  internal invariants. Mark new public error classifications `#[non_exhaustive]`
+  and register them in [check-error-contracts.py](../../.github/scripts/check-error-contracts.py).
+  Require a nonempty `# Errors` section for every fallible public API and
+  `#[must_use]` on structured workflow reports.
 
-For filesystem operations, protect every traversed component. Use `O_NOFOLLOW`
-or `FILE_FLAG_OPEN_REPARSE_POINT` where applicable and check the resulting handle
-for type and identity before use. A flag on the last component alone cannot protect
-the parent chain. Constrain archive destinations, entry counts and expanded bytes.
+Revalidate only at a new trust boundary. A pathname can change between
+validation and open. Protect every component against links and reparse points
+with `O_NOFOLLOW` or `FILE_FLAG_OPEN_REPARSE_POINT` where applicable. Check
+the open handle's type and identity. A final-component flag leaves parents exposed.
 
-Revalidate when a new trust boundary appears. A validated path can name a different
-object after a concurrent replacement. A typed value passed unchanged between pure
-functions needs no second parser. Keep the check that detects the real change.
+## Shared contracts and dependency approval
 
-## Shared Primitives, Anti-Hand-Rolling & Zero-New-Runtime-Deps Gate
+When two sites enforce the same decision, extract one narrow primitive and
+exercise both callers. Keep single-use logic local. Reads and writes may share
+parsing while requiring separate retry policies. Add no crate for extraction.
+Check std and existing crates on the affected targets and features, including
+failure behavior and resource limits.
 
-1. **Use what ships.** Check Rust `std` and existing production dependencies first.
-   Consider `url` and `percent-encoding` for URL components, `serde` and `serde_json`
-   for wire data, `tokio` and `tokio-util` for asynchronous work, `sha2` for hashing
-   and `reqwest` for HTTP. Verify behavior on the intended targets and features.
-   Check failure handling and resource limits before replacing custom logic.
-
-2. **Share the smallest contract.** When two or more sites enforce the same rule
-   or security decision, move it into one narrow internal primitive. Keep caller
-   policy at each call site. Add no production crate for this extraction.
-   Leave clear single-use logic local. Avoid switch-driven helpers for unrelated
-   contracts. For example, a read and a write may share response parsing while
-   requiring different retry decisions. Exercise both callers after extraction.
-
-3. **Keep new production dependencies at zero.** Compare the full resolved production
-   graph across platforms, optional features and features disabled by default.
-   Include transitive additions. Never promote a development dependency as a shortcut.
-   A crate already present in a test build may still be new to consumers.
-
-   Propose an exception only if no safe equivalent exists. Document the missing
-   guarantee, alternatives tried and affected targets. Supply written evidence for
-   MSRV 1.89, license compatibility with `MIT OR Apache-2.0`, current RustSec
-   findings and measured size impact. Keep the default until the exception is approved.
-
-## Dependency Pinning, Cut-Legacy & No-Patch Rules
+Default to zero new production dependencies. Compare the resolved graph across
+platforms and optional features, including transitive additions and promoted
+dev dependencies. Seek approval only if no safe equivalent exists. Document
+the missing guarantee, alternatives, targets, MSRV 1.89, compatibility with
+`MIT OR Apache-2.0`, current RustSec findings and measured size impact.
+Keep the default pending approval.
 
 ### Exact versions
 
@@ -77,8 +79,8 @@ Require a reproducible compile-time ABI assertion for every exact `=` dependency
 Behavioral evidence may supplement the assertion but cannot replace it.
 Place a comment next to the pin identifying the assertion and what permits removal.
 
-For example, [Cargo.toml](../../Cargo.toml) pins `libc = "=0.2.186"`. On GNU/Linux
-MIPS64, [src/lib.rs](../../src/lib.rs) checks socket constants at compile time.
+For example, [Cargo.toml](../../Cargo.toml) (lines 81-82) pins `libc = "=0.2.186"`. On GNU/Linux
+MIPS64, [src/lib.rs](../../src/lib.rs) (lines 45-49) checks socket constants at compile time.
 
 ```rust
 const _: () = assert!(libc::SOCK_STREAM == 2 && libc::SOCK_DGRAM == 1);
@@ -110,10 +112,10 @@ pass. Record later successes separately so the first failure remains attributabl
 
 **L1** covers production behavior, public APIs, security, state, redaction, isolation,
 package allowlists and Orca safety. Review any change affecting these boundaries
-as L1, including a test or workflow change that alters what a release gate accepts.
+as L1, including any test, script or workflow change that alters what a release gate accepts.
 
 **L2** covers fixtures, CI, diagnostics and hygiene scripts confined to support work.
-Apply all nine principles. Delete unnecessary machinery freely within that scope.
+Apply all twelve principles. Delete unnecessary machinery freely within that scope.
 Reuse SDK capabilities and keep test policy, dependencies and state out of production.
 
 Record the following evidence for each review decision.
@@ -125,29 +127,33 @@ Record the following evidence for each review decision.
 
 ## Shared Internal Foundations Index
 
-Check these five foundations before adding a helper.
+Use the [production module list](../../src/internal/mod.rs) before adding helpers.
 
-| Responsibility | Implementation |
+| Module in `src/internal/` | Shared contract |
 | --- | --- |
-| Digest encoding and parsing | `src/internal/hex_digest.rs` |
-| File locks, private files and atomic publication | `src/internal/fs_safe.rs` |
-| HTTP clients, download sources and transport errors | `src/internal/http.rs` |
-| Retry policy and write outcomes | `src/internal/retry.rs` and `src/internal/workflow.rs` |
-| Timestamp conversion | `src/internal/timestamps.rs` |
+| `callback` | Guard callback construction, polling and drop against unwinds. |
+| `fs_safe` | Lock files, protect private state and publish atomically. |
+| `hex_digest` | Encode and parse hexadecimal digests. |
+| `http` | Configure clients, download sources and transport errors. |
+| `limits` | Define resource ceilings and defaults. |
+| `redact` | Mask sensitive text and prepare safe previews. |
+| `retry` | Classify retryable reads and account for budgets. |
+| `timestamps` | Convert timestamps. |
+| `validate` | Check bounds, paths and authorities. |
+| `worker_pool` | Admit short blocking tasks and back off on lock contention. |
+| `workflow` | Dispatch writes and preserve submission and verification outcomes. |
 
 Keep strict `appconf.yaml` subset parsing in `src/managed/appconf.rs`.
 
 ## Shared Test Primitives
 
-Reuse these cross-module contracts. Keep single-purpose fixtures with their callers
-and leave fault policy to the test. Rust paths below are relative to `tests/common/`.
+Keep fault policy and one-off fixtures local. Start with these contracts under
+`tests/common/` unless a different location is given.
 
-| Responsibility | Implementation and scope |
+| Responsibility | Reuse |
 | --- | --- |
-| Loopback sockets | Use [test_net](../../src/internal/mod.rs) for library tests and [net.rs](../../tests/common/net.rs) for integration fixtures. Both exclude ports 18886 and 21027. The latter also provides UDP allocation and controlled shutdown. |
-| HTTP | [http_wire.rs](../../tests/common/http_wire.rs) frames requests, [mock_server.rs](../../tests/common/mock_server.rs) scripts replies and bounds capture, [concurrent_http.rs](../../tests/common/concurrent_http.rs) owns concurrent servers and [http_proxy.rs](../../tests/common/http_proxy.rs) forwards requests. |
-| Fixture inputs and state | [env.rs](../../tests/common/env.rs) decodes fixture inputs, [test_scripts.rs](../../tests/common/test_scripts.rs) selects interpreters and script directories, [private_fixture_directory.rs](../../tests/common/private_fixture_directory.rs) protects directories and [setting_dat.rs](../../tests/common/setting_dat.rs) bounds native state reads. |
-| Engine ownership | [managed_fixture.rs](../../tests/common/managed_fixture.rs) selects fixed program options, [engine_fixture.rs](../../tests/common/engine_fixture.rs) supplies isolated engines and [lifecycle.rs](../../tests/common/lifecycle.rs) handles restart, shutdown and exit confirmation. |
-| Peers and checks | [private_peer_process.rs](../../tests/common/private_peer_process.rs) owns Python peers, [private_redial.rs](../../tests/common/private_redial.rs) schedules fixture reconnects and [wait.rs](../../tests/common/wait.rs) bounds polling. Use [private_match.rs](../../tests/common/private_match.rs) for value-free checks and [preferences.rs](../../tests/common/preferences.rs) for preference mutation and readback assertions. |
-| Redacted failures | [step_err.rs](../../tests/common/step_err.rs) adds step context, [license_diagnostic.rs](../../tests/common/license_diagnostic.rs) filters license diagnostics, [peer_events.rs](../../tests/common/peer_events.rs) summarizes events and [sync_diagnostics.rs](../../tests/common/sync_diagnostics.rs) reports peer and core observations on failure. |
-| Independent consumers | [consumer_harness.py](../../.github/scripts/consumer_harness.py) builds consumers against a frozen package across repository drivers. |
+| Loopback | Library `test_net` in `src/internal/mod.rs` and integration `net.rs` exclude ports 18886 and 21027. Use the latter for UDP and shutdown. |
+| HTTP | `http_wire.rs` frames requests, `mock_server.rs` bounds capture and scripts replies, `concurrent_http.rs` and `http_proxy.rs` handle concurrency and forwarding. |
+| State and ownership | `private_fixture_directory.rs`, `setting_dat.rs`, `managed_fixture.rs`, `engine_fixture.rs` and `lifecycle.rs` protect state, select programs and confirm exit. |
+| Peers and evidence | `private_peer_process.rs`, `wait.rs`, `private_match.rs`, `step_err.rs` and `sync_diagnostics.rs` own peers, bound waits and report value-free comparisons and failures. |
+| Independent consumers | [consumer_harness.py](../../.github/scripts/consumer_harness.py) builds against a frozen package. |
