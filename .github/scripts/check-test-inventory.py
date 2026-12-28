@@ -964,10 +964,17 @@ def test_sites(crates):
 
 
 def diagnostics(jobs, files, crates, workflows, runners, manifest):
-    for kind in ("inventory", "hygiene"):
-        lines = mandatory(jobs, ("repo-hygiene.yml", "hygiene"), f"Check test {kind}", [])
-        require(lines == [f"python3 -B -S .github/scripts/check-test-{kind}.py"], f"invalid {kind} step")
     hygiene = ("repo-hygiene.yml", "hygiene")
+    for kind in ("inventory", "hygiene"):
+        lines = mandatory(jobs, hygiene, f"Check test {kind}", [])
+        require(lines == [f"python3 -B -S .github/scripts/check-test-{kind}.py"], f"invalid {kind} step")
+    contracts = mandatory(jobs, hygiene, "Check public input and error contracts", [])
+    require(contracts == [
+        "rustup toolchain install 1.99.1 --profile minimal",
+        "cargo +1.99.1 fetch --locked",
+        'python3 -B -S .github/scripts/check-public-inputs.py --export-index "$RUNNER_TEMP/public-index.json"',
+        'python3 -B -S .github/scripts/check-error-contracts.py --index "$RUNNER_TEMP/public-index.json"',
+    ], "invalid public input and error contracts step")
     checkout, first_check = jobs[hygiene][:2]
     actions = [option for option in checkout.options if option.startswith("uses:")]
     require(not checkout.lines and len(actions) == 1

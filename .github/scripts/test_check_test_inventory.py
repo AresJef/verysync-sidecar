@@ -592,6 +592,27 @@ class Inventory(unittest.TestCase):
                         step + "        if: false\n", step + "        continue-on-error: true\n"):
                 self.reject_workflow("quality.yml", step, bad)
 
+    def test_public_input_and_error_contracts_step(self):
+        workflow = "repo-hygiene.yml"
+        name = "Check public input and error contracts"
+        text = self.workflows[workflow]
+        start = text.index(f"      - name: {name}\n")
+        step = text[start:text.index("      - name:", start + 1)]
+        install, fetch, export, consume = step.splitlines(keepends=True)[2:]
+        for bad in ("", step + step, step.replace(name, name + " renamed"),
+                    step.replace("run:", "if: false\n        run:"),
+                    step.replace("run:", "continue-on-error: true\n        run:"),
+                    step.replace(export + consume, consume + export),
+                    step.replace("public-index.json", "wrong.json"),
+                    step.replace(consume, consume.rstrip() + " || true\n"),
+                    step.replace("python3", "echo python3", 1)):
+            self.reject_workflow(workflow, step, bad)
+        for command in (install, fetch, export, consume):
+            self.reject_workflow(workflow, step, step.replace(command, ""))
+        commented = step.replace(consume, "\n          # Read the exported index.\n" + consume)
+        self.workflows[workflow] = text.replace(step, commented)
+        self.check()
+
     def test_guard_steps(self):
         for kind in ("inventory", "hygiene"):
             command = f"python3 -B -S .github/scripts/check-test-{kind}.py"
