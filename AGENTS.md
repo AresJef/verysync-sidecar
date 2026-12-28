@@ -68,6 +68,8 @@ Run from the worktree root in a POSIX shell. Require exit code zero.
   with `export RUSTDOCFLAGS="-D warnings"` (`1.99.1` then `1.89.0`). Run
   [run-dependency-audit.py](.github/scripts/run-dependency-audit.py) online with
   private `RUNNER_TEMP` under `target/`. Offline, mark audit unrun and Quality incomplete.
+- **Before committing**, inspect staged content for private inputs, machine paths
+  and generated files. Stop on any finding.
 - **Before every public push**, verify the public ancestor and run
   `python3 -B .github/scripts/check-repo-hygiene.py --range <verified-public-ancestor>..HEAD`.
   Stop on missing history/checker or any finding. Never bypass hooks
