@@ -133,6 +133,24 @@ label][ignored]
         self.assertEqual(definitions, {"path"})
         self.assertEqual(references, {"path", "missing", "two words"})
 
+    def test_multiline_definitions_only_extend_governance_checks(self):
+        source = """[Guide][Test Label] [Test
+Label][]
+
+[test label]: guide.md
+[test
+label]:
+  <other&amp;guide.md> "Title"
+"""
+        anchors, links, definitions, references = release.markdown_links.governance_document(source)
+        self.assertEqual((anchors, links), (set(), ["guide.md", "other&guide.md"]))
+        self.assertEqual(definitions, {"test label"})
+        self.assertEqual(references, definitions)
+        self.assertEqual(release.markdown_links.markdown_document(source), (set(), ["guide.md"]))
+        files = {"README.md": source.encode(), "guide.md": b""}
+        self.assertEqual(release.check_package_links(files),
+                         {"checked_markdown_files": 2, "checked_relative_links": 1})
+
     def test_reference_labels_are_separate_from_package_counts(self):
         source = """[First   LABEL]: guide.md
 [guide][first label] [First Label][] [other][missing] [typo][]

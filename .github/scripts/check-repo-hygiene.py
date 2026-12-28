@@ -322,9 +322,8 @@ def check_docs(root, tracked, path, text, documents, report):
         return  # Already reported by check_content. NUL is reserved for code spans.
     try:
         if path not in documents:
-            documents[path] = markdown_links.markdown_document(text)
-        _, links = documents[path]
-        definitions, references = markdown_links.reference_labels(text)
+            documents[path] = markdown_links.governance_document(text)
+        _, links, definitions, references = documents[path]
     except ValueError:
         report("invalid-markdown", path)
         return
@@ -349,7 +348,7 @@ def check_docs(root, tracked, path, text, documents, report):
                 source = read_verified(file, info).decode()
                 if "\0" in source:
                     raise ValueError
-                documents[target] = markdown_links.markdown_document(source)
+                documents[target] = markdown_links.governance_document(source)
             if anchor not in documents[target][0]:
                 report("broken-anchor", path)
         except (ValueError, OSError):

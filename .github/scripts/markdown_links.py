@@ -132,8 +132,8 @@ def _masked_prose(source):
     return prose, code
 
 
-def reference_labels(source):
-    """Return normalized definition and explicit full/collapsed reference labels."""
+def governance_document(source):
+    """Collect anchors, destinations and explicit reference labels within paragraphs."""
     prose, code = _masked_prose(source)
 
     def normalize(label):
@@ -142,23 +142,43 @@ def reference_labels(source):
 
     # Keep inline links separate from adjacent labels and ignore their titles.
     title = re.compile(r'''\s*(?:(?:"[^"]*"|'[^']*'|\([^)]*\))\s*)?\)''')
+    opening = re.compile(r"\]\(|^\[([^\[\]]+)\]:", re.MULTILINE)
     definitions = set()
     references = set()
+    targets = []
+    paragraphs = []
     for block in prose.split("\n\n"):
         visible = []
         cursor = 0
-        while (start := block.find("](", cursor)) >= 0:
-            _, end = inline_destination(block, start + 2)
-            closing = title.match(block, end)
-            require(closing, "invalid package link title or closing parenthesis")
-            visible.append(block[cursor:start + 1])
-            cursor = closing.end()
+        while match := opening.search(block, cursor):
+            target, end = inline_destination(block, match.end())
+            if match[1] is None:
+                closing = title.match(block, end)
+                require(closing, "invalid package link title or closing parenthesis")
+                visible.append(block[cursor:match.start() + 1])
+                cursor = closing.end()
+            else:
+                # A definition has no closing ')' delimiter. Reject a partial
+                # destination before recording either the label or the target.
+                require(target and (end == len(block) or block[end].isspace()),
+                        "invalid reference destination")
+                require("<" not in target and ">" not in target, "invalid reference brackets")
+                definitions.add(normalize(match[1]))
+                visible.append(block[cursor:match.end()])
+                cursor = end
+            targets.append(html.unescape(target))
         visible.append(block[cursor:])
-        text = " ".join(visible)
-        for match in re.finditer(r"^\[([^\[\]]+)\]:", text, re.MULTILINE):
-            definitions.add(normalize(match[1]))
-        for match in re.finditer(r"\[([^\[\]]*)\]\[([^\[\]]*)\]", text):
+        paragraphs.append("".join(visible))
+        for match in re.finditer(r"\[([^\[\]]*)\]\[([^\[\]]*)\]", " ".join(visible)):
             references.add(normalize(match[2] or match[1]))
+    text = "\n\n".join(paragraphs)
+    anchors, raw_links = html_links(text)
+    return anchors | heading_anchors(text, code), targets + raw_links, definitions, references
+
+
+def reference_labels(source):
+    """Return normalized definition and explicit full/collapsed reference labels."""
+    _, _, definitions, references = governance_document(source)
     return definitions, references
 
 

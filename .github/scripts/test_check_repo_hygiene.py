@@ -402,6 +402,26 @@ PATH="$ORIGINAL_PATH" exec git "$@"
 """)
         self.check()
 
+    def test_reference_destinations_across_lines(self):
+        guide = "docs/agents-md-refs/testing-and-isolation.md"
+        self.write(guide, "## Test & CI Craft Rules\n")
+        self.git("add", guide)
+        for prefix in ("[test label]: ", "[test\nlabel]: ", "[test\nlabel]:\n  "):
+            for target, rule in [
+                ("missing.md", "relative-link"),
+                (guide + "#test--ci-craft-rules", None),
+                (guide + "#missing", "broken-anchor"),
+                ("", "invalid-markdown"),
+                ("AGENTS.md)", "invalid-markdown"),
+                ("missing(.md", "invalid-markdown"),
+                ("<missing.md", "invalid-markdown"),
+                ("<AGENTS.md>>", "invalid-markdown"),
+            ]:
+                with self.subTest(prefix=prefix, target=target):
+                    self.write("AGENTS.md", f"[Guide][Test Label]\n\n{prefix}{target}\n")
+                    expected = [{"rule": rule, "path": "AGENTS.md"}] if rule else []
+                    self.assertEqual(json.loads(self.check(rule)), {"ok": not rule, "errors": expected})
+
     def test_markdown_diagnostics_hide_destinations(self):
         for source, rule in [
             ("[bad](#privateMarker)", "broken-anchor"),
@@ -420,6 +440,8 @@ PATH="$ORIGINAL_PATH" exec git "$@"
             ("[bad](#privateMarker%ff)", "broken-anchor"),
             ("[text][privateMarker]\n\n[privateMark]: AGENTS.md", "undefined-reference"),
             ("[privateMarker][]", "undefined-reference"),
+            ("[guide][private\nMarker]", "undefined-reference"),
+            ("[private\nMarker][]", "undefined-reference"),
         ]:
             with self.subTest(source=source):
                 self.write("AGENTS.md", source + "\n")
@@ -449,6 +471,8 @@ PATH="$ORIGINAL_PATH" exec git "$@"
             outside = path.rename(self.parent / path.name)
             path.symlink_to(outside, target_is_directory=outside.is_dir())
         self.write("AGENTS.md", "".join(f"[link]({name}#here)\n" for name in targets)
+                   + "".join(f"[test\nlabel {index}]: {name}#here\n"
+                             for index, name in enumerate(targets))
                    + "[one](docs/public/safe.md#here) [two](docs/public/safe.md#here)\n")
         args = SimpleNamespace(check_workspace=False, range=None)
         safe = self.root / "docs/public/safe.md"
@@ -463,7 +487,7 @@ PATH="$ORIGINAL_PATH" exec git "$@"
             self.assertEqual(reads.count(safe), 1)
             for name in targets:
                 self.assertNotIn((self.root / name).resolve(), reads)
-            self.assertEqual(errors.count(("relative-link", "AGENTS.md")), len(targets))
+            self.assertEqual(errors.count(("relative-link", "AGENTS.md")), 2 * len(targets))
             self.assertEqual(errors.count(("broken-anchor", "AGENTS.md")), broken)
 
     def test_manifest_requires_unsafe_code_deny(self):
