@@ -43,6 +43,31 @@ class TestHygiene(unittest.TestCase):
                              ("check-test-inventory.py", "release_domains.py", "run-native-shard.py", "libtest_verify.py"))
 
 
+    def test_unsafe_code_scope(self):
+        for path in ("src/managed/native/os.rs", "src/managed/native/sub/x.rs", "tests/x.rs"):
+            self.assertEqual(guard.rust_findings(path, "#![allow(unsafe_code)] fn f() {}"), [])
+        source = """
+        // #[allow(unsafe_code)]
+        /* #![warn(unsafe_code)] */
+        const TEXT: &str = r#"#[expect(unsafe_code)]"#;
+        #[deny(unsafe_code)]
+        #[allow(dead_code, reason = "unused,unsafe_code,here")]
+        fn f() {}
+        """
+        self.assertEqual(guard.rust_findings("src/client/x.rs", source), [])
+
+    def test_unsafe_code_in_production_and_macros(self):
+        for path in ("src/client/x.rs", "src/managed/native_extra.rs", "src/managed/native.rs",
+                     "src/foo/managed/native/bar.rs", "src/managed/native_extra/x.rs"):
+            for attr in ("#[allow(unsafe_code)]", "#![allow(rust::unsafe_code)]", "#[warn(unsafe_code)]",
+                         "#[expect(unsafe_code)]", "#[allow(dead_code, unsafe_code)]",
+                         "#[cfg_attr(any(a,b), allow(::rust::unsafe_code))]",
+                         "#![cfg_attr(a, inline, cfg_attr(b, warn(/* lint */\nunsafe_code,)))]"):
+                with self.subTest(path=path, attr=attr):
+                    self.assertEqual(guard.rust_findings(path, attr + " fn f() {}"), [(path, 1, "unsafe_code")])
+        source = "macro_rules! make { () => {\n#[allow(unsafe_code)] fn f() {} }; }"
+        self.assertEqual(guard.rust_findings("src/lib.rs", source), [("src/lib.rs", 2, "unsafe_code")])
+
     def test_unsafe(self):
         for source in (
             'TcpListener::bind("127.0.0.1:0")',

@@ -33,7 +33,20 @@ GuiListenerPatch BandwidthPatch RelayServerPatch LocalSyncJobPatch FolderAdvance
 """.split())
 
 
-def extract(document):
+def function_signature(signature):
+    sig = signature.get("sig") if isinstance(signature, dict) else None
+    if not isinstance(sig, dict) or not isinstance(sig.get("inputs"), list):
+        return None
+    for pair in sig["inputs"]:
+        if (not isinstance(pair, list) or len(pair) != 2
+                or not isinstance(pair[0], str) or not isinstance(pair[1], dict)):
+            return None
+    if "output" not in sig or (sig["output"] is not None and not isinstance(sig["output"], dict)):
+        return None
+    return sig
+
+
+def extract(document, profile="rustdoc"):
     """Resolve aliases through module exports. Rustdoc IDs only have meaning within this profile."""
     index = document["index"]
 
@@ -138,6 +151,14 @@ def extract(document):
                 member["name"]: normalize(member["inner"]["assoc_type"]["type"])
                 for member in map(item, block["items"]) if "assoc_type" in member["inner"]
             }
+            # FromStr implementations use different parameter names across public types.
+            if implementation["path"].endswith("::FromStr"):
+                for member in map(item, block["items"]):
+                    if member["name"] == "from_str":
+                        sig = function_signature(member["inner"].get("function"))
+                        if sig is None or len(sig["inputs"]) != 1:
+                            raise ValueError(f"{profile} {path}::from_str malformed signature.sig inputs or output")
+                        implementation["parameter"] = sig["inputs"][0][0]
             symbol["impls"].append(implementation)
     return symbols
 
@@ -186,7 +207,7 @@ def generate():
                     or document["target"]["triple"] != metadata["target"] or document["crate_version"] != version):
                 raise ValueError(f"{profile} unexpected rustdoc identity")
             profiles[profile] = dict(metadata, profile=profile, json_sha256=hashlib.sha256(raw).hexdigest(),
-                                     symbols=extract(document))
+                                     symbols=extract(document, profile))
             profiles[profile]["index_sha256"] = digest(profiles[profile])
     finally:
         shutil.rmtree(directory)
@@ -231,12 +252,22 @@ def raw_types(value):
             yield from raw_types(part)
 
 
-def raw_signatures(symbols):
-    result = set()
+def function_signatures(symbols, violations):
+    signatures = {}
     for path, symbol in symbols.items():
         if symbol["kind"] != "function":
             continue
-        sig = symbol["signature"]["sig"]
+        sig = function_signature(symbol.get("signature"))
+        if sig is None:
+            violations.append(f"{path} malformed signature.sig inputs or output")
+            continue
+        signatures[path] = sig
+    return signatures
+
+
+def raw_signatures(signatures):
+    result = set()
+    for path, sig in signatures.items():
         for position, (_, arg) in enumerate(sig["inputs"]):
             result.update(f"{path} {position} {raw}" for raw in raw_types(arg))
         result.update(f"{path} return {raw}" for raw in raw_types(sig["output"]))
@@ -245,6 +276,7 @@ def raw_signatures(symbols):
 
 def check(symbols, allowed):
     violations = []
+    signatures = function_signatures(symbols, violations)
     types = {path.split("::")[-1] for path, symbol in symbols.items() if symbol["kind"] == "struct"}
     for name in sorted((PRIVATE | IDS | RECEIPTS | PATCHES | {"PinnedVersion"}) - types):
         violations.append(f"missing struct {name}")
@@ -263,16 +295,19 @@ def check(symbols, allowed):
         if name in RECEIPTS and "Deserialize" in traits:
             violations.append(f"{path} implements Deserialize")
         if name.endswith("Patch") and symbol["kind"] == "struct":
-            methods = {key.split("::")[-1]: method["signature"]["sig"] for key, method in symbols.items()
-                       if key.startswith(path + "::") and method["kind"] == "function"}
+            methods = {key.split("::")[-1]: sig for key, sig in signatures.items()
+                       if key.startswith(path + "::")}
             if not {"is_empty", "selected_field_count"} <= methods.keys() or not (
                     {"validate", "validate_for_target"} & methods.keys()):
                 violations.append(f"{path} missing patch introspection or validation")
+            for method, primitive in (("is_empty", "bool"), ("selected_field_count", "usize")):
+                if method in methods and methods[method]["output"] != {"primitive": primitive}:
+                    violations.append(f"{path}::{method} must return {primitive}")
             for method, sig in methods.items():
                 if method not in {"is_empty", "selected_field_count", "validate", "validate_for_target"}:
                     if sig["output"] != {"generic": "Self"}:
                         violations.append(f"{path}::{method} must return Self")
-    actual = raw_signatures(symbols)
+    actual = raw_signatures(signatures)
     violations.extend("unapproved signature " + key for key in sorted(actual - allowed))
     violations.extend("stale exemption " + key for key in sorted(allowed - actual))
     return violations

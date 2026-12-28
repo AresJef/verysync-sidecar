@@ -29,6 +29,7 @@ ALLOCATORS = {
     ".github/diagnostics/hyperv-wire/paired_wire.rs": (TCP,),
 }
 RULES = {
+    "unsafe_code": "weakened unsafe_code lint -> keep exceptions inside src/managed/native/",
     "link": "linked source path -> use a regular file or directory inside the tree",
     "allocator": "unchecked socket allocation -> bind once per bounded iteration and reject both defaults",
     "port": "uncontrolled test port -> use a controlled loopback allocator",
@@ -216,6 +217,20 @@ def rust_findings(path, text, external=False):
 
     def report(index, rule):
         findings.append((path, lines[index] if lines else 1, rule))
+
+    parts = Path(path).parts
+    if parts[:1] == ("src",) and parts[:3] != ("src", "managed", "native") and path.endswith(".rs"):
+        for index, word in enumerate(items):
+            if word != "#":
+                continue
+            start = index + 1 + (items[index + 1] == "!")
+            if items[start] != "[":
+                continue
+            for attr in inventory.attributes(items[start + 1:end(items, start)]):
+                if attr.startswith(("allow(", "warn(", "expect(")):
+                    lints = attr.split("(", 1)[1][:-1].split(",reason=", 1)[0]
+                    if {"unsafe_code", "rust::unsafe_code", "::rust::unsafe_code"}.intersection(lints.split(",")):
+                        report(index, "unsafe_code")
 
     allowed = controlled_bindings(path, items, report)
     whole = path.startswith("tests/") or external or test_cfg(source.crate_cfg)
