@@ -4,11 +4,10 @@ Aligned with: test-craft v1.0.0
 
 ## Worktree and fixture ownership
 
-Keep the main checkout clean. Use a dedicated Orca worktree and its private `<worktree>/target/`
-outside ResilioSync for edits and checks. Record baseline, owner, task, exact paths,
-artifacts and cleanup conditions. Preserve unique work and readable evidence before
-removing only known, inactive paths. Retain anything with uncertain ownership.
-Never create `.worktreeinclude`, share build directories or inject local secrets.
+Apply [workspace isolation](../../AGENTS.md#workspace--isolation). Record the
+baseline, owner, task, exact paths, artifacts and cleanup conditions. Remove
+only known inactive paths after preserving unique evidence. Retain anything
+with uncertain ownership.
 
 Before merging into or pushing to `main`, preserve in-flight work and verify GitHub.
 Repeat the comparison at handoff. Record the primary checkout's branch, package
@@ -20,8 +19,8 @@ you could not verify separately.
 For a read-only review, leave the original workspace unchanged and report the exact
 commit SHA reviewed. Do not sync, switch branches or push.
 
-Never contact, stop or change an active host installation. Use an architecture-matched
-private binary, new persistent state, identity, keys, endpoints and synthetic data
+Use an architecture-matched
+digest-pinned private binary, new persistent state, identity, keys, endpoints and synthetic data
 for each test instance. Verify ownership before any process operation. Never kill by name.
 
 ## Engine tests
@@ -76,6 +75,13 @@ release after exit. Never change the developer host.
 Apply the [engineering review rubric](engineering-craft.md) and reuse the
 [shared test primitives](engineering-craft.md#shared-test-primitives).
 
+Test public behavior, concrete risks and failure boundaries. Merge equivalent
+cases and choose the lightest sufficient layer. Prefer offline units or loopback
+contracts when native effects are irrelevant. Pair valid and invalid inputs,
+assert exact error classifications and redaction, and preserve the first failure.
+Synchronize async tests on explicit observable conditions with deadlines.
+Timers may pace bounded probes. Elapsed time alone never proves readiness.
+
 ### Fast checks from the worktree root
 
 Use Python 3.11 or later. The local commands below share the checks and result
@@ -83,25 +89,37 @@ verifiers used by [repository hygiene](../../.github/workflows/repo-hygiene.yml)
 [Quality](../../.github/workflows/quality.yml) and
 [cross-OS contracts](../../.github/workflows/cross-os-contracts.yml).
 
-- `python3 -B -S .github/scripts/run-fast-checks.py guards` runs the inventory,
-  test hygiene, repository tree checks and standard-library tests. To isolate
-  the last step, run `python3 -B -S .github/scripts/run-python-tests.py --start-dir .github/scripts --pattern 'test_*.py' -v`.
+- `python3 -B -S .github/scripts/run-fast-checks.py guards` runs six steps in order.
+  Run only in the dedicated worktree, never the primary checkout. Rust 1.99.1
+  writes rustdoc data to `<worktree>/target/public-inputs-rustdoc`.
+  1. `check-test-hygiene.py` checks current test sources.
+  2. `check-test-inventory.py` reconciles targets, callers and ignores.
+  3. `check-repo-hygiene.py` checks the public tree.
+  4. `check-public-inputs.py --export-index` builds a temporary public API index.
+  5. `check-error-contracts.py --index` checks the same index.
+  6. `run-python-tests.py` runs the standard-library suite.
+
+  To isolate the last step, run `python3 -B -S .github/scripts/run-python-tests.py --start-dir .github/scripts --pattern 'test_*.py' -v`.
   Inspect actual passes, skips and expected failures. Only use
   `--allow-platform-skips` where the workflow and runner register the platform,
   case and reason.
 - `python3 -B -S .github/scripts/run-fast-checks.py cargo -- cargo +1.99.1 test --test sync_contract --locked --offline`
-  checks one target. Copy the exact named helpers and expectations from its
-  workflow when a suite has ignores or a fixed set of cases.
+  checks one target. For targets with ignores or fixed cases, copy all applicable
+  `--allow-ignored`, `--expect-test` and `--expect-passed` arguments from their
+  workflow before `--`. Match its features, helper names and test filters.
 - After fetching locked dependencies, run
   `python3 -B -S .github/scripts/run-fast-checks.py local` for guards and both
   toolchains' offline Quality tests. Use `--toolchain 1.89.0` for an MSRV-only
   iteration. Complete Quality separately, including the networked audit.
-- Run `python3 -B -S .github/scripts/run-fast-checks.py hosts --baseline /private/path/0.2.0.crate`
+- Run `python3 -B -S .github/scripts/run-fast-checks.py hosts --baseline <external-0.2.0.crate>`
   with the published archive outside the checkout and its locked dependencies cached.
   This uses Rust 1.89.0 by default. Add the same `--baseline` to `local` to run it
   once after the selected toolchains. Plain `local` needs no archive.
-  `check-host-consumers.py` verifies the pin and builds offline. CI also checks
-  the frozen candidate and uses only that candidate after 0.2.0.
+  `check-host-consumers.py` verifies the pin and builds offline. The local baseline
+  command checks B alone. CI pairs the published baseline B with frozen candidate
+  C for `PAIRED_CANDIDATES = {"0.2.0", "0.3.0"}`. For 0.3.0, `--candidate-only`
+  checks only frozen C during editing. B still reuses newer examples and needs
+  a separate fix. Do not claim 0.2.0 consumer parity until B passes independently.
   `host_consumer_probe/managed_host.rs` simulates the managed process on loopback.
   These checks provide no evidence of official engine effects.
 - Optional fixture tests under `.github/scripts/venv_tests/` use a dedicated
@@ -124,7 +142,12 @@ Keep `tests/common/process_window.rs` in the archive for packaged receipt tests.
 
 Assign each Rust target one layer and one `required-features` set in the
 [inventory](../../.github/test-inventory.json). Use its named driver for
-specialized cases and its consumer workflow for package checks.
+specialized cases and its consumer workflow for package checks. Reconcile
+42 targets, 12 packaged targets and 23 registered ignores against the inventory.
+Run [input_validation_contract](../../tests/input_validation_contract.rs) in
+Quality with default and download features and on MSRV without defaults.
+Cover constructor, combination, target and merged-state boundaries, receipt
+decoding, redaction and rejection before dispatch.
 
 | Layer | Evidence and route |
 | --- | --- |
@@ -175,7 +198,8 @@ exceptions. A normal suite that lists a witness as ignored provides no witness r
 ### Required checks
 
 - Use controlled local or loopback fixtures or fixed, digest-verified artifacts for
-  blocking CI and release gates. Restrict live public probes such as wallpaper and
+  blocking Tier 1 CI and release gates. Cover current Rust, MSRV and all-feature
+  builds. Restrict Tier 2 live public probes such as wallpaper and
   upgrade feeds to explicit manual `workflow_dispatch` diagnostics. Never block a
   release on their availability.
 - Set separate deadlines for readiness, each control request, transfer, graceful
@@ -184,7 +208,7 @@ exceptions. A normal suite that lists a witness as ignored provides no witness r
 - Reuse public or internal SDK primitives for protocol parsing, HTTP and cleanup
   in fixtures and helpers. Name targets and cases by observable behavior. Keep
   test policy and dependencies outside production code.
-- Fail required gates on missing prerequisites, zero executed cases, skips or
+- Fail required gates on missing prerequisites, zero executed cases, conditional early returns, skips or
   unauthorized ignores. [Native shards](../../.github/native-shards.json) list
   subprocess helpers as well as specialized cases and control witnesses requiring
   explicit `--ignored` runs by dedicated drivers or in isolated environments.
@@ -254,11 +278,10 @@ observation and cleanup. Registration alone proves neither traversal nor relay.
 
 ## Private credentials and manual live checks
 
-Never read, create, write, copy, keep or commit `.env*` files, `.envrc` files or
-private `tools/` paths. Agents, builds, routine tests and library consumers must
-never access the real local macOS Keychain. Keep private tools and credentials
-out of the public repository, development worktrees, Orca Project Secrets, terminals,
-CI, logs and artifacts. Check sync and backup exclusions independently of Git ignores.
+Apply the [workspace exclusions](../../AGENTS.md#workspace--isolation) to
+manual fixtures too. Library consumers must never access the real local
+macOS Keychain. Exclude private tools and credentials from CI, logs, artifacts
+and development worktrees. Check sync and backup exclusions independently of Git.
 
 Limit manual checks to the authorized target, scope and time window. Before sending
 requests, reject empty, duplicate, ambiguous, invalid or oversized inputs, including

@@ -159,10 +159,40 @@ See [independent receiver tests](../public/controlled-network-acceptance.md).
   headroom (for example, `3s`) in diagnostics. Count cluster configuration
   receipts under `ClusterConfigReceived`, never `ClusterConfig`.
 
+## Implemented compatibility and input policy
+
+These SDK rules describe what code accepts and emits. Record build, request
+dispatch, API status and body, and independently verified engine effects
+separately. Source inspection alone establishes none of those four levels.
+
+- Read and write the native spellings `backuponly` and `autoRepairtMarker`.
+  Accept `{"value":0,"unit":""}` for `minDiskFree`.
+- Allow missing `cleanoutDays` when validating a native `simple` template on
+  read. Leave it absent. An explicit `Simple` write emits the key.
+- Preserve historical `FolderId` values `.` and `..` for read-only inspection.
+  Reject them before dispatch in scan requests and settings previews.
+- For `FolderPeerEncryption` changes, preserve peer order and send the full
+  `devices` array, changing only the selected peer's password.
+- Reject remote dial port `:0` at write boundaries. Local
+  `BindPort::Ephemeral` remains available.
+
+## Risk leads awaiting per-platform native evidence
+
+The repository lacks per-platform native logs for these leads. None qualifies
+as a six-profile finding. Test each with isolated controls and keep unobserved
+effects unknown.
+
+- Check whether FTP/SFTP archive defaults survive restart and apply to new
+  folders. Inspect stored settings and actual archive contents independently.
+- Check whether sparse or reordered PATCH arrays shift `encryptionPassword`
+  between devices. Compare synthetic values by peer identity without logging them.
+- Check the reported HTTP 500 when the engine dials a remote `:0` endpoint.
+  Separate pre-dispatch SDK rejection from any recorded native reply and effect.
+
 ## Measured minimum systems
 
 The first measurements used the released 0.1.0 artifact and matching v2.33.2 engine.
-Retest the 0.2.0 candidate on each native profile under the same evidence requirements.
+Retest the current release candidate (0.3.0) on each native profile under the same evidence requirements.
 Never carry forward a passing verdict. Record the earliest standard hosted system
 that actually passes. Require authenticated management, file effects, restart,
 expected failure, normal exit and ownership cleanup. The

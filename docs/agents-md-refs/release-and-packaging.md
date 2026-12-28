@@ -2,8 +2,9 @@
 
 ## Compatibility and delivery
 
-Keep the complete 0.1 → 0.2 migration guide for the breaking changes in 0.2.0.
-Maintain SemVer compatibility throughout 0.2.x. Follow the
+Document every 0.3.0 break and replacement in the
+[0.2 to 0.3 migration guide](../public/migration-0.2-to-0.3.md).
+Maintain SemVer compatibility throughout 0.3.x. Follow the
 [API compatibility policy](../public/api-compatibility.md) and
 [engineering review rubric](engineering-craft.md). Enforce data protection,
 isolation, native protocols and outcome semantics at every stage.
@@ -21,7 +22,7 @@ current.
    [Git ignores](../../.gitignore). Allow only reviewed public material. Exclude
    credentials, private evidence, local configuration, vendor binaries and build
    output. Inspect tracked files separately because ignores cannot remove them.
-2. Limit the 0.2.x [Cargo include list](../../Cargo.toml) to consumer needs.
+2. Limit the 0.3.x [Cargo include list](../../Cargo.toml) to consumer needs.
    Ship implementation and unit tests in `src/`, contracts and fixtures in `tests/`,
    runnable examples in `examples/`, required catalog metadata in `releases/`,
    guides in `docs/public/` and root manifests, licenses and documentation.
@@ -36,17 +37,27 @@ current.
    Markdown, including nested reference definitions and HTML links and images.
    Decoded paths must stay inside the archive, and same-file and cross-file
    fragments must match a Markdown heading or explicit HTML anchor.
-   The 0.2.x archive must contain zero entries under `scripts/` or `.github/`,
+   The 0.3.x archive must contain zero entries under `scripts/` or `.github/`,
    zero `docs/*.csv` inventories and no `control_loopback_capture.py`.
 4. Preserve the verifier's exact `QUALITY_JOBS` names, `Format, build, lint and docs`
    and `Minimum Rust 1.89`. Keep [repository hygiene](../../.github/workflows/repo-hygiene.yml)
    separate from [Quality](../../.github/workflows/quality.yml).
 
-Compare minimal, default and all features against the pinned external 0.2.0
-archive with `--release-type patch` throughout 0.2.x. Pass frozen package metadata
-via `--identity` to `check-migration-reconciliation.py` for the separate 0.1.1
-and development baseline review. Supply checkout scripts explicitly to the
-unpacked upgrade receipt consumer.
+Use [the compatibility driver](../../.github/scripts/check-control-candidate-compatibility.py)
+with frozen `--candidate` and `--identity` for minimal, default and all features.
+
+- For 0.3.0 use the pinned external published `0.2.0.crate` with
+  `--baseline <path-to-0.2.0.crate> --baseline-identity 0.2.0 --release-type minor`.
+  Reconcile patch diagnostics and rustdoc changes in both directions against
+  the migration appendix. Reject missing, extra or stale mappings.
+- For 0.3.x patches first pin the published `0.3.0.crate`, commit and lockfile
+  checksum. Use that external archive with `--baseline-identity 0.3.0 --release-type patch`.
+  Require zero breaks in every profile. Self-comparison cannot qualify.
+- Keep the historical `0.1.1 -> 0.2.0` and development baseline reconciliation
+  separate. Pass frozen metadata via `--identity` to `check-migration-reconciliation.py`.
+
+Run consumers outside the checkout against the frozen archive. Supply checkout
+scripts explicitly to the unpacked upgrade receipt consumer.
 
 Inspect the manifest with `RUSTUP_TOOLCHAIN=1.89.0 cargo package --no-verify --locked --offline --list`.
 This Cargo option skips compilation for inventory only. Never bypass Git hooks.
@@ -79,8 +90,11 @@ fields and tag target even for existing releases.
 
 Require [repository hygiene](../../.github/workflows/repo-hygiene.yml) to pass
 tree and history leak checks, `.github/scripts/check-test-inventory.py` and the
-current-tree guard `.github/scripts/check-test-hygiene.py`. The release verifier
-must require all of them.
+current-tree guard `.github/scripts/check-test-hygiene.py`. Require exactly one
+unconditional `Check public input and error contracts` step sharing the exported
+rustdoc index between the input and error guards. The release verifier must
+require every step to complete successfully. Missing, duplicate, skipped or
+failed steps block release.
 
 Verify all 61 jobs across 10 lanes. Keep the manual
 [platform matrix](../../.github/workflows/platform-matrix.yml) default at
