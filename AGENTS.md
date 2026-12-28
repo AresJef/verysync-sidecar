@@ -45,7 +45,7 @@
 | --- | --- |
 | Every change, including dependencies and L1/L2 review | [engineering-craft.md](docs/agents-md-refs/engineering-craft.md) |
 | Public inputs (`*Patch`, newtypes, paths, `decode`) | [API boundaries](docs/agents-md-refs/architecture-invariants.md#input-error-and-resource-contracts), [check-public-inputs.py](.github/scripts/check-public-inputs.py) |
-| Public errors, `ErrorLocation`, redaction, copy | [User-visible language](docs/agents-md-refs/architecture-invariants.md#user-visible-language), [error-handling.md](docs/public/error-handling.md), [check-error-contracts.py](.github/scripts/check-error-contracts.py) |
+| Public errors, `ErrorLocation`, redaction, copy | [API boundaries](docs/agents-md-refs/architecture-invariants.md#input-error-and-resource-contracts), [User-visible language](docs/agents-md-refs/architecture-invariants.md#user-visible-language), [error-handling.md](docs/public/error-handling.md), [check-error-contracts.py](.github/scripts/check-error-contracts.py) |
 | Managed lifecycle, process tree, transports | [architecture-invariants.md](docs/agents-md-refs/architecture-invariants.md) |
 | Engine `v2.33.2` quirks, unverified leads, `v2.34+` | [verysync-v2332-limitations.md](docs/agents-md-refs/verysync-v2332-limitations.md) |
 | Tests, fixtures, ignores, merges, pushes and handoffs | [testing-and-isolation.md](docs/agents-md-refs/testing-and-isolation.md), [prepare_engine.rs](tests/fixtures/prepare_engine.rs) |

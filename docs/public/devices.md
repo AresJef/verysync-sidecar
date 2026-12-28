@@ -183,9 +183,10 @@ async fn choose_peer_preferences(
 
 Network-rule syntax is interpreted by the target. The SDK bounds the submitted
 list and text without resolving addresses or changing the controller's routes.
-An explicit `folders().ignored_folders()` selection replaces the whole selected peer's
-list; use the existing single-offer ignore/unignore operations to preserve other
-entries automatically. Unknown ignored-record fields are retained.
+Submitting a patch with `DeviceAdvancedPatch::ignored_folders(...)` through
+`devices().update()` replaces the peer's entire ignored-folder list. Use
+`folders().ignore_offer()` or `folders().unignore()` to preserve other entries
+automatically. Unknown ignored-record fields are retained.
 
 Configuration does not prove automatic introductions, accepted folder data,
 certificate-name enforcement, encrypted transfers, active connection counts or

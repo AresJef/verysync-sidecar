@@ -280,9 +280,11 @@ the same state, verifies identity and configuration, and downloads the complete
 source into a new destination without changing the old partial file. An earlier
 macOS run passed. The current six-profile fault evidence remains required.
 
-Ordinary receive failures flush accepted local writes before returning. A
-deadline can interrupt this flush. On failure or cancellation, a new output can remain empty
-or partial. It is retained for explicit inspection/cleanup. Tokio filesystem
+If the SDK fails to receive the data or you cancel the download, it tries to remove
+the new file. On Unix, a shared parent directory or a change in its ownership can
+leave an empty or partial file behind. Check whether the destination exists and,
+if you received an error, inspect `secondary_error()` for a cleanup failure.
+Do not assume the file remains or that its contents were flushed. Tokio filesystem
 I/O already submitted to its blocking pool can finish after the future is
 dropped. A successful receipt gives the actual flushed byte count and SHA-256;
 it does not establish that another writer left the remote file unchanged.
