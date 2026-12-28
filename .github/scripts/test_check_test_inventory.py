@@ -592,6 +592,38 @@ class Inventory(unittest.TestCase):
                         step + "        if: false\n", step + "        continue-on-error: true\n"):
                 self.reject_workflow("quality.yml", step, bad)
 
+    def test_public_input_and_error_contracts_step(self):
+        workflow = "repo-hygiene.yml"
+        name = "Check public input and error contracts"
+        text = self.workflows[workflow]
+        start = text.index(f"      - name: {name}\n")
+        original = text[start:text.index("      - name:", start + 1)]
+        commands = [line for line in original.splitlines(keepends=True)[2:]
+                    if line.strip() and not line.lstrip().startswith("#")]
+        self.assertEqual(len(commands), 4)
+        export, consume = commands[-2:]
+        commented = original.replace(consume, "\n          # Read the exported index.\n" + consume)
+        for step in (original, commented):
+            self.workflows[workflow] = text.replace(original, step)
+            self.check()
+            lines = step.splitlines(keepends=True)
+            first, second = lines.index(export), lines.index(consume)
+            lines[first], lines[second] = consume, export
+            for bad in ("", step + step, step.replace(name, name + " renamed"),
+                        step.replace("run:", "if: false\n        run:"),
+                        step.replace("run:", "continue-on-error: true\n        run:"),
+                        "".join(lines), step.replace("public-index.json", "wrong.json"),
+                        step.replace(consume, consume.rstrip() + " || true\n"),
+                        step.replace("python3", "echo python3", 1)):
+                self.assertNotEqual(step, bad)
+                self.reject_workflow(workflow, step, bad)
+            for command in commands:
+                self.reject_workflow(workflow, step, step.replace(command, ""))
+            for scalar in (f'"{name}"', f"'{name}'", name + "  # check", f"  {name}  ",
+                           f'  "{name}" # check', name.replace(" and ", "\n          and "),
+                           "|\n          " + name, ">-\n          " + name):
+                self.reject_workflow(workflow, step, step + step.replace(name, scalar))
+
     def test_guard_steps(self):
         for kind in ("inventory", "hygiene"):
             command = f"python3 -B -S .github/scripts/check-test-{kind}.py"

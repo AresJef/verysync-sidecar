@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -16,6 +17,7 @@ import unittest
 from unittest.mock import patch
 
 import test_release_domains as domains
+from test_check_test_hygiene import check_linked_helpers
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = Path(__file__).with_name("publish-github-release.py")
@@ -40,6 +42,112 @@ def metadata():
         "candidate_runs": {lane: {"id": n, "attempt": 2}
                            for n, lane in enumerate(release.ACTION_WORKFLOWS, 1)},
     }
+
+
+class ReleaseHelpers(unittest.TestCase):
+    helpers = ("markdown_links.py", "release_domains.py", "check-control-candidate-compatibility.py",
+               "consumer_harness.py", "run-native-shard.py", "libtest_verify.py")
+
+    def test_linked_helpers(self):
+        check_linked_helpers(self, SCRIPT.name, self.helpers, "--help")
+
+    def test_isolated_import_and_invalid_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scripts = root / ".github/scripts"
+            scripts.mkdir(parents=True)
+            for name in (SCRIPT.name, *self.helpers):
+                shutil.copyfile(SCRIPT.with_name(name), scripts / name)
+
+            result = subprocess.run([sys.executable, "-I", "-B", "-S", scripts / SCRIPT.name, "--help"],
+                                    cwd=root, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            probe = """
+import importlib.util
+import sys
+spec = importlib.util.spec_from_file_location("release", sys.argv[1])
+release = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(release)
+print(len(release.engine_jobs(sys.argv[2], "HEAD")))
+assert "libtest_verify" not in sys.modules
+"""
+
+            def run(*flags):
+                return subprocess.run([sys.executable, *flags, "-B", "-S", "-c", probe,
+                                       scripts / SCRIPT.name, ROOT],
+                                      cwd=root, capture_output=True, text=True, timeout=15)
+
+            marker = root / "imported"
+            mark = f"open({str(marker)!r}, 'w').close()\n"
+            (root / "libtest_verify.py").write_text(mark, "utf-8")
+            for flags in ((), ("-I",)):
+                result = run(*flags)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), "29")
+                self.assertFalse(marker.exists())
+
+            for name in self.helpers:
+                path = scripts / name
+                path.write_text(mark + path.read_text("utf-8"), "utf-8")
+
+            def rejected(path):
+                result = run("-I")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(f"{path.relative_to(root).as_posix()}:1 [link]", result.stderr)
+                self.assertFalse(marker.exists())
+
+            for path in (scripts.parent, scripts, *(scripts / name for name in self.helpers)):
+                target = root / "original"
+                path.rename(target)
+                path.symlink_to(target, target_is_directory=target.is_dir())
+                rejected(path)
+                path.unlink()
+                target.rename(path)
+            helper = scripts / "consumer_harness.py"
+            helper.unlink()
+            rejected(helper)
+            helper.mkdir()
+            rejected(helper)
+
+    def test_verified_dependency_bindings_are_restored(self):
+        existing = {"consumer_harness": object(), "libtest_verify": object()}
+        with patch.dict(sys.modules, existing):
+            self.assertEqual(len(load(SCRIPT).engine_jobs(ROOT, "HEAD")), 29)
+            for name, previous in existing.items():
+                self.assertIs(sys.modules[name], previous)
+
+    def test_reference_labels_in_paragraphs(self):
+        source = """[`Path`][]
+[`Path`]: guide.md
+[read
+more][missing]
+[another][two
+words]
+[broken
+
+label][ignored]
+[inline](guide(a).md "[a][b]") [more](<[c][d]>)
+"""
+        definitions, references = release.markdown_links.reference_labels(source)
+        self.assertEqual(definitions, {"path"})
+        self.assertEqual(references, {"path", "missing", "two words"})
+
+    def test_reference_labels_are_separate_from_package_counts(self):
+        source = """[First   LABEL]: guide.md
+[guide][first label] [First Label][] [other][missing] [typo][]
+`[hidden][code]`
+~~~
+[fenced]: ignored.md
+[ignored][fenced]
+~~~
+"""
+        definitions, references = release.markdown_links.reference_labels(source)
+        self.assertEqual(definitions, {"first label"})
+        self.assertEqual(references, {"first label", "missing", "typo"})
+        files = {"README.md": source.encode(), "guide.md": b""}
+        self.assertEqual(release.check_package_links(files),
+                         {"checked_markdown_files": 2, "checked_relative_links": 1})
 
 
 class HostedEvidence(unittest.TestCase):
@@ -152,16 +260,15 @@ class HostedEvidence(unittest.TestCase):
 
     def test_required_hygiene_steps(self):
         job = self.jobs["hygiene"][0]
-        for name in ("Check test inventory", "Check test hygiene"):
+        for name in ("Check test inventory", "Check test hygiene", "Check public input and error contracts"):
             self.assertIn(name, release.CANDIDATE_ACTION_JOBS["hygiene"]["hygiene"])
-            for conclusion in (None, "failure", "skipped"):
-                with self.subTest(step=name, conclusion=conclusion):
-                    steps = [step for step in job["steps"] if step["name"] != name]
-                    if conclusion is not None:
-                        steps.append(dict(SUCCESS, name=name, conclusion=conclusion))
-                    with patch.dict(job, steps=steps), self.assertRaisesRegex(
-                        ValueError, f"required step: hygiene / {name}$"
-                    ):
+            others = [step for step in job["steps"] if step["name"] != name]
+            step = dict(SUCCESS, name=name)
+            for replacements in ([], [step, step], [dict(step, name=name + " renamed")],
+                                 [dict(step, conclusion="failure")], [dict(step, conclusion="skipped")],
+                                 [dict(step, status="in_progress")]):
+                with self.subTest(step=name, replacements=replacements), patch.dict(job, steps=others + replacements):
+                    with self.assertRaisesRegex(ValueError, f"required step: hygiene / {name}$"):
                         self.verify()
 
     def test_metadata_refusals(self):

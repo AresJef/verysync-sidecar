@@ -351,6 +351,13 @@ def fold_block(lines):
     return "".join(result)
 
 
+def reject_continuation(fields, start, key):
+    for line in fields[start:]:
+        if line.strip() and not line.lstrip().startswith("#"):
+            require(not line.startswith((" ", "\t")), f"unsupported multiline plain {key} scalar")
+            break
+
+
 def steps(text, action=False):
     """Read the repository's indented step lists, literal and folded run scalars."""
     job = "action" if action else None
@@ -395,8 +402,11 @@ def steps(text, action=False):
         commands = []
         options = []
         for j, field_line in enumerate(fields):
-            if field_line.startswith("name: "):
-                name = field_line[6:]
+            if re.match(r"name:(?:\s|$)", field_line):
+                value = field_line[5:].strip()
+                require(value and not value.startswith(("|", ">", "#")), "unsupported step name")
+                reject_continuation(fields, j + 1, "name")
+                name = yaml_string(value)
             elif field_line.startswith("run: "):
                 run = field_line[5:].strip()
                 if run.startswith(("'", '"')):
@@ -419,11 +429,7 @@ def steps(text, action=False):
                     require(width, "empty run block")
                     run = fold_block(body) if run.startswith(">") else "\n".join(body)
                 else:
-                    for sub in fields[j + 1:]:
-                        if not sub.strip() or sub.lstrip().startswith("#"):
-                            continue
-                        require(not sub.startswith((" ", "\t")), "unsupported multiline plain run scalar")
-                        break
+                    reject_continuation(fields, j + 1, "run")
                 run = re.sub(r"[\\`]\n\s*", " ", run)
                 commands.extend(s.strip() for s in run.splitlines()
                                 if s.strip() and not s.lstrip().startswith("#"))
@@ -964,10 +970,17 @@ def test_sites(crates):
 
 
 def diagnostics(jobs, files, crates, workflows, runners, manifest):
-    for kind in ("inventory", "hygiene"):
-        lines = mandatory(jobs, ("repo-hygiene.yml", "hygiene"), f"Check test {kind}", [])
-        require(lines == [f"python3 -B -S .github/scripts/check-test-{kind}.py"], f"invalid {kind} step")
     hygiene = ("repo-hygiene.yml", "hygiene")
+    for kind in ("inventory", "hygiene"):
+        lines = mandatory(jobs, hygiene, f"Check test {kind}", [])
+        require(lines == [f"python3 -B -S .github/scripts/check-test-{kind}.py"], f"invalid {kind} step")
+    contracts = mandatory(jobs, hygiene, "Check public input and error contracts", [])
+    require(contracts == [
+        "rustup toolchain install 1.99.1 --profile minimal",
+        "cargo +1.99.1 fetch --locked",
+        'python3 -B -S .github/scripts/check-public-inputs.py --export-index "$RUNNER_TEMP/public-index.json"',
+        'python3 -B -S .github/scripts/check-error-contracts.py --index "$RUNNER_TEMP/public-index.json"',
+    ], "invalid public input and error contracts step")
     checkout, first_check = jobs[hygiene][:2]
     actions = [option for option in checkout.options if option.startswith("uses:")]
     require(not checkout.lines and len(actions) == 1

@@ -3,32 +3,84 @@
 
 import argparse
 import hashlib
-import html
-from importlib import import_module
 import io
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
-import runpy
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
 import tomllib
-import urllib.parse
+from types import ModuleType
 import urllib.request
 
-from release_domains import CROSS_OS_WORKFLOW, compute_release_digest
 
-compat = import_module("check-control-candidate-compatibility")
+def verified_helpers():
+    """Read the entire import chain before executing any repository code."""
+    scripts = Path(__file__).absolute().parent
+    sources = {}
+    for path in (scripts.parent, scripts, scripts / "markdown_links.py", scripts / "release_domains.py",
+                 scripts / "check-control-candidate-compatibility.py", scripts / "consumer_harness.py",
+                 scripts / "run-native-shard.py", scripts / "libtest_verify.py"):
+        diagnostic = f"{path.relative_to(scripts.parent.parent).as_posix()}:1 [link]"
+        try:
+            info = path.lstat()
+            directory = path in (scripts.parent, scripts)
+            expected = stat.S_ISDIR if directory else stat.S_ISREG
+            if (stat.S_ISLNK(info.st_mode) or not expected(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                sys.exit(f"{diagnostic} invalid release helper path")
+            if not directory:
+                with path.open("rb") as stream:
+                    if not os.path.samestat(info, os.fstat(stream.fileno())):
+                        sys.exit(f"{diagnostic} release helper changed")
+                    sources[path.stem] = compile(stream.read(), str(path), "exec")
+        except OSError as error:
+            sys.exit(f"{diagnostic} {error}")
+    return sources
+
+
+def load_helpers():
+    sources = verified_helpers()
+
+    def load(name):
+        module = ModuleType(name)
+        module.__file__ = sources[name].co_filename
+        exec(sources[name], vars(module))
+        return module
+
+    def load_with_dependency(name, dependency):
+        # Bind the verified sibling only while its importer executes.
+        missing = object()
+        previous = sys.modules.get(dependency, missing)
+        sys.modules[dependency] = load(dependency)
+        try:
+            return load(name)
+        finally:
+            if previous is missing:
+                del sys.modules[dependency]
+            else:
+                sys.modules[dependency] = previous
+
+    compat = load_with_dependency("check-control-candidate-compatibility", "consumer_harness")
+    shard = load_with_dependency("run-native-shard", "libtest_verify")
+    return load("markdown_links"), load("release_domains"), compat, shard
+
+
+markdown_links, release_domains, compat, native_shard = load_helpers()
+require = markdown_links.require
+compute_release_digest = release_domains.compute_release_digest
+
 NATIVE_TARGETS = frozenset(f"{system}-{arch}-standard" for system in ("macos", "windows", "linux")
                            for arch in ("amd64", "arm64"))
 QUALITY_JOBS = frozenset(("Minimum Rust 1.89", "Format, build, lint and docs"))
 ACTION_WORKFLOWS = {
     "quality": "quality.yml",
-    "contracts": CROSS_OS_WORKFLOW,
+    "contracts": release_domains.CROSS_OS_WORKFLOW,
     "hygiene": "repo-hygiene.yml",
     "package": "package-compatibility.yml",
     "release_contracts": "release-contracts.yml",
@@ -59,6 +111,7 @@ CANDIDATE_ACTION_JOBS = {
             "Test repository checks",
             "Check test inventory",
             "Check test hygiene",
+            "Check public input and error contracts",
             "Check repository tree",
             "Check commit history",
         ),
@@ -153,11 +206,6 @@ PACKAGE_REQUIRED = frozenset((
 ))
 
 
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
-
-
 def validate_package_binding(metadata):
     require(metadata["repository"] == "AresJef/verysync-sidecar", "unexpected repository")
     require(metadata["crate"] == "verysync-sidecar", "unexpected crate")
@@ -217,148 +265,8 @@ def archive_members(content, metadata=None):
             yield archive, member
 
 
-def markdown_prose(source):
-    """Remove container prefixes and fenced examples before inline parsing."""
-    fence = None
-    for line in source.splitlines():
-        prefix = re.match(r"^(?:[ \t]*(?:>[ \t]?|(?:[-*+]|\d+[.)])[ \t]+))*", line)[0]
-        line = line[len(prefix):].lstrip()
-        depth = prefix.count(">")
-        if fence and depth < quote_depth:
-            fence = None
-        if fence:
-            if depth == quote_depth and fence.fullmatch(line):
-                fence = None
-            continue
-        opening = re.match(r"^(`{3,}|~{3,})", line)
-        if opening and (opening[1][0] == "~" or "`" not in line[opening.end():]):
-            marker = opening[1]
-            quote_depth = depth
-            fence = re.compile(rf"{marker[0]}{{{len(marker)},}}[ \t]*")
-            yield ""
-        else:
-            yield line
-
-
-def inline_destination(text, start):
-    """Read through balanced parentheses, stopping before an optional title."""
-    while start < len(text) and text[start].isspace():
-        start += 1
-    if text.startswith("<", start):
-        end = text.find(">", start)
-        require(end >= 0 and "\n" not in text[start:end], "invalid package link destination")
-        return text[start + 1:end], end + 1
-    depth = 0
-    end = start
-    while end < len(text) and not text[end].isspace():
-        if text[end] == "(":
-            depth += 1
-        elif text[end] == ")":
-            if not depth:
-                break
-            depth -= 1
-        end += 1
-    require(not depth, "invalid package link parentheses")
-    return text[start:end], end
-
-
-HTML_TAG = re.compile(r"""<([a-z][\w:-]*)\b((?:[^<>"']|"[^"]*"|'[^']*')*)>""", re.I)
-
-
-def html_links(prose):
-    targets = []
-    anchors = set()
-    # Parse quoted attributes as units so text within another attribute cannot
-    # masquerade as a destination. Reject unsupported or incomplete link tags.
-    attribute = re.compile(r"""\s+([\w:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>\x60]+)))?""")
-    for opening in re.finditer(r"<(?:a|img)(?=[\s/>]|$)", prose, re.I):
-        require(HTML_TAG.match(prose, opening.start()), "invalid package link tag")
-    for match in HTML_TAG.finditer(prose):
-        element = match[1].lower()
-        destination = {"a": "href", "img": "src"}.get(element)
-        attributes = match[2].rstrip().removesuffix("/")
-        position = 0
-        seen = set()
-        while attributes[position:].strip():
-            field = attribute.match(attributes, position)
-            if not field:
-                require(not destination, "invalid package link attributes")
-                break
-            position = field.end()
-            key = field[1].lower()
-            value = next((part for part in field.groups()[1:] if part is not None), "")
-            if key == destination:
-                require(value and key not in seen, "invalid package link attribute")
-                targets.append(html.unescape(value))
-            if key in ("id", "name") and value:
-                anchors.add(html.unescape(value))
-            seen.add(key)
-        require(element != "img" or "src" in seen, "invalid package link image")
-    return anchors, targets
-
-
-def heading_anchors(prose, code):
-    headings = set()
-    counts = {}
-    previous = ""
-    for line in prose.splitlines():
-        atx = re.fullmatch(r"#{1,6}[ \t]+(.+)", line)
-        if atx:
-            title = re.sub(r"\s+#+\s*$", "", atx[1])
-        elif previous and re.fullmatch(r"(?:=+|-+)\s*", line):
-            title = previous
-        else:
-            previous = line
-            continue
-        previous = ""
-        title = re.sub(r"</[a-zA-Z][\w:-]*\s*>", "", HTML_TAG.sub("", title))
-        title = re.sub(r"!?\[([^\]]*)\]\[[^\]]*\]", r"\1", title)
-        title = re.sub(r"(?<!\w)(_+)(.+?)\1(?!\w)", r"\2", title)
-        title = re.sub(r"\0(\d+)\0", lambda m: code[int(m[1])], title)
-        base = re.sub(r"[^\w -]", "", html.unescape(title).strip().lower()).replace(" ", "-")
-        slug = base
-        index = counts.get(base, 0)
-        while slug in headings:
-            index += 1
-            slug = f"{base}-{index}"
-        counts[base] = index
-        headings.add(slug)
-    return headings
-
-
-def markdown_document(source):
-    code = []
-
-    def hide_code(match):
-        code.append(match[2])
-        return f"\0{len(code) - 1}\0"
-
-    prose = "\n".join(markdown_prose(source))
-    span = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)", re.DOTALL)
-    prose = "\n\n".join(span.sub(hide_code, block) for block in prose.split("\n\n"))
-    targets = []
-    visible = []
-    cursor = 0
-
-    title = re.compile(r'''\s*(?:(?:"[^"]*"|'[^']*'|\([^)]*\))\s*)?\)''')
-    for match in re.finditer(r"\]\(|^\[[^\]\n]+\]:", prose, re.MULTILINE):
-        target, end = inline_destination(prose, match.end())
-        if match[0] == "](":
-            closing = title.match(prose, end)
-            require(closing, "invalid package link title or closing parenthesis")
-            # Keep the label for heading slugs, but omit destinations and titles.
-            visible.append(prose[cursor:match.start() + 1])
-            cursor = closing.end()
-        targets.append(html.unescape(target))
-
-    visible.append(prose[cursor:])
-    text = "".join(visible)
-    anchors, raw_links = html_links(text)
-    return anchors | heading_anchors(text, code), targets + raw_links
-
-
 def check_package_links(files):
-    documents = {path: markdown_document(content.decode("utf-8"))
+    documents = {path: markdown_links.markdown_document(content.decode("utf-8"))
                  for path, content in files.items() if path.endswith(".md")}
     links = 0
     for path, (_, targets) in documents.items():
@@ -367,22 +275,10 @@ def check_package_links(files):
                 continue
             links += 1
             error = f"invalid package link in {path}: {target}"
-            require(not re.search(r"%(?![0-9a-fA-F]{2})", target), error)
-            location, separator, fragment = target.partition("#")
-            name = urllib.parse.unquote(location.partition("?")[0], errors="strict")
-            require(name or (not location and separator), error)
-            require(not name.startswith("/") and "\\" not in name, error)
-            parts = list(PurePosixPath(path).parent.parts)
-            for part in PurePosixPath(name).parts:
-                if part == "..":
-                    require(parts, error)
-                    parts.pop()
-                else:
-                    parts.append(part)
-            resolved = "/".join(parts) if name else path
+            resolved, fragment = markdown_links.relative_destination(path, target, error)
             require(resolved in files, error)
-            if separator:
-                anchor = urllib.parse.unquote(fragment, errors="strict")
+            if fragment is not None:
+                anchor = markdown_links.decode_fragment(fragment)
                 require(anchor and resolved in documents and anchor in documents[resolved][0], error)
     return {"checked_markdown_files": len(documents), "checked_relative_links": links}
 
@@ -556,8 +452,7 @@ def engine_jobs(repo, source):
     raw = subprocess.check_output(["git", "--no-replace-objects", "-C", str(repo), "show",
                                    f"{source}:.github/native-shards.json"])
     manifest = json.loads(raw)
-    expand = runpy.run_path(str(Path(__file__).with_name("run-native-shard.py")))["expected_jobs"]
-    jobs = expand(manifest)
+    jobs = native_shard.expected_jobs(manifest)
     require(manifest["schema_version"] == 1 and manifest["workflow"] == ".github/workflows/engine-tests.yml" and len(jobs) == 29
             and all(jobs.values()), "invalid native job roster")
     return jobs
