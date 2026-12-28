@@ -1,5 +1,6 @@
 """Synthetic public contract and Markdown mutations."""
 from importlib import import_module
+from itertools import product
 from pathlib import Path
 import tempfile
 import unittest
@@ -24,11 +25,11 @@ class Errors(unittest.TestCase):
         for name in guard.CORE_VARIANTS:
             self.symbols["Error::" + name] = dict(kind="variant")
         for path in guard.HELPERS:
-            self.symbols[path] = dict(kind="function", signature={"sig": {"output": None}})
+            self.symbols[path] = dict(kind="function", signature={"sig": {"inputs": [], "output": None}})
         result = resolved("core::result::Result", {"generic": "T"}, resolved("verysync_sidecar::Error"))
         self.symbols["Result"] = dict(kind="type_alias", signature={"type": result})
         self.api = dict(kind="function", docs="# Errors\nInvalid input.",
-                        signature={"sig": {"output": {"resolved_path": {"path": "verysync_sidecar::Result"}}}})
+                        signature={"sig": {"inputs": [["request", {}]], "output": resolved("verysync_sidecar::Result")}})
         self.symbols["Client::send"] = self.api
         self.assertEqual(guard.check(self.symbols), [])
 
@@ -83,7 +84,7 @@ class Errors(unittest.TestCase):
 
     def test_conversion_error_identity(self):
         for trait, associated in (("TryFrom", "Error"), ("FromStr", "Err")):
-            impl = dict(path="core::" + trait, associated={associated: {"primitive": "str"}})
+            impl = dict(path="core::" + trait, parameter="input", associated={associated: {"primitive": "str"}})
             self.symbols["Id"] = dict(kind="struct", impls=[DEBUG, impl])
             self.assertIn(trait, guard.check(self.symbols)[0])
             impl["associated"][associated] = {"resolved_path": {"path": "verysync_sidecar::Error"}}
@@ -174,6 +175,120 @@ class Errors(unittest.TestCase):
             self.assertIn("Client::subscribe_events", problems[0])
             self.assertIn(":5 unknown public entry ControlOperationResult::operation_summary", problems[1])
             self.assertIn(":6 unknown public entry ControlOperationResult::operation_summary", problems[2])
+
+    def locations(self, source, *others):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "lib.rs").write_text(source)
+            return list(guard.location_errors(root, self.symbols, *others))
+
+    def test_public_parameters_and_fields(self):
+        self.symbols["Record::id"] = dict(kind="struct_field", visibility="public")
+        self.symbols["Event::Changed"] = dict(kind="variant")
+        self.symbols["Event::Changed::time"] = dict(kind="struct_field", visibility="default")
+        self.symbols["Record::secret"] = dict(kind="struct_field", visibility="default")
+        receiver = ["self", {"borrowed_ref": {"is_mutable": False, "type": {"generic": "Self"}}}]
+        self.symbols["Record::pattern"] = dict(kind="function", signature={"sig": {
+            "inputs": [receiver], "output": {"primitive": "bool"}}})
+        self.symbols["Record::label"] = dict(kind="function", signature={"sig": {
+            "inputs": [["self", {"generic": "Self"}], ["value", {}]], "output": {"generic": "Self"}}})
+        for method in ("validate", "validate_for_target"):
+            self.symbols["Record::" + method] = dict(kind="function", signature={"sig": {
+                "inputs": [receiver], "output": None}})
+        self.assertEqual(self.locations("""
+            context!("Client::send", stage(a, b), Some(/*input*/ r#"request"#));
+            ErrorLocation::new(
+                "Record::validate", Some("label"),).detail(Some("id"), None);
+            context!("Record::validate_for_target", Validate, Some("id"));
+            location.detail(Some("time"), None).detail(Some(r"pattern"), None);
+            location.detail(None, Some(0));
+            ErrorLocation::new(entry, parameter).detail(Some(field), index);
+            ErrorLocation::new(concat!(stringify!($name), "::parse"), Some("value"));
+        """), [])
+        for value in ("apiKey", "useTLS", "encryptionPassword", "_private", "a-b", "a.b", "extra",
+                      "backuponly", "secret", "label", "self"):
+            with self.subTest(value=value):
+                errors = self.locations(f'context!("Client::send", Validate, Some("{value}"));'
+                                        f'location.detail(Some("{value}"), None);')
+                self.assertEqual(len(errors), 2)
+                self.assertIn("parameter", errors[0])
+                self.assertIn("field", errors[1])
+        for value in ("pattern", "secret", "self", "validate", "selected_field_count", "is_empty"):
+            errors = self.locations(f'ErrorLocation::new("Record::validate", Some("{value}"))')
+            self.assertEqual(len(errors), 1)
+            self.assertIn("unknown public parameter", errors[0])
+
+    def test_trait_parameter_pairing(self):
+        self.symbols["admin::OfficialAccountStatus"] = dict(kind="enum", impls=[
+            {"path": "core::convert::TryFrom", "parameter": "value"},
+            {"path": "core::str::traits::FromStr", "parameter": "text"}])
+        self.symbols["OnlyParse"] = dict(kind="struct", impls=[
+            {"path": "core::str::traits::FromStr", "parameter": "value"}])
+        self.assertEqual(self.locations('context!("OnlyParse::from_str", Validate, Some("value"))'), [])
+        errors = self.locations('context!("OnlyParse::from_str", Validate, Some("text"))')
+        self.assertIn("unknown public parameter", errors[0])
+        for method, valid, wrong in (("try_from", "value", "text"), ("from_str", "text", "value")):
+            prefix = f'ErrorLocation::new("OfficialAccountStatus::{method}", '
+            self.assertEqual(self.locations(prefix + f'Some("{valid}"))'), [])
+            errors = self.locations(prefix + f'Some("{wrong}"))')
+            self.assertEqual(len(errors), 1)
+            self.assertIn("unknown public parameter", errors[0])
+        self.assertIn("unknown public entry", self.locations('context!("OnlyParse::try_from", Validate, Some("value"))')[0])
+
+    def test_try_from_rejects_stale_parameter(self):
+        self.symbols["admin::OfficialAccountStatus"] = dict(kind="struct", impls=[
+            {"path": "core::convert::TryFrom", "parameter": "payload"}])
+        self.assertEqual(self.locations('context!("OfficialAccountStatus::try_from", Validate, Some("payload"))'), [])
+        errors = self.locations('context!("OfficialAccountStatus::try_from", Validate, Some("value"))')
+        self.assertEqual(len(errors), 1)
+        self.assertIn("unknown public parameter", errors[0])
+
+    def test_conversion_index_requires_parameter(self):
+        for trait, method, key in (("TryFrom", "try_from", "Error"), ("FromStr", "from_str", "Err")):
+            impl = dict(path="core::" + trait, associated={key: {"resolved_path": {"path": "verysync_sidecar::Error"}}})
+            self.symbols["Id"] = dict(kind="struct", impls=[DEBUG, impl])
+            expected = [f"Id::{method} missing or invalid parameter"]
+            self.assertEqual(guard.check(self.symbols), expected)
+            for parameter in (None, [], "", " ", "a-b", "_", "self"):
+                with self.subTest(trait=trait, parameter=parameter):
+                    impl["parameter"] = parameter
+                    self.assertEqual(guard.check(self.symbols), expected)
+
+    def test_profile_union_and_short_names(self):
+        def function(arg):
+            return dict(kind="function", signature={"sig": {"inputs": [[arg, {}]], "output": None}})
+
+        self.symbols["a::Client<'a>::send"] = function("first")
+        self.symbols["b::Client::send"] = function("second")
+        self.symbols["a::publish"] = function("message")
+        other = {"a::Client<'_>::send": function("third")}
+        self.assertEqual(self.locations("""
+            context!("a::Client::send", Validate, Some("first"));
+            context!("a::Client::send", Validate, Some("third"));
+            context!("Client::send", Validate, Some("second"));
+            context!("publish", Validate, Some("message"));
+        """, other), [])
+        errors = self.locations('context!("a::Client::send", Validate, Some("second"))', other)
+        self.assertIn("unknown public parameter", errors[0])
+
+    def test_literal_boundaries(self):
+        errors = self.locations(r"""
+            ErrorLocation::new(concat!("A", "::parse"), Some("apiKey"));
+            ErrorLocation::new("Client::se\x6ed", None);
+            context!("Client::send", Validate, Some("re\x71uest"));
+            location.detail(Some("i\x64"), None);
+        """)
+        self.assertEqual([error.split("lib.rs:")[1] for error in errors], [
+            "2 invalid public parameter", "3 unsupported entry string escape",
+            "4 unsupported parameter string escape", "5 unsupported field string escape"])
+
+    def test_all_marker_spellings_without_source_echo(self):
+        variants = ["[" + "".join(chars) + "]" for chars in product(*[(c, c.upper()) for c in "redacted"])]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "lib.rs"
+            path.write_text("redacted REDACTED_MARKER [RED [REDACTED]\nprivate " + " ".join(variants))
+            self.assertEqual(list(guard.redaction_errors(root)), [f"{path}:2 nonstandard redaction marker"] * 255)
 
     def test_foreign_errors_and_marker(self):
         for ty in ("reqwest::Error", "rustls::error::Error", "serde_json::Error", "rmpv::decode::Error",

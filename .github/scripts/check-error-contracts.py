@@ -1,10 +1,11 @@
 """Verify public error types, redaction and fallible API documentation."""
 import argparse
+from collections import defaultdict
 from importlib import import_module
 from pathlib import Path
 import re
 
-from release_domains import literal, tokens_with_lines
+from release_domains import CLOSE, literal, tokens_with_lines
 
 public = import_module("check-public-inputs")
 ENUMS = set("""
@@ -176,9 +177,11 @@ def check(symbols):
             trait = impl["path"].split("::")[-1]
             if trait == "Error" and path not in DEDICATED | EVIDENCE | {"Error"}:
                 errors.append(f"unexpected error implementation {path}")
-            if trait in {"TryFrom", "FromStr"}:
+            if trait in public.CONVERSION_METHODS:
+                if not public.valid_parameter(impl.get("parameter")):
+                    errors.append(f"{path}::{public.CONVERSION_METHODS[trait]} missing or invalid parameter")
                 key = "Error" if trait == "TryFrom" else "Err"
-                error = impl["associated"].get(key) or {}
+                error = impl.get("associated", {}).get(key) or {}
                 if error.get("resolved_path", {}).get("path") != "verysync_sidecar::Error":
                     errors.append(f"{path} {trait} must return verysync_sidecar::Error")
         for ty in paths([item.get("signature"), item.get("impls")]):
@@ -210,41 +213,136 @@ def check(symbols):
     return errors
 
 
-def location_errors(source, symbols):
-    entries = set()
-    for path, item in symbols.items():
-        # Lifetime parameters do not specialize a client. Concrete type
-        # arguments must stay attached to their methods in location names.
-        name = re.sub(r"<'\w+(?:,\s*'\w+)*>", "", path)
-        if item["kind"] in {"function", "struct", "enum"}:
-            entries.add(name)
-            # Free functions can use their unqualified name. Methods retain the owner.
+def location_index(configurations):
+    parameters = defaultdict(set)
+    candidates = defaultdict(set)
+    writable = defaultdict(set)
+    fields = set()
+    for symbols in configurations:
+        for path, item in symbols.items():
+            # Erase lifetimes only. Concrete generic arguments identify distinct methods.
+            name = re.sub(r"<'\w+(?:,\s*'\w+)*>", "", path)
             owner, _, member = name.rpartition("::")
-            if owner.islower():
-                entries.add(member)
-        for impl in item.get("impls", []):
-            trait = impl["path"].split("::")[-1]
-            if trait in {"FromStr", "TryFrom"}:
-                entries.add(name + ("::from_str" if trait == "FromStr" else "::try_from"))
-    entries.update("::".join(name.split("::")[-2:]) for name in entries.copy())
+            kind = item["kind"]
+            if kind == "struct_field":
+                if item["visibility"] == "public" or symbols.get(owner, {}).get("kind") == "variant":
+                    fields.add(member)
+                    writable[owner].add(member)
+            if kind == "function":
+                sig = item["signature"]["sig"]
+                inputs = sig["inputs"]
+                parameters[name].update(arg for arg, _ in inputs if arg != "self")
+                if inputs and inputs[0][0] == "self":
+                    receiver = inputs[0][1].get("borrowed_ref")
+                    if len(inputs) == 1 and receiver and not receiver.get("is_mutable"):
+                        fields.add(member)
+                    if len(inputs) > 1 and sig["output"] == {"generic": "Self"}:
+                        writable[owner].add(member)
+            elif kind in {"struct", "enum"}:
+                parameters.setdefault(name, set())
+            for impl in item.get("impls", []):
+                trait = impl["path"].split("::")[-1]
+                method = public.CONVERSION_METHODS.get(trait)
+                # check() reports invalid metadata separately for each profile.
+                if method and public.valid_parameter(impl.get("parameter")):
+                    parameters[name + "::" + method].add(impl["parameter"])
+
+    for name, inputs in parameters.items():
+        owner, _, member = name.rpartition("::")
+        if member in {"validate", "validate_for_target"}:
+            inputs.update(field for field in writable[owner]
+                          if field not in {"extra", "is_empty", "selected_field_count"}
+                          and not field.startswith("validate"))
+        candidates[name].add(name)
+        if owner.islower():
+            candidates[member].add(name)
+        # Split the module prefix before any concrete generic arguments.
+        if owner:
+            base, bracket, args = owner.partition("<")
+            short_owner = base.split("::")[-1] + bracket + args
+            candidates[short_owner + "::" + member].add(name)
+    return parameters, candidates, fields
+
+
+def call_arguments(words, opening):
+    """Return half-open argument spans, preserving nested expressions and line indices."""
+    stack = [CLOSE[words[opening]]]
+    start = opening + 1
+    args = []
+    for index in range(start, len(words)):
+        word = words[index]
+        if word in CLOSE:
+            stack.append(CLOSE[word])
+        elif word == stack[-1]:
+            stack.pop()
+            if not stack:
+                if start < index:
+                    args.append((start, index))
+                return args
+        elif word == "," and len(stack) == 1:
+            args.append((start, index))
+            start = index + 1
+    raise ValueError("unbalanced location call")
+
+
+def location_errors(source, *configurations):
+    parameters, candidates, fields = location_index(configurations)
     for path in source.rglob("*.rs"):
         items = list(tokens_with_lines(path.read_text(encoding="utf-8")))
         words = [word for word, _ in items]
         for index, (word, line) in enumerate(items):
-            if not word.startswith(('"', 'r"', 'r#')):
+            if word != "(":
                 continue
-            if (words[index - 3:index] == ["context", "!", "("]
-                    or words[index - 5:index] == ["ErrorLocation", ":", ":", "new", "("]):
-                entry = literal(word)
-                if entry not in entries:
-                    yield f"{path}:{line} unknown public entry {entry}"
+            if words[index - 2:index] == ["context", "!"]:
+                position = 2
+            elif words[index - 4:index] == ["ErrorLocation", ":", ":", "new"]:
+                position = 1
+            elif words[index - 2:index] == [".", "detail"]:
+                position = 0
+            else:
+                continue
+            args = call_arguments(words, index)
+            entry = None
+            if position and args:
+                start, stop = args[0]
+                if stop == start + 1 and words[start].startswith(('"', 'r"', 'r#')):
+                    try:
+                        entry = literal(words[start])
+                    except ValueError:
+                        yield f"{path}:{items[start][1]} unsupported entry string escape"
+                        continue
+                    if entry not in candidates:
+                        yield f"{path}:{items[start][1]} unknown public entry {entry}"
+                        continue
+            if len(args) <= position:
+                continue
+            start, stop = args[position]
+            arg = words[start:stop]
+            if (arg[:2] != ["Some", "("] or arg[3:] not in ([")"], [",", ")"])
+                    or not arg[2].startswith(('"', 'r"', 'r#'))):
+                continue
+            role = "parameter" if position else "field"
+            location = f"{path}:{items[start + 2][1]}"
+            try:
+                value = literal(arg[2])
+            except ValueError:
+                yield f"{location} unsupported {role} string escape"
+                continue
+            if value == "extra" or not re.fullmatch("[a-z][a-z0-9_]*", value):
+                yield f"{location} invalid public {role}"
+            elif not position and value not in fields:
+                yield f"{location} unknown public field"
+            # Nonliteral entries such as concat! have lexical evidence only.
+            elif entry is not None and not any(value in parameters[name] for name in candidates[entry]):
+                yield f"{location} unknown public parameter"
 
 
 def redaction_errors(source):
     for path in source.rglob("*.rs"):
         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            if "[redacted]" in line:
-                yield f"{path}:{number} lowercase redaction marker"
+            for marker in re.finditer(r"\[redacted\]", line, re.I):
+                if marker[0] != "[REDACTED]":
+                    yield f"{path}:{number} nonstandard redaction marker"
 
 
 def main():
@@ -252,12 +350,13 @@ def main():
     parser.add_argument("--index", type=Path)
     args = parser.parse_args()
     errors = list(redaction_errors(public.ROOT / "src"))
-    profiles = public.load_index(args.index)
-    entries = {}
+    try:
+        profiles = public.load_index(args.index)
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
     for profile, data in profiles.items():
-        entries.update(data["symbols"])
         errors.extend(f"{profile} {message}" for message in check(data["symbols"]))
-    errors.extend(location_errors(public.ROOT / "src", entries))
+    errors.extend(location_errors(public.ROOT / "src", *(data["symbols"] for data in profiles.values())))
     if errors:
         raise SystemExit("\n".join(errors))
     print("Public error contracts passed for minimal, default and all.")
