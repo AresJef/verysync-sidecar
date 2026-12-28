@@ -46,7 +46,7 @@ def metadata():
 
 class ReleaseHelpers(unittest.TestCase):
     helpers = ("markdown_links.py", "release_domains.py", "check-control-candidate-compatibility.py",
-               "consumer_harness.py")
+               "consumer_harness.py", "run-native-shard.py", "libtest_verify.py")
 
     def test_linked_helpers(self):
         check_linked_helpers(self, SCRIPT.name, self.helpers, "--help")
@@ -59,25 +59,48 @@ class ReleaseHelpers(unittest.TestCase):
             for name in (SCRIPT.name, *self.helpers):
                 shutil.copyfile(SCRIPT.with_name(name), scripts / name)
 
-            def run():
-                return subprocess.run([sys.executable, "-I", "-B", "-S", scripts / SCRIPT.name, "--help"],
+            result = subprocess.run([sys.executable, "-I", "-B", "-S", scripts / SCRIPT.name, "--help"],
+                                    cwd=root, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            probe = """
+import importlib.util
+import sys
+spec = importlib.util.spec_from_file_location("release", sys.argv[1])
+release = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(release)
+print(len(release.engine_jobs(sys.argv[2], "HEAD")))
+assert "libtest_verify" not in sys.modules
+"""
+
+            def run(*flags):
+                return subprocess.run([sys.executable, *flags, "-B", "-S", "-c", probe,
+                                       scripts / SCRIPT.name, ROOT],
                                       cwd=root, capture_output=True, text=True, timeout=15)
 
-            result = run()
-            self.assertEqual(result.returncode, 0, result.stderr)
             marker = root / "imported"
-            (scripts / "markdown_links.py").write_text(f"open({str(marker)!r}, 'w').close()", "utf-8")
+            mark = f"open({str(marker)!r}, 'w').close()\n"
+            (root / "libtest_verify.py").write_text(mark, "utf-8")
+            for flags in ((), ("-I",)):
+                result = run(*flags)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), "29")
+                self.assertFalse(marker.exists())
+
+            for name in self.helpers:
+                path = scripts / name
+                path.write_text(mark + path.read_text("utf-8"), "utf-8")
 
             def rejected(path):
-                result = run()
+                result = run("-I")
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn(f"{path.relative_to(root).as_posix()}:1 [link]", result.stderr)
                 self.assertFalse(marker.exists())
 
-            for path in (scripts.parent, scripts):
+            for path in (scripts.parent, scripts, *(scripts / name for name in self.helpers)):
                 target = root / "original"
                 path.rename(target)
-                path.symlink_to(target, target_is_directory=True)
+                path.symlink_to(target, target_is_directory=target.is_dir())
                 rejected(path)
                 path.unlink()
                 target.rename(path)
@@ -86,6 +109,29 @@ class ReleaseHelpers(unittest.TestCase):
             rejected(helper)
             helper.mkdir()
             rejected(helper)
+
+    def test_verified_dependency_bindings_are_restored(self):
+        existing = {"consumer_harness": object(), "libtest_verify": object()}
+        with patch.dict(sys.modules, existing):
+            self.assertEqual(len(load(SCRIPT).engine_jobs(ROOT, "HEAD")), 29)
+            for name, previous in existing.items():
+                self.assertIs(sys.modules[name], previous)
+
+    def test_reference_labels_in_paragraphs(self):
+        source = """[`Path`][]
+[`Path`]: guide.md
+[read
+more][missing]
+[another][two
+words]
+[broken
+
+label][ignored]
+[inline](guide(a).md "[a][b]") [more](<[c][d]>)
+"""
+        definitions, references = release.markdown_links.reference_labels(source)
+        self.assertEqual(definitions, {"path"})
+        self.assertEqual(references, {"path", "missing", "two words"})
 
     def test_reference_labels_are_separate_from_package_counts(self):
         source = """[First   LABEL]: guide.md

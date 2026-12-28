@@ -8,7 +8,6 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
-import runpy
 import stat
 import subprocess
 import sys
@@ -25,7 +24,8 @@ def verified_helpers():
     scripts = Path(__file__).absolute().parent
     sources = {}
     for path in (scripts.parent, scripts, scripts / "markdown_links.py", scripts / "release_domains.py",
-                 scripts / "check-control-candidate-compatibility.py", scripts / "consumer_harness.py"):
+                 scripts / "check-control-candidate-compatibility.py", scripts / "consumer_harness.py",
+                 scripts / "run-native-shard.py", scripts / "libtest_verify.py"):
         diagnostic = f"{path.relative_to(scripts.parent.parent).as_posix()}:1 [link]"
         try:
             info = path.lstat()
@@ -53,19 +53,25 @@ def load_helpers():
         exec(sources[name], vars(module))
         return module
 
-    # Compatibility imports consumer_harness by name. Bind only the verified copy.
-    previous = sys.modules.get("consumer_harness")
-    sys.modules["consumer_harness"] = load("consumer_harness")
-    try:
-        return load("markdown_links"), load("release_domains"), load("check-control-candidate-compatibility")
-    finally:
-        if previous is None:
-            del sys.modules["consumer_harness"]
-        else:
-            sys.modules["consumer_harness"] = previous
+    def load_with_dependency(name, dependency):
+        # Bind the verified sibling only while its importer executes.
+        missing = object()
+        previous = sys.modules.get(dependency, missing)
+        sys.modules[dependency] = load(dependency)
+        try:
+            return load(name)
+        finally:
+            if previous is missing:
+                del sys.modules[dependency]
+            else:
+                sys.modules[dependency] = previous
+
+    compat = load_with_dependency("check-control-candidate-compatibility", "consumer_harness")
+    shard = load_with_dependency("run-native-shard", "libtest_verify")
+    return load("markdown_links"), load("release_domains"), compat, shard
 
 
-markdown_links, release_domains, compat = load_helpers()
+markdown_links, release_domains, compat, native_shard = load_helpers()
 require = markdown_links.require
 compute_release_digest = release_domains.compute_release_digest
 
@@ -446,8 +452,7 @@ def engine_jobs(repo, source):
     raw = subprocess.check_output(["git", "--no-replace-objects", "-C", str(repo), "show",
                                    f"{source}:.github/native-shards.json"])
     manifest = json.loads(raw)
-    expand = runpy.run_path(str(Path(__file__).with_name("run-native-shard.py")))["expected_jobs"]
-    jobs = expand(manifest)
+    jobs = native_shard.expected_jobs(manifest)
     require(manifest["schema_version"] == 1 and manifest["workflow"] == ".github/workflows/engine-tests.yml" and len(jobs) == 29
             and all(jobs.values()), "invalid native job roster")
     return jobs

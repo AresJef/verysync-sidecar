@@ -134,14 +134,31 @@ def _masked_prose(source):
 
 def reference_labels(source):
     """Return normalized definition and explicit full/collapsed reference labels."""
-    prose, _ = _masked_prose(source)
+    prose, code = _masked_prose(source)
 
     def normalize(label):
+        label = re.sub(r"\0(\d+)\0", lambda match: code[int(match[1])], label)
         return " ".join(label.split()).casefold()
 
-    definitions = {normalize(match[1]) for match in re.finditer(r"^\[([^\]\n]+)\]:", prose, re.MULTILINE)}
-    references = {normalize(match[2] or match[1])
-                  for match in re.finditer(r"\[([^\]\n]*)\]\[([^\]\n]*)\]", prose)}
+    # Keep inline links separate from adjacent labels and ignore their titles.
+    title = re.compile(r'''\s*(?:(?:"[^"]*"|'[^']*'|\([^)]*\))\s*)?\)''')
+    definitions = set()
+    references = set()
+    for block in prose.split("\n\n"):
+        visible = []
+        cursor = 0
+        while (start := block.find("](", cursor)) >= 0:
+            _, end = inline_destination(block, start + 2)
+            closing = title.match(block, end)
+            require(closing, "invalid package link title or closing parenthesis")
+            visible.append(block[cursor:start + 1])
+            cursor = closing.end()
+        visible.append(block[cursor:])
+        text = " ".join(visible)
+        for match in re.finditer(r"^\[([^\[\]]+)\]:", text, re.MULTILINE):
+            definitions.add(normalize(match[1]))
+        for match in re.finditer(r"\[([^\[\]]*)\]\[([^\[\]]*)\]", text):
+            references.add(normalize(match[2] or match[1]))
     return definitions, references
 
 
