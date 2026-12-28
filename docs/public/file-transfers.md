@@ -18,7 +18,9 @@ register synchronization folders or promise delivery to other peers.
 `ResourceByteRange`. Pass the destination as `&LocalAbsolutePath` for both file
 and archive downloads. The client uses `create_new` and refuses an existing
 file or symbolic link. You choose the destination. The client ignores upstream
-Content-Disposition filenames. Use existing parent directories you trust.
+Content-Disposition filenames. For direct file and archive downloads, choose
+an existing directory you control with no symbolic links or Windows reparse
+points anywhere in the parent path.
 A concurrent actor could change those directories during the download.
 
 On the fixed v2.33.2 engine, a complete-file request disables the native
@@ -29,24 +31,31 @@ and has no verified guarantee on other engine versions. Use an explicit archive
 method for a directory or a selection.
 
 Construct download destinations and upload sources with `LocalAbsolutePath::parse`
-or `LocalAbsolutePath::new`. Both require a final file name and reject relative
-paths, `.` or `..` components and NUL (`\0`) without lexical normalization.
-An existing symbolic link in a trusted local parent directory follows the
-controller OS's path rules. A path containing `link/..` fails validation before
-the filesystem resolves the link. Remote `ResourcePath` components follow the
-connected target's syntax and reject parent traversal. Case sensitivity and
-Unicode filename equivalence depend on the target filesystem. The SDK does
-not normalize or fold names to infer those properties.
+or `LocalAbsolutePath::new`. Both require an absolute path with a final file
+name. They reject relative paths, `.` or `..` components and NUL (`\0`) without
+normalizing the path or querying the filesystem. For example, an absolute path
+ending in `link/../output.txt` fails at construction. An absolute path ending
+in `link/alias.txt` can pass validation. If `link` is a symbolic link or a
+Windows reparse point, a direct file or archive download can still fail
+when the SDK opens the parent directory to create the output.
+
+Remote `ResourcePath` components follow the connected target's syntax and
+reject parent traversal. Case sensitivity and Unicode filename equivalence depend
+on the target filesystem. The SDK does not normalize or fold names to infer
+those properties.
 
 An earlier macOS test probed the filesystem independently and checked metadata,
 content, checksums and a download through a linked local parent. It exercised
 a path exceeding 320 UTF-16 units, literal Chinese/percent/space names, case and
 Unicode-equivalent name pairs, and a remote directory link. These observations
-apply only to the tested filesystem. Each target still needs verification
-with the current source and a valid linked parent path. Native paths that the
-management protocol cannot represent must return `InvalidInput` while preserving
-the complete native folder configuration. Local downloads use native paths
-without that conversion.
+apply only to the tested filesystem. Repeat these checks on each target
+platform with the current source. For each transfer method, verify whether
+it accepts or rejects symbolic links and Windows reparse points in the local
+parent path.
+
+Native paths that the management protocol cannot represent must return
+`InvalidInput` while preserving the complete native folder configuration.
+Local downloads use native paths without that conversion.
 
 ```rust,no_run
 # async fn transfer(client: &verysync_sidecar::Client,
