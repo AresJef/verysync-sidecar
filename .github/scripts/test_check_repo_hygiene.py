@@ -422,6 +422,42 @@ PATH="$ORIGINAL_PATH" exec git "$@"
                     expected = [{"rule": rule, "path": "AGENTS.md"}] if rule else []
                     self.assertEqual(json.loads(self.check(rule)), {"ok": not rule, "errors": expected})
 
+    def test_reference_definition_tails(self):
+        check_docs = runpy.run_path(str(CHECK))["check_docs"]
+        path = "AGENTS.md"
+
+        def check_definition(source, rule=None):
+            with self.subTest(source=source):
+                errors = []
+                text = f"# Safe\n[Guide][test label]\n\n{source}\n"
+                check_docs(self.root, {path}, path, text, {},
+                           lambda code, name: errors.append((code, name)))
+                self.assertEqual(errors, [(rule, path)] if rule else [])
+
+        for prefix in ("[test label]: ", "[test\nlabel]: ", "[test label]:\n  "):
+            definition = prefix + "#safe"
+            check_definition(definition)
+            check_definition(prefix + "#missing", "broken-anchor")
+            for tail in ("#missing", '"unclosed', "'unclosed", "(unclosed", "extra",
+                         '"title" extra', "(nested (title))", r'"escaped\"'):
+                check_definition(f"{definition} {tail}", "invalid-markdown")
+
+            for separator in ("\t", "  \n  "):
+                for title in (
+                    r'"See \"[x][y]\" [FAQ](missing.md) <img src=missing.md>"',
+                    r"'See \'[x][y]\' [FAQ](missing.md)'",
+                    r"(See [x][y] [FAQ]\(missing.md\))",
+                ):
+                    check_definition(f"{definition}{separator}{title} \t")
+                phantom = """'<a id="phantom"></a>'"""
+                check_definition(f"{definition}{separator}{phantom}\n[Go](#phantom)", "broken-anchor")
+
+            check_definition(f"{definition}\n[next]: #safe\n[Next][next]")
+            check_definition(f"{definition}\n[next]: #missing", "broken-anchor")
+            check_definition(f"{definition}\nRead [FAQ](missing.md)", "relative-link")
+            check_definition(f'{definition}\n"Text" and [Go](#missing)', "broken-anchor")
+            check_definition(f"{definition}\n# Next\n[Go](#next)")
+
     def test_markdown_diagnostics_hide_destinations(self):
         for source, rule in [
             ("[bad](#privateMarker)", "broken-anchor"),

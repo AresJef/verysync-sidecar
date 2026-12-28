@@ -142,6 +142,15 @@ def governance_document(source):
 
     # Keep inline links separate from adjacent labels and ignore their titles.
     title = re.compile(r'''\s*(?:(?:"[^"]*"|'[^']*'|\([^)]*\))\s*)?\)''')
+    # A parenthesized title must escape both literal parentheses. Consume
+    # escapes in pairs so a doubled backslash cannot hide the closing delimiter.
+    definition_title = re.compile(
+        r"[ \t]*(?:\n[ \t]*)?"
+        r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\))"""
+        r"[ \t]*$",
+        re.MULTILINE | re.DOTALL,
+    )
+    line_end = re.compile(r"[ \t]*$", re.MULTILINE)
     opening = re.compile(r"\]\(|^\[([^\[\]]+)\]:", re.MULTILINE)
     definitions = set()
     references = set()
@@ -163,9 +172,13 @@ def governance_document(source):
                 require(target and (end == len(block) or block[end].isspace()),
                         "invalid reference destination")
                 require("<" not in target and ">" not in target, "invalid reference brackets")
+                # Only a complete title can claim the following line. Otherwise
+                # leave its newline in the visible prose for headings and links.
+                tail = definition_title.match(block, end) or line_end.match(block, end)
+                require(tail, "invalid reference definition tail")
                 definitions.add(normalize(match[1]))
                 visible.append(block[cursor:match.end()])
-                cursor = end
+                cursor = tail.end()
             targets.append(html.unescape(target))
         visible.append(block[cursor:])
         paragraphs.append("".join(visible))
