@@ -50,13 +50,16 @@ identity is protected from these remote-peer mutations. Registering a key and
 associating a peer are separate operations, with separate outcomes; they do not
 form a transaction or silently roll back each other.
 
-`folders().set_peer_encryption_password()` sets the native folder encryption
-password on one existing association. Pass `Some(password)` to set the exact
-string or `None` to send the native empty value. The client verifies the target
-identity, writes the peer list with only that password changed and reads the
-result back. `folders().peer_encryption_password_is_set()` observes the current
-setting without returning the password. Both methods preserve an omitted
-native field as `None`. The update receipt also reports an exact match.
+`folders().set_peer_encryption_password()` changes the encryption password on
+one existing association. Validate the password with `EncryptionPassword::parse`
+and pass `&FolderPeerEncryption::Set(password)`. To clear it, pass
+`&FolderPeerEncryption::Clear` to send an explicit empty string. The client
+verifies the target identity, writes the peer list with only that password
+changed and reads the result back. The `FolderPeerEncryptionUpdate::password_is_set`
+field and `folders().peer_encryption_password_is_set()` both report `None` for
+an omitted native field, `Some(false)` for an empty string and `Some(true)` for
+a nonempty password without revealing it. The receipt also reports whether
+the full ordered peer list matches the requested change.
 
 `folders().change_peer_and_verify` runs a single chosen association change and
 checks the selected peer and remaining associations afterward. An already

@@ -13,9 +13,9 @@ independent safeguards. Never hide a native refusal with a workaround, a retry
 or a longer timeout.
 
 Keep each change small. Test observable behavior and document public interfaces,
-errors and completion semantics in English. Document breaking changes in the
-complete 0.1 to 0.2 migration guide for 0.2.0. Preserve SemVer compatibility
-throughout 0.2.x.
+errors and completion semantics in English. Document all breaking changes for
+0.3.0 in the [0.2 to 0.3 migration guide](docs/public/migration-0.2-to-0.3.md).
+Preserve SemVer compatibility throughout 0.3.x.
 
 Use `.github/workflows/quality.yml` from a source checkout for the exact commands
 and toolchains. Run both jobs in order with `RUSTDOCFLAGS="-D warnings"`.
@@ -24,17 +24,17 @@ evidence on the matching platform.
 
 ## Worktree and build isolation
 
-Keep the primary checkout clean. Check the branch and status of a separate Orca
-worktree outside ResilioSync before editing. Build and test only there, using
-its private `<worktree>/target/`. Never build in a synchronized directory.
+Keep the primary checkout clean. Use a separate Git worktree outside synced
+drives and cloud-synced directories. Check its branch and status before editing.
+Build and test only there, using its private `<worktree>/target/`.
 Check inherited `CARGO_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR` overrides. Never
 point either across worktrees, share directories or create `.worktreeinclude`.
 
 Never contact, stop or modify the host's active VerySync instance.
-Never read, write, copy, keep or commit `.env*` files, `.envrc` files or private
-`tools/` paths. Never transfer local credentials to Orca Project Secrets or inject
-them into terminals. Agents, builds and routine tests must never access the real
-local Keychain.
+Never read, write, copy, keep or commit `.env*` files, `.envrc*` files or private
+`tools/` paths. Never copy local credentials into a project secret store or
+inject them into terminals. Agents, builds and routine tests must never access
+the real OS Keychain.
 Use synthetic files, dedicated executables and fresh private
 state, identities, credentials and endpoints. Protect state and keys with OS
 permissions and Windows DACLs.

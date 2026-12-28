@@ -1,10 +1,9 @@
 # Release checks
 
-For 0.1.1, review the exact published crate, generated API docs,
-examples and user-facing output together with the six repair results. Sign off
-each message or page against the behavior it describes. Check the stable
-0.1.0 caller examples for matching error types and verify that machine output
-and private diagnostics retain their contracts.
+Review the exact candidate crate, generated API docs, examples and user-facing
+output. Sign off each message or page against the behavior it describes.
+Check that caller examples use the candidate's error types and verify that
+machine output and private diagnostics retain their contracts.
 
 Release claims describe the behavior verified through the public Rust API on
 the recorded test commits with the fixed VerySync v2.33.2 engine. Identify
@@ -39,11 +38,11 @@ outside the final 0.1.0 acceptance scope under R32. Typed reads, native empty
 results and missing-record rejection retain their evidence. Pending-folder
 validation has its own checks. [Invitations](invitations.md)
 
-Verify actual disconnection and retained file bytes for
-`devices().remove()`. For `devices().remove()`, verify the single
-DELETE's configuration snapshot and file retention, then verify native
-readmission and a new transfer with the existing shared keys.
-See [device configuration](devices.md).
+For the current candidate, verify actual disconnection and retained file bytes
+with `DeviceRemovalMode::DisconnectFirst { timeout }`. With
+`DeviceRemovalMode::Direct`, verify the configuration snapshot after a single
+DELETE and confirm file retention, then verify native readmission and a new
+transfer with the existing shared keys. See [device configuration](devices.md).
 
 Use a fixed isolated test instance with the required entitlement for
 positive licensed cases. Record applicable outcomes and gaps with release
