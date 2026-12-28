@@ -10,11 +10,14 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def markdown_prose(source):
+def markdown_prose(source, *, governance=False):
     """Remove container prefixes and fenced examples before inline parsing."""
     fence = None
+    previous_depth = 0
+    list_indent = 0
     for line in source.splitlines():
         prefix = re.match(r"^(?:[ \t]*(?:>[ \t]?|(?:[-*+]|\d+[.)])[ \t]+))*", line)[0]
+        original = line
         line = line[len(prefix):].lstrip()
         depth = prefix.count(">")
         if fence and depth < quote_depth:
@@ -23,6 +26,17 @@ def markdown_prose(source):
             if depth == quote_depth and fence.fullmatch(line):
                 fence = None
             continue
+        if governance:
+            # A fresh list marker always starts an item. Continuations must
+            # retain its indentation as well as the blockquote depth.
+            item = re.search(r"[-*+]|\d+[.)]", prefix)
+            indent = len(original[:len(original) - len(line)].expandtabs(4))
+            if item or depth != previous_depth or indent < list_indent:
+                yield ""
+                list_indent = 0
+            if item:
+                list_indent = indent
+            previous_depth = depth
         opening = re.match(r"^(`{3,}|~{3,})", line)
         if opening and (opening[1][0] == "~" or "`" not in line[opening.end():]):
             marker = opening[1]
@@ -119,6 +133,9 @@ def heading_anchors(prose, code):
     return headings
 
 
+CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)", re.DOTALL)
+
+
 def _masked_prose(source):
     code = []
 
@@ -127,14 +144,18 @@ def _masked_prose(source):
         return f"\0{len(code) - 1}\0"
 
     prose = "\n".join(markdown_prose(source))
-    span = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)", re.DOTALL)
-    prose = "\n\n".join(span.sub(hide_code, block) for block in prose.split("\n\n"))
+    prose = "\n\n".join(CODE_SPAN.sub(hide_code, block) for block in prose.split("\n\n"))
     return prose, code
 
 
 def governance_document(source):
     """Collect anchors, destinations and explicit reference labels within paragraphs."""
-    prose, code = _masked_prose(source)
+    prose = "\n".join(markdown_prose(source, governance=True))
+    code = []
+
+    def hide_code(match):
+        code.append(match[2])
+        return f"\0{len(code) - 1}\0"
 
     def normalize(label):
         label = re.sub(r"\0(\d+)\0", lambda match: code[int(match[1])], label)
@@ -151,20 +172,32 @@ def governance_document(source):
         re.MULTILINE | re.DOTALL,
     )
     line_end = re.compile(r"[ \t]*$", re.MULTILINE)
-    opening = re.compile(r"\]\(|^\[([^\[\]]+)\]:", re.MULTILINE)
+    # Scan code and links in source order. A definition owns its raw title
+    # before any backticks in that title can be interpreted as inline code.
+    opening = re.compile(CODE_SPAN.pattern + r"|\]\(|^\[(?P<label>[^\[\]]+)\]:",
+                         re.MULTILINE | re.DOTALL)
+    boundary = re.compile(r"\n(?=\n|#{1,6}(?:[ \t]|$)|(?:\*[ \t]*){3,}$|"
+                          r"(?:_[ \t]*){3,}$|(?:-[ \t]*){3,}$)", re.MULTILINE)
     definitions = set()
     references = set()
     targets = []
     paragraphs = []
-    for block in prose.split("\n\n"):
+    for block in boundary.split(prose):
         visible = []
         cursor = 0
         while match := opening.search(block, cursor):
+            if match[1] is not None:
+                visible.append(block[cursor:match.start()])
+                visible.append(hide_code(match))
+                cursor = match.end()
+                continue
             target, end = inline_destination(block, match.end())
-            if match[1] is None:
+            if match["label"] is None:
                 closing = title.match(block, end)
                 require(closing, "invalid package link title or closing parenthesis")
                 visible.append(block[cursor:match.start() + 1])
+                # Adjacent labels across a removed URL are not a reference.
+                visible.append(None)
                 cursor = closing.end()
             else:
                 # A definition has no closing ')' delimiter. Reject a partial
@@ -176,15 +209,17 @@ def governance_document(source):
                 # leave its newline in the visible prose for headings and links.
                 tail = definition_title.match(block, end) or line_end.match(block, end)
                 require(tail, "invalid reference definition tail")
-                definitions.add(normalize(match[1]))
-                visible.append(block[cursor:match.end()])
+                label = CODE_SPAN.sub(hide_code, match["label"])
+                definitions.add(normalize(label))
+                visible.append(block[cursor:match.start()] + f"[{label}]:")
                 cursor = tail.end()
             targets.append(html.unescape(target))
         visible.append(block[cursor:])
-        paragraphs.append("".join(visible))
-        for match in re.finditer(r"\[([^\[\]]*)\]\[([^\[\]]*)\]", " ".join(visible)):
+        paragraphs.append("".join(part for part in visible if part is not None))
+        reference_text = "".join(" " if part is None else part for part in visible)
+        for match in re.finditer(r"\[([^\[\]]*)\]\[([^\[\]]*)\]", reference_text):
             references.add(normalize(match[2] or match[1]))
-    text = "\n\n".join(paragraphs)
+    text = "\n".join(paragraphs)
     anchors, raw_links = html_links(text)
     return anchors | heading_anchors(text, code), targets + raw_links, definitions, references
 

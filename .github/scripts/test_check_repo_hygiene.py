@@ -458,6 +458,46 @@ PATH="$ORIGINAL_PATH" exec git "$@"
             check_definition(f'{definition}\n"Text" and [Go](#missing)', "broken-anchor")
             check_definition(f"{definition}\n# Next\n[Go](#next)")
 
+            for following, rule in [
+                ('> "[Go](#missing)"', "broken-anchor"),
+                ('- "[FAQ](missing.md)"', "relative-link"),
+                ("- (see [Note][missing])", "undefined-reference"),
+                ("1. '[Go](#missing)'", "broken-anchor"),
+                ('"note\n## Help\n[Go](#missing)"', "broken-anchor"),
+                ('"note\n---\n[Go](#missing)"', "broken-anchor"),
+                ('"note\n\n[Go](#missing)"', "broken-anchor"),
+                ('"note\n```\n[FAQ](missing.md)\n```\n[Go](#missing)"', "broken-anchor"),
+            ]:
+                check_definition(f"{definition}\n{following}", rule)
+            for boundary in ("# Heading", "###### Heading", "> quote", "+ item", "2) item",
+                             "***", "_ _ _", "- - -", "~~~\n~~~", ""):
+                check_definition(f'{definition} "unclosed\n{boundary}\n[Go](#missing)"',
+                                 "invalid-markdown")
+
+            multiline = f'{definition}\n"See\n[FAQ](missing.md)"'
+            check_definition(multiline)
+            check_definition("> " + multiline.replace("\n", "\n> "))
+            check_definition("- " + multiline.replace("\n", "\n  "))
+            quoted = "> " + definition.replace("\n", "\n> ")
+            check_definition(f'{quoted}\n"[Go](#missing)"', "broken-anchor")
+            check_definition(f'{quoted}\n> > "[Go](#missing)"', "broken-anchor")
+            listed = "- " + definition.replace("\n", "\n  ")
+            check_definition(f'{listed}\n"[Go](#missing)"', "broken-anchor")
+
+            for invalid, valid in [
+                ('"See `"debug"` in [report](missing.md)"',
+                 r'"See `\"debug\"` in [report](missing.md)"'),
+                ("'See `'debug'` in [report](missing.md)'",
+                 r"'See `\'debug\'` in [report](missing.md)'"),
+                ("(See `foo()`)", r"(See `foo\(\)`)"),
+                (r'"See ``\\"debug``"', r'"See ``\\\"debug``"'),
+            ]:
+                check_definition(f"{definition} {invalid}", "invalid-markdown")
+                check_definition(f"{definition} {valid}")
+                check_definition(f"{definition}\n{valid}")
+            check_definition(f"{definition}\nRead `[FAQ](missing.md)` and `[x][y]`.")
+            check_definition(f'{definition} "See `code"\n[Go](#missing) `', "broken-anchor")
+
     def test_markdown_diagnostics_hide_destinations(self):
         for source, rule in [
             ("[bad](#privateMarker)", "broken-anchor"),
