@@ -38,7 +38,8 @@ def check_cli(executable):
                     raise AssertionError("missing CLI help")
             elif not result.returncode or result.stdout or b"panicked" in result.stderr:
                 raise AssertionError("invalid input must fail without a receipt or panic")
-            elif "linux-amd64-standard" in argv and b"SHA-256" not in result.stderr:
+            archive_failure = b"ARCHIVE_VERIFICATION_FAILED" in result.stderr.splitlines()
+            if archive_failure != ("linux-amd64-standard" in argv):
                 raise AssertionError(result.stderr)
             if list(root.iterdir()) != [archive]:
                 raise AssertionError("failed preparation left output behind")

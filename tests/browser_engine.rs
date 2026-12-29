@@ -525,6 +525,11 @@ mod windows_native {
 #[tokio::test]
 async fn actual_windows_native_browser_preserves_data_and_cancels_observed_owned_root() -> TestResult
 {
+    use verysync_sidecar::{
+        managed::{HttpLocalApiPolicy, LoopbackEndpoint, ManagedBindTarget},
+        LocalAbsolutePath, NonZeroTimeout, OperationOptions,
+    };
+
     let capture = Capture::new()?;
     let root = tempfile::Builder::new()
         .prefix("vbrowser-windows-")
@@ -537,20 +542,23 @@ async fn actual_windows_native_browser_preserves_data_and_cancels_observed_owned
     let helper = root.path().join("browser-helper");
     let mut core = ManagedInstance::start(
         ManagedOptions::new(
-            LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(&program)?)
-                .expected_sha256(expected),
-            &state,
-            ManagementEndpoint::http(&url)?,
+            LocalProgram::new(LocalAbsolutePath::parse(&program)?).expected_sha256(expected),
+            LocalAbsolutePath::parse(&state)?,
+            ManagedBindTarget::LoopbackHttp {
+                endpoint: LoopbackEndpoint::new(ManagementEndpoint::http(&url)?)?,
+                local_api: HttpLocalApiPolicy::Preserve,
+            },
         )?
-        .startup_timeout(Duration::from_secs(25))?,
+        .startup_timeout(NonZeroTimeout::from_secs(25)?),
     )
     .await?;
+    let timeout = NonZeroTimeout::from_secs(15)?;
     let identity = core.client().instance().device_id.clone();
     let before = snapshot(&state)?;
     fs::write(state.join("caller-sentinel.bin"), b"primary caller bytes")?;
     eprintln!("native Windows browser phase: primary_ready=true");
     let receipt = core
-        .request_native_browser(&helper, true, Duration::from_secs(15))
+        .request_native_browser(LocalAbsolutePath::parse(&helper)?, true, timeout)
         .await?;
     eprintln!(
         "native Windows browser phase: verified_command_returned=true code={:?} outcome={:?} captures={}",
@@ -580,24 +588,22 @@ async fn actual_windows_native_browser_preserves_data_and_cancels_observed_owned
     private_match::require(snapshot(&state)? == before, "primary snapshot mismatch")?;
     assert_eq!(core.client().system_status().await?.device_id, identity);
     let stopped = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(15),
-        ))
+        .shutdown(OperationOptions::new(timeout))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
     assert_eq!(stopped.code, Some(0));
     assert!(!stopped.forced && stopped.tree_stopped && stopped.state_released);
     assert!(core
         .request_native_browser(
-            root.path().join("unreachable"),
+            LocalAbsolutePath::new(root.path().join("unreachable"))?,
             true,
-            Duration::from_secs(3)
+            NonZeroTimeout::from_secs(3)?
         )
         .await
         .is_err());
     let prior = capture.calls()?.len();
     let unverified = core
-        .request_native_browser(&helper, false, Duration::from_secs(15))
+        .request_native_browser(LocalAbsolutePath::parse(&helper)?, false, timeout)
         .await?;
     eprintln!(
         "native Windows browser phase: unverified_command_returned=true code={:?} outcome={:?} captures={}",
@@ -625,8 +631,11 @@ async fn actual_windows_native_browser_preserves_data_and_cancels_observed_owned
         .map(|p| p.pid)
         .collect();
     let cancelled_helper = root.path().join("cancelled-helper");
-    let mut request =
-        Box::pin(core.request_native_browser(&cancelled_helper, false, Duration::from_secs(15)));
+    let mut request = Box::pin(core.request_native_browser(
+        LocalAbsolutePath::parse(&cancelled_helper)?,
+        false,
+        timeout,
+    ));
     let observed = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             tokio::select! {
@@ -680,9 +689,7 @@ async fn actual_windows_native_browser_preserves_data_and_cancels_observed_owned
     )?;
     assert_eq!(core.client().system_status().await?.device_id, identity);
     let stopped = core
-        .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(15),
-        ))
+        .shutdown(OperationOptions::new(timeout))
         .await
         .and_then(crate::lifecycle::confirmed_exit)?;
     assert_eq!(stopped.code, Some(0));

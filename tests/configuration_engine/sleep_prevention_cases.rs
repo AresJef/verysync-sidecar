@@ -230,10 +230,13 @@ fn copy_sleep_role_program(root: &std::path::Path, state: &str) -> TestResult<Ma
     Ok(ManagedOptions::new(
         LocalProgram::new(verysync_sidecar::LocalAbsolutePath::parse(program)?)
             .expected_sha256(digest.into()),
-        base.state_directory(),
-        base.management_endpoint().clone(),
+        LocalAbsolutePath::parse(base.state_directory())?,
+        managed::ManagedBindTarget::LoopbackHttp {
+            endpoint: managed::LoopbackEndpoint::new(base.management_endpoint().clone())?,
+            local_api: managed::HttpLocalApiPolicy::Preserve,
+        },
     )?
-    .startup_timeout(Duration::from_secs(25))?)
+    .startup_timeout(NonZeroTimeout::from_secs(25)?))
 }
 
 #[cfg(windows)]
@@ -640,9 +643,7 @@ async fn run_sleep_policy_case(root: &Path) -> TestResult {
                             verysync_sidecar::admin::PreferenceChange::General(
                                 &GeneralOptionsPatch::default().disable_system_sleep_on_sync(false),
                             ),
-                            verysync_sidecar::OperationOptions::new(
-                                std::time::Duration::from_secs(30),
-                            ),
+                            OperationOptions::new(NonZeroTimeout::from_secs(30)?),
                         )
                         .await?,
                 );

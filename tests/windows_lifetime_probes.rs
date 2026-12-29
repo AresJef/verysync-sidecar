@@ -347,7 +347,9 @@ mod windows {
                 })?,
             )
             .expected_device_id(DeviceId::parse(fixture.device_id())?)
-            .request_timeout(Duration::from_millis(500))?;
+            .request_timeout(verysync_sidecar::NonZeroTimeout::new(
+                Duration::from_millis(500),
+            )?);
             match Client::connect(options).await {
                 Ok(_) if !wrong => return Ok(()),
                 Err(Error::AccessDenied { response, .. }) if wrong && response.status() == 403 => {

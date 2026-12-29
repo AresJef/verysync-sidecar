@@ -9,8 +9,9 @@ use std::{
     path::{Path, PathBuf},
 };
 use verysync_sidecar::{
+    operation::{ArtifactKind, ErrorStage},
     releases::{official_programs, PinnedProgramSpec},
-    DownloadOptions, OfficialProgram,
+    DownloadOptions, Error, OfficialProgram,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -104,7 +105,16 @@ async fn prepare(
         }
     }
     .inspect_err(|error| {
-        if let verysync_sidecar::Error::LocalIo {
+        if matches!(
+            error,
+            Error::InvalidArtifact {
+                kind: ArtifactKind::Archive,
+                ..
+            }
+        ) && error.stage() == ErrorStage::Verify
+        {
+            eprintln!("ARCHIVE_VERIFICATION_FAILED");
+        } else if let Error::LocalIo {
             operation, source, ..
         } = error
         {
@@ -221,7 +231,11 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use verysync_sidecar::releases::ArchiveFormat;
+    use verysync_sidecar::{
+        managed::LocalArchiveOptions,
+        releases::{ArchiveFormat, DownloadSourceUrl},
+        LocalAbsolutePath,
+    };
 
     #[test]
     fn both_catalogs_are_selectable() -> Result<()> {
@@ -269,25 +283,34 @@ mod tests {
         for older in [false, true] {
             let official = select("linux-amd64-standard", older)?;
             let version = official.version().as_str();
-            let asset = OfficialProgram::from_pinned_manifest(PinnedProgramSpec {
-                version: version.into(),
-                target: official.target(),
-                url: "https://example.invalid/root.zip".parse()?,
-                archive_bytes: bytes.len() as u64,
-                archive_sha256: format!("{:x}", Sha256::digest(&bytes)),
-                binary_sha256: Some(hash.clone()),
-                format: ArchiveFormat::Zip,
-                executable_name: "verysync".into(),
-            })?;
+            let asset = OfficialProgram::from_pinned_manifest(
+                PinnedProgramSpec::new(
+                    official.version().clone(),
+                    official.target(),
+                    DownloadSourceUrl::parse("https://example.invalid/root.zip")?,
+                    bytes.len() as u64,
+                    format!("{:x}", Sha256::digest(&bytes)),
+                    ArchiveFormat::Zip,
+                    "verysync".into(),
+                )
+                .with_binary_sha256(hash.clone()),
+            )?;
             let directory = root.join(version);
             let mut corrupt = bytes.clone();
             corrupt[0] ^= 1;
             std::fs::write(&input, corrupt)?;
-            assert!(
-                prepare(asset.clone(), &directory, Some(input.clone()), None)
-                    .await
-                    .is_err()
-            );
+            let err = prepare(asset.clone(), &directory, Some(input.clone()), None)
+                .await
+                .expect_err("same-length corrupt archive must fail verification")
+                .downcast::<Error>()?;
+            assert!(matches!(
+                *err,
+                Error::InvalidArtifact {
+                    kind: ArtifactKind::Archive,
+                    ..
+                }
+            ));
+            assert_eq!(err.stage(), ErrorStage::Verify);
             std::fs::write(&input, &bytes)?;
             let github = root.join(format!("{version}.txt"));
             let receipt = prepare(
@@ -311,13 +334,15 @@ mod tests {
             };
             assert_eq!(std::fs::read_to_string(github)?, expected);
             std::fs::write(&retained, b"existing")?;
-            assert!(
-                DownloadOptions::from_local_archive(asset, &input, directory.join("next"))?
-                    .retain_archive_in(&directory)?
-                    .prepare()
-                    .await
-                    .is_err()
-            );
+            assert!(LocalArchiveOptions::new(
+                asset,
+                LocalAbsolutePath::parse(&input)?,
+                LocalAbsolutePath::new(directory.join("next"))?,
+            )?
+            .retain_archive_in(LocalAbsolutePath::parse(&directory)?)?
+            .prepare()
+            .await
+            .is_err());
             assert_eq!(std::fs::read(retained)?, b"existing");
         }
         Ok(())
