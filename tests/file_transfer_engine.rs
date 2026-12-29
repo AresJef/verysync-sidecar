@@ -301,12 +301,123 @@ fn assert_directory_payloads(actual: BTreeMap<String, Vec<u8>>, relative: &Path)
     }
 }
 
-#[tokio::test]
-async fn public_native_paths_match_long_unicode_case_and_link_filesystem_effects() -> TestResult {
-    let root = tempfile::Builder::new().prefix("vpath-").tempdir()?.keep();
-    let mut core = ManagedInstance::start(options(&root.join("core"))?).await?;
+struct PathExit {
+    tree_stopped: bool,
+    state_released: bool,
+    graceful: bool,
+}
+
+fn path_root() -> TestResult<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("vpath-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    // A short canonical sibling of CI's disposable TMPDIR, outside uploaded evidence.
+    #[cfg(target_os = "macos")]
+    let mut root = builder.tempdir_in("/private/tmp")?;
+    #[cfg(not(target_os = "macos"))]
+    let mut root = builder.tempdir()?;
+    // From startup onward even cancellation must leave unconfirmed state intact.
+    root.disable_cleanup(true);
+    Ok(root)
+}
+
+fn close_path_root(root: tempfile::TempDir, exit: PathExit) -> TestResult {
+    if !exit.tree_stopped || !exit.state_released {
+        return Err("owned tree or state release unconfirmed, retaining path fixture".into());
+    }
+    let state = root.path().join("core");
+    let lease = state.join(".verysync-sidecar-lease");
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_BACKUP_SEMANTICS};
+        // Probe delete access without setting a deletion disposition.
+        std::fs::OpenOptions::new()
+            .access_mode(DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&state)?;
+        options.share_mode(0);
+        let capture = state.join(".verysync-sidecar-core.log");
+        if capture.try_exists()? {
+            options.open(capture)?;
+        }
+    }
+    let file = options.open(lease)?;
+    file.try_lock()?;
+    drop(file);
+    root.close()?;
+    if !exit.graceful {
+        return Err("path fixture did not exit normally".into());
+    }
+    Ok(())
+}
+
+fn run_path_case<Owner, T>(
+    root: tempfile::TempDir,
+    start: impl FnOnce(&Path) -> TestResult<Owner>,
+    work: impl FnOnce(&Owner, &Path) -> TestResult<T>,
+    stop: impl FnOnce(Owner) -> TestResult<PathExit>,
+) -> TestResult<T> {
+    #[cfg(unix)]
+    let identity = || -> TestResult<_> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::symlink_metadata(root.path())?;
+        if !metadata.is_dir() || metadata.mode() & 0o777 != 0o700 {
+            return Err("expected a private path fixture directory".into());
+        }
+        Ok((metadata.dev(), metadata.ino(), metadata.uid()))
+    };
+    #[cfg(unix)]
+    let original = identity()?;
+    let owner = start(root.path())?;
+    // The owner is never reused for work after unwind, only for shutdown.
+    let outcome =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&owner, root.path())));
+    let exit = stop(owner)?;
+    #[cfg(unix)]
+    if identity()? != original {
+        return Err("path fixture directory changed ownership or identity".into());
+    }
+    close_path_root(root, exit)?;
+    outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+#[test]
+fn public_native_paths_match_long_unicode_case_and_link_filesystem_effects() -> TestResult {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let root = path_root()?;
+    let evidence = run_path_case(
+        root,
+        |path| Ok(runtime.block_on(ManagedInstance::start(options(&path.join("core"))?))?),
+        |core, path| runtime.block_on(check_native_paths(core, path)),
+        |mut core| {
+            let exit = runtime.block_on(crate::lifecycle::shutdown(&mut core))?;
+            Ok(PathExit {
+                tree_stopped: exit.tree_stopped,
+                state_released: exit.state_released,
+                graceful: !exit.forced && exit.code == Some(0),
+            })
+        },
+    )?;
+    println!("native path boundary evidence: {evidence}");
+    Ok(())
+}
+
+async fn check_native_paths(core: &ManagedInstance, root: &Path) -> TestResult<serde_json::Value> {
+    use verysync_sidecar::{
+        operation::{ErrorStage, InputIssue},
+        LocalAbsolutePath,
+    };
     let identity = core.client().instance().device_id.clone();
-    let (profile, volume, _) = mount(&core).await?;
+    let (profile, volume, _) = mount(core).await?;
     let directory = profile.join("paths \u{4e2d}\u{6587} %2e%2e +#");
     std::fs::create_dir(&directory)?;
     let remote = volume.clone().child(
@@ -418,51 +529,67 @@ async fn public_native_paths_match_long_unicode_case_and_link_filesystem_effects
     std::os::unix::fs::symlink(&branch, &alias)?;
     #[cfg(windows)]
     std::os::windows::fs::symlink_dir(&branch, &alias)?;
-    // Ask the real OS first. Windows and POSIX can resolve parent components
-    // differently; the SDK must preserve that native behavior without guessing.
-    std::fs::write(
-        alias.join("..").join("oracle.txt"),
-        b"independent native path oracle",
-    )?;
-    let uses_real_parent = real_parent.join("oracle.txt").is_file();
-    let uses_lexical_parent = root.join("oracle.txt").is_file();
-    assert_ne!(uses_real_parent, uses_lexical_parent);
-    let destination = alias.join("..").join("received \u{4e8c} %.txt");
-    let expected_destination = if uses_real_parent {
-        &real_parent
-    } else {
-        &root
+    // Construction alone has no client or request to dispatch.
+    for (path, expected) in [
+        (alias.join("..").join("out"), InputIssue::Format),
+        (branch.join(".").join("out"), InputIssue::Format),
+        (branch.join("bad\0name"), InputIssue::Forbidden),
+    ] {
+        let error = LocalAbsolutePath::parse(path).expect_err("invalid local destination");
+        assert_eq!(error.stage(), ErrorStage::Validate);
+        assert!(matches!(error, Error::InvalidInput { issue, .. } if issue == expected));
     }
-    .join("received \u{4e8c} %.txt");
-    let unused_destination = if uses_real_parent {
-        &root
-    } else {
-        &real_parent
+
+    // A syntactically valid destination still cannot cross a linked parent.
+    let source = remote
+        .clone()
+        .child(&verysync_sidecar::files::PathSegment::parse("source.txt")?)?;
+    let transfer = ResourceTransferOptions::new(
+        verysync_sidecar::ByteLimit::new(1024)?,
+        verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(20))?,
+    );
+    let sentinel = branch.join("sentinel");
+    std::fs::write(&sentinel, b"untouched")?;
+    let via_alias = alias.join("via-alias.txt");
+    let error = core
+        .client()
+        .files()
+        .download_resource(
+            &source,
+            &LocalAbsolutePath::parse(&via_alias)?,
+            None,
+            &transfer,
+        )
+        .await
+        .expect_err("direct output through linked parent");
+    assert!(matches!(error, Error::LocalIo { .. }));
+    assert_eq!(error.stage(), ErrorStage::Persist);
+    assert_eq!(std::fs::read_link(&alias)?, branch);
+    assert_eq!(std::fs::read(&sentinel)?, b"untouched");
+    for path in [via_alias, branch.join("via-alias.txt")] {
+        assert_eq!(
+            std::fs::symlink_metadata(path).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
     }
-    .join("received \u{4e8c} %.txt");
+
+    // The same source and options succeed through the real parent.
+    let destination = branch.join("received \u{4e8c} %.txt");
     let receipt = core
         .client()
         .files()
         .download_resource(
-            &remote
-                .clone()
-                .child(&verysync_sidecar::files::PathSegment::parse("source.txt").unwrap())?,
-            &verysync_sidecar::LocalAbsolutePath::parse(&destination).unwrap(),
+            &source,
+            &LocalAbsolutePath::parse(&destination)?,
             None,
-            &ResourceTransferOptions::new(
-                verysync_sidecar::ByteLimit::new(1024).unwrap(),
-                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(20)).unwrap(),
-            ),
+            &transfer,
         )
         .await?;
     assert_eq!(receipt.bytes, payload.len() as u64);
     assert_eq!(receipt.sha256, digest(payload));
-    assert_eq!(std::fs::read(&expected_destination)?, payload);
-    assert!(
-        !unused_destination.exists(),
-        "SDK must not choose different parent semantics"
-    );
-    assert!(std::fs::symlink_metadata(&alias)?.file_type().is_symlink());
+    assert_eq!(std::fs::read(&destination)?, payload);
+    assert!(!root.join("received \u{4e8c} %.txt").try_exists()?);
+    assert!(!real_parent.join("received \u{4e8c} %.txt").try_exists()?);
 
     // A remote directory alias is interpreted by the target, not normalized
     // using the controller's filesystem syntax.
@@ -533,15 +660,10 @@ async fn public_native_paths_match_long_unicode_case_and_link_filesystem_effects
         .client()
         .files()
         .download_resource(
-            &remote
-                .clone()
-                .child(&verysync_sidecar::files::PathSegment::parse("source.txt").unwrap())?,
-            &verysync_sidecar::LocalAbsolutePath::parse(&native_destination).unwrap(),
+            &source,
+            &LocalAbsolutePath::parse(&native_destination)?,
             None,
-            &ResourceTransferOptions::new(
-                verysync_sidecar::ByteLimit::new(1024).unwrap(),
-                verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(20)).unwrap(),
-            ),
+            &transfer,
         )
         .await;
     if let Some(expected) = native_encoding_error {
@@ -585,24 +707,95 @@ async fn public_native_paths_match_long_unicode_case_and_link_filesystem_effects
     assert_eq!(core.client().system_status().await?.device_id, identity);
     assert_eq!(std::fs::read(&long_file)?, payload);
     assert_eq!(std::fs::read(directory.join("source.txt"))?, payload);
-    let exit = crate::lifecycle::shutdown(&mut core).await?;
-    assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
-    std::fs::remove_dir_all(&root)?;
-    println!(
-        "native path boundary evidence: {}",
-        serde_json::json!({
+    Ok(serde_json::json!({
         "actual_long_native_path_utf16_units": path_units, "actual_long_file_content_and_size": true,
         "unicode_percent_space_and_plus_are_literal_data": true, "equivalence": equivalence,
-        "native_parent_resolves_through_link": uses_real_parent,
-        "actual_sdk_download_destination_matches_native_oracle": true, "other_parent_destination_absent": true,
+        "invalid_local_components_rejected_before_dispatch": true, "linked_parent_rejected_at_persist": true,
+        "canonical_parent_download_matches_native_bytes": true, "other_parent_destination_absent": true,
         "actual_remote_directory_alias_content_matches": true, "local_alias_retained": true,
         "nonrepresentable_native_path_typed_rejection_and_unchanged_registration": true,
         "native_local_destination_encoding_matches_independent_filesystem_oracle": true,
         "native_local_encoding_supported": native_encoding_error.is_none(),
         "synthetic_source_and_received_bytes_retained_until_explicit_cleanup": true,
-        "same_identity_and_normal_owned_tree_exit": true})
-    );
-    Ok(())
+        "same_identity_and_normal_owned_tree_exit": true, "state_released_and_root_closed": true}))
+}
+
+mod path_cleanup {
+    use super::*;
+
+    fn fixture() -> TestResult<tempfile::TempDir> {
+        let root = path_root()?;
+        let state = root.path().join("core");
+        std::fs::create_dir(&state)?;
+        std::fs::File::create_new(state.join(".verysync-sidecar-lease"))?;
+        Ok(root)
+    }
+
+    fn stopped((): ()) -> TestResult<PathExit> {
+        Ok(PathExit {
+            tree_stopped: true,
+            state_released: true,
+            graceful: true,
+        })
+    }
+
+    #[test]
+    fn error_reclaims_released_root() -> TestResult {
+        let root = fixture()?;
+        let path = root.path().to_owned();
+        let result: TestResult = run_path_case(
+            root,
+            |_| Ok(()),
+            |_, _| Err(std::io::Error::other("controlled").into()),
+            stopped,
+        );
+        assert!(result.unwrap_err().is::<std::io::Error>());
+        assert!(!path.try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn unwind_reclaims_released_root() -> TestResult {
+        let root = fixture()?;
+        let path = root.path().to_owned();
+        struct ControlledPanic;
+        let result = std::panic::catch_unwind(|| {
+            run_path_case(
+                root,
+                |_| Ok(()),
+                |_, _| -> TestResult { std::panic::panic_any(ControlledPanic) },
+                stopped,
+            )
+        });
+        assert!(result.unwrap_err().is::<ControlledPanic>());
+        assert!(!path.try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn unconfirmed_release_retains_root() -> TestResult {
+        for release in [None, Some((false, true)), Some((true, false))] {
+            let root = fixture()?;
+            let path = root.path().to_owned();
+            let result = run_path_case(
+                root,
+                |_| release.ok_or_else(|| "startup failed before handoff".into()),
+                |_, _| Ok(()),
+                |(tree_stopped, state_released)| {
+                    Ok(PathExit {
+                        tree_stopped,
+                        state_released,
+                        graceful: true,
+                    })
+                },
+            );
+            assert!(result.is_err());
+            assert!(path.join("core/.verysync-sidecar-lease").is_file());
+            std::fs::remove_dir_all(&path)?;
+            assert!(!path.try_exists()?);
+        }
+        Ok(())
+    }
 }
 
 #[tokio::test]
