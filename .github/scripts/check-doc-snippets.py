@@ -207,6 +207,8 @@ def stale_consumer_version(before, after):
         return False
     if CONSUMER_PREFIX.search(before) or CONSUMER_SUFFIX.match(after):
         return True
+    if re.search(r"\bfor (?:the )?$", before) and re.match(r"^ examples?\b", after):
+        return True
     if re.search(r"\b(?:verify|check|confirm) (?:version )?$", before) and "cargo.lock" in after:
         return True
     if COMPATIBILITY_PROMISE.match(after):

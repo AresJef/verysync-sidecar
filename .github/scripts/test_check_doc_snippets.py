@@ -219,6 +219,36 @@ class GuideTests(unittest.TestCase):
             with self.subTest(valid=valid):
                 CHECK["check_guide"](path, valid)
 
+    def test_versioned_example_guidance(self):
+        path = Path("events.md")
+        for stale in (
+            "Copy the source for the 0.2.0 example.",
+            "Copy the source for the 0.2.x examples.",
+            "Copy files for 0.2.0 examples.",
+            "Copy files for\n`v0.2.1` example code.",
+        ):
+            with self.subTest(stale=stale), self.assertRaisesRegex(ValueError, "outdated consumer guidance"):
+                CHECK["check_guide"](path, stale)
+        for valid in (
+            "Copy the source for the 0.3.0 example.",
+            "Do not copy files for the 0.2.0 example.",
+            "Baseline archive for the 0.2.0 migration.",
+            "The changelog for the 0.2.0 release lists the changes.",
+            "The 0.2.0 examples were retired.",
+        ):
+            with self.subTest(valid=valid):
+                CHECK["check_guide"](path, valid)
+
+    def test_first_success_example_version(self):
+        path = CHECK["ROOT"] / "docs/public/first-success.md"
+        guide = path.read_text(encoding="utf-8")
+        original = "for the three examples below."
+        self.assertEqual(guide.count(original), 1)
+        CHECK["check_guide"](path, guide)
+        CHECK["check_guide"](path, guide.replace(original, "for the 0.3.0 example below."))
+        with self.assertRaisesRegex(ValueError, "outdated consumer guidance"):
+            CHECK["check_guide"](path, guide.replace(original, "for the 0.2.0 example below."))
+
     def test_sdk_download_destinations(self):
         path = Path("events.md")
         url = "https://crates.io/api/v1/crates/verysync-sidecar/0.2.0/download"
