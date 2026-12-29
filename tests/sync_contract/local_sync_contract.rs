@@ -1184,3 +1184,203 @@ async fn directory_paths_follow_the_backend_namespace() -> TestResult {
     }
     Ok(())
 }
+
+async fn check_timeout_readback(
+    target: verysync_sidecar::sync::StorageTarget,
+    readback: Option<serde_json::Value>,
+    matches: bool,
+) -> TestResult {
+    use verysync_sidecar::{sync::*, PathStyle, TargetPath};
+    let source = StorageTarget::new(
+        StorageBackend::Basic(TargetPath::remote(PathStyle::Unix, "/source")?),
+        1,
+        NativeTimeoutOverride::NativeDefault,
+    )?;
+    let options = CreateLocalSyncJob::new(
+        "reviewed",
+        source,
+        target.clone(),
+        LocalSyncMode::MirrorAToB {
+            delete_extraneous: false,
+        },
+    )?;
+    let mut observed = serde_json::to_value(&options)?;
+    observed["jobId"] = "synthetic-job".into();
+    let requested = observed["sideB"].clone();
+    assert!(requested["connectTimeoutSec"].is_u64());
+    for side in ["sideA", "sideB"] {
+        observed[side]
+            .as_object_mut()
+            .ok_or("missing endpoint")?
+            .remove("connectTimeoutSec");
+    }
+    if let Some(timeout) = readback {
+        observed["sideB"]["connectTimeoutSec"] = timeout;
+    }
+    let original = local_sync_repair_job_fixture();
+    let mut updated = original.clone();
+    updated["sideB"] = observed["sideB"].clone();
+    let server = ScriptedServer::start(vec![
+        linux_version(),
+        identity(),
+        identity(),
+        Reply::json(observed.clone()),
+        identity(),
+        Reply::json(observed),
+        identity(),
+        Reply::json(original),
+        identity(),
+        Reply::json(updated.clone()),
+        identity(),
+        Reply::json(updated),
+    ])
+    .await?;
+    let client = Client::connect(server.options()?).await?;
+    let created = client.local_sync().create_job(&options).await;
+    if matches {
+        created?;
+    } else {
+        assert!(
+            matches!(created, Err(Error::MutationOutcomeUnknown { source, .. })
+            if matches!(source.as_ref(), Error::InvalidInput { .. }))
+        );
+    }
+    let updated = client
+        .local_sync()
+        .update_job(
+            &LocalSyncJobId::parse("synthetic-job")?,
+            &LocalSyncJobPatch::default().target_b(target),
+        )
+        .await?;
+    assert_eq!(updated.requested_fields_match, matches);
+    let requests = server.finish().await?;
+    for method in ["POST ", "PUT "] {
+        let mut writes = requests
+            .iter()
+            .filter(|request| request.starts_with(method));
+        let write = writes.next().ok_or("missing write")?;
+        assert!(writes.next().is_none());
+        let body: serde_json::Value =
+            serde_json::from_str(write.split_once("\r\n\r\n").ok_or("missing body")?.1)?;
+        assert_eq!(body["sideB"], requested);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_sync_create_and_update_accept_omitted_default_timeouts() -> TestResult {
+    use verysync_sidecar::{sync::*, PathStyle, TargetPath};
+    for backend in [
+        StorageBackend::Basic(TargetPath::remote(PathStyle::Unix, "/target")?),
+        StorageBackend::Ftp(StorageRemoteUri::parse(
+            StorageProtocol::Ftp,
+            "ftp://host/target",
+        )?),
+        StorageBackend::Smb {
+            uri: StorageRemoteUri::parse(StorageProtocol::Smb, "smb://host/share")?,
+            guest: None,
+            domain: None,
+        },
+        StorageBackend::Sftp {
+            uri: StorageRemoteUri::parse(StorageProtocol::Sftp, "sftp://host/target")?,
+            key: None,
+            channels: None,
+            compression: None,
+            insecure_tls: None,
+        },
+        StorageBackend::WebDav {
+            uri: StorageRemoteUri::parse(StorageProtocol::WebDav, "https://host/target")?,
+            insecure_tls: None,
+        },
+    ] {
+        let target = StorageTarget::new(backend, 1, NativeTimeoutOverride::NativeDefault)?;
+        check_timeout_readback(target.clone(), None, true).await?;
+        check_timeout_readback(target, Some(0.into()), true).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_sync_create_and_update_detect_timeout_drift() -> TestResult {
+    use verysync_sidecar::{sync::*, PathStyle, TargetPath};
+    let backend = StorageBackend::Basic(TargetPath::remote(PathStyle::Unix, "/target")?);
+    let target = StorageTarget::new(backend.clone(), 1, NativeTimeoutOverride::NativeDefault)?;
+    for timeout in [
+        serde_json::Value::Null,
+        false.into(),
+        "0".into(),
+        0.0.into(),
+        7.into(),
+    ] {
+        check_timeout_readback(target.clone(), Some(timeout), false).await?;
+    }
+    let explicit = StorageTarget::new(
+        backend,
+        1,
+        NativeTimeoutOverride::Seconds(std::num::NonZeroU16::new(7).ok_or("zero timeout")?),
+    )?;
+    check_timeout_readback(explicit, None, false).await
+}
+
+#[tokio::test]
+async fn mirror_workflow_reconciles_empty_policy_and_skips_an_unchanged_registration() -> TestResult
+{
+    use verysync_sidecar::{sync::*, NonZeroTimeout, OperationOptions};
+    let patch = LocalSyncJobPatch::default().mode(LocalSyncMode::MirrorAToB {
+        delete_extraneous: false,
+    });
+    let observation = |job: &serde_json::Value| {
+        [
+            generation_status(),
+            identity(),
+            Reply::json(serde_json::json!([job])),
+            identity(),
+            Reply::json(job.clone()),
+            generation_status(),
+        ]
+    };
+    for (unchanged, policy, matches) in [
+        (true, "", true),
+        (false, "", true),
+        (false, "manual", false),
+    ] {
+        let mut original = local_sync_repair_job_fixture();
+        original["conflictPolicy"] = "manual".into();
+        let mut current = original.clone();
+        current["mode"] = "mirror_a_to_b".into();
+        current["conflictPolicy"] = policy.into();
+        if unchanged {
+            original = current.clone();
+        }
+        let mut replies = vec![linux_version(), identity(), linux_version(), identity()];
+        replies.extend(observation(&original));
+        if !unchanged {
+            replies.push(Reply::json(current.clone()));
+            replies.extend(observation(&current));
+        }
+        let server = ScriptedServer::start(replies).await?;
+        let client = Client::connect(server.options()?).await?;
+        let report = client
+            .local_sync()
+            .change_registration_and_verify(
+                LocalSyncRegistrationChange::Update {
+                    expected: &serde_json::from_value(original)?,
+                    patch: &patch,
+                },
+                OperationOptions::new(NonZeroTimeout::from_secs(5)?),
+            )
+            .await?;
+        assert_eq!(report.original?.is_some(), !unchanged);
+        assert!(report.observation_error.is_none());
+        assert_eq!(report.requested_fields_match, Some(matches));
+        let requests = server.finish().await?;
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.starts_with("PUT "))
+                .count(),
+            usize::from(!unchanged)
+        );
+    }
+    Ok(())
+}

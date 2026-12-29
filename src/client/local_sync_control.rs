@@ -1235,11 +1235,15 @@ pub(super) fn local_sync_job_patch_matches(
             let expected = value(endpoint)?;
             endpoints_match &= observed_value
                 .get(name)
-                .is_some_and(|observed| requested_subset(&expected, observed));
+                .is_some_and(|observed| subset_matches(&expected, observed, SubsetScope::Endpoint));
         }
     }
     let requested_fields_match = endpoints_match
-        && (!patch.selects_mirror() || !configuration.extra.contains_key("conflictPolicy"))
+        // v2.33.2 reports an unset mirror policy as an empty string after PUT.
+        && (!patch.selects_mirror()
+            || configuration.extra.get("conflictPolicy").is_none_or(|policy| {
+                matches!(policy, serde_json::Value::String(value) if value.is_empty())
+            }))
         && patch
             .label
             .as_ref()
@@ -1268,7 +1272,23 @@ fn selected_job_setting_matches(
                 && actual.is_null())
     })
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubsetScope {
+    Job,
+    Endpoint,
+    Other,
+}
+
 pub(super) fn requested_subset(expected: &serde_json::Value, actual: &serde_json::Value) -> bool {
+    subset_matches(expected, actual, SubsetScope::Job)
+}
+
+fn subset_matches(
+    expected: &serde_json::Value,
+    actual: &serde_json::Value,
+    scope: SubsetScope,
+) -> bool {
     match (expected, actual) {
         (serde_json::Value::Object(a), serde_json::Value::Object(b)) => a.iter().all(|(key, v)| {
             match b.get(key) {
@@ -1279,7 +1299,24 @@ pub(super) fn requested_subset(expected: &serde_json::Value, actual: &serde_json
                 {
                     selected_job_setting_matches(key, v, Some(actual))
                 }
-                Some(actual) => requested_subset(v, actual),
+                Some(actual) => {
+                    let child =
+                        if scope == SubsetScope::Job && matches!(key.as_str(), "sideA" | "sideB") {
+                            SubsetScope::Endpoint
+                        } else {
+                            SubsetScope::Other
+                        };
+                    subset_matches(v, actual, child)
+                }
+                // v2.33.2 omits the native default timeout only on storage endpoints.
+                None if scope == SubsetScope::Endpoint && key == "connectTimeoutSec" => {
+                    v.as_u64() == Some(0)
+                        && matches!(
+                            a.get("fsType").and_then(serde_json::Value::as_str),
+                            Some("basic" | "ftp" | "smb" | "sftp" | "webdav")
+                        )
+                        && a.get("fsType") == b.get("fsType")
+                }
                 // Verified v2.33.2 endpoint serialization omits false TLS
                 // bypass flags. SFTP also omits disabled compression and an
                 // empty password for explicit private-key authentication.
@@ -1311,6 +1348,97 @@ fn unknown(operation: &'static str, source: Error) -> Error {
 mod subset_contracts {
     use super::{requested_subset, selected_job_setting_matches};
     use serde_json::json;
+
+    #[test]
+    fn mirror_policy_readback_does_not_relax_two_way_policy_matching() -> crate::Result<()> {
+        use crate::sync::{
+            LocalSyncConflictPolicy, LocalSyncJob, LocalSyncJobPatch, LocalSyncMode,
+        };
+
+        let mut job: LocalSyncJob = serde_json::from_value(json!({
+            "jobId":"synthetic", "label":"reviewed", "mode":"mirror_a_to_b",
+            "sideA":{"fsType":"basic","uri":"/source","transfers":1},
+            "sideB":{"fsType":"basic","uri":"/target","transfers":1},
+            "enabled":true, "syncOnStartup":false, "deleteExtraneous":false
+        }))
+        .expect("valid synthetic job");
+        let mirror = LocalSyncJobPatch::default().mode(LocalSyncMode::MirrorAToB {
+            delete_extraneous: false,
+        });
+        assert!(super::local_sync_job_patch_matches(&mirror, &job)?);
+        for policy in [
+            json!(""),
+            json!(null),
+            json!(false),
+            json!(0),
+            json!([]),
+            json!({}),
+            json!(" "),
+            json!("manual"),
+            json!("future"),
+        ] {
+            job.extra.insert("conflictPolicy".into(), policy.clone());
+            assert_eq!(
+                super::local_sync_job_patch_matches(&mirror, &job)?,
+                policy == json!("")
+            );
+        }
+        job.mode = "bisync".into();
+        let two_way = LocalSyncJobPatch::default().mode(LocalSyncMode::Bidirectional {
+            conflict_policy: LocalSyncConflictPolicy::Manual,
+        });
+        for policy in ["", "newer", "manual"] {
+            job.extra.insert("conflictPolicy".into(), json!(policy));
+            assert_eq!(
+                super::local_sync_job_patch_matches(&two_way, &job)?,
+                policy == "manual"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_known_job_endpoints_can_omit_integer_zero_timeout() {
+        for protocol in ["basic", "ftp", "smb", "sftp", "webdav"] {
+            let expected = json!({"sideA":{"fsType":protocol,"connectTimeoutSec":0}});
+            let omitted = json!({"sideA":{"fsType":protocol}});
+            assert!(requested_subset(&expected, &omitted));
+            assert!(requested_subset(&expected, &expected));
+            for invalid in [json!(null), json!(false), json!("0"), json!(0.0), json!(7)] {
+                let mut changed = expected.clone();
+                changed["sideA"]["connectTimeoutSec"] = invalid;
+                assert!(!requested_subset(&changed, &omitted));
+                assert!(!requested_subset(&expected, &changed));
+            }
+        }
+        assert!(!requested_subset(
+            &json!({"sideB":{"fsType":"future","connectTimeoutSec":0}}),
+            &json!({"sideB":{"fsType":"future"}}),
+        ));
+        assert!(!requested_subset(
+            &json!({"sideB":{"connectTimeoutSec":0}}),
+            &json!({"sideB":{}}),
+        ));
+        let endpoint = json!({"fsType":"basic","connectTimeoutSec":0});
+        let omitted = json!({"fsType":"basic"});
+        assert!(!requested_subset(
+            &json!({"other":endpoint}),
+            &json!({"other":omitted})
+        ));
+        assert!(!requested_subset(
+            &json!({"nested":{"sideA":endpoint}}),
+            &json!({"nested":{"sideA":omitted}})
+        ));
+        assert!(!requested_subset(
+            &json!({"sideA":endpoint}),
+            &json!({"sideA":{"fsType":"ftp"}})
+        ));
+        assert!(!requested_subset(
+            &json!({"sideA":{"fsType":"basic","future":0}}),
+            &json!({"sideA":omitted})
+        ));
+    }
+
     #[test]
     fn only_known_storage_tls_false_defaults_can_be_omitted() {
         for protocol in ["webdav", "sftp"] {

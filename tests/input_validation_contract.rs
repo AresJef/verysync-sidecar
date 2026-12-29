@@ -1605,39 +1605,52 @@ async fn empty_groups_stop_before_reads_and_explicit_clears_remove_mirror_policy
             "mirror_b_to_a",
         ),
     ] {
-        let mut original = job_document(&job);
-        original["mode"] = "bisync".into();
-        original["conflictPolicy"] = "manual".into();
-        let mut updated = job_document(&job);
-        updated["mode"] = wire.into();
-        updated
-            .as_object_mut()
-            .ok_or("job document")?
-            .remove("group");
-        let server = ScriptedServer::start(vec![
-            linux_version(),
-            identity(),
-            identity(),
-            Reply::json(original),
-            identity(),
-            Reply::json(updated.clone()),
-            identity(),
-            Reply::json(updated.clone()),
-        ])
-        .await?;
-        let client = Client::connect(server.options()?).await?;
-        let patch = LocalSyncJobPatch::default().clear_group().mode(mode);
-        let result = client.local_sync().update_job(&job, &patch).await?;
-        assert!(result.requested_fields_match);
-        let requests = server.finish().await?;
-        let writes: Vec<_> = requests
-            .iter()
-            .filter(|request| request.starts_with("PUT "))
-            .collect();
-        assert_eq!(writes.len(), 1);
-        let body: serde_json::Value =
-            serde_json::from_str(writes[0].split_once("\r\n\r\n").ok_or("missing body")?.1)?;
-        assert_eq!(body, updated);
+        for (previous, policy, matches) in [
+            ("manual", None, true),
+            ("newer", Some(serde_json::json!("")), true),
+            ("larger", Some(serde_json::json!("")), true),
+            ("manual", Some(serde_json::json!(null)), false),
+            ("manual", Some(serde_json::json!(false)), false),
+            ("manual", Some(serde_json::json!("manual")), false),
+        ] {
+            let mut original = job_document(&job);
+            original["mode"] = "bisync".into();
+            original["conflictPolicy"] = previous.into();
+            let mut updated = job_document(&job);
+            updated["mode"] = wire.into();
+            updated
+                .as_object_mut()
+                .ok_or("job document")?
+                .remove("group");
+            let mut observed = updated.clone();
+            if let Some(policy) = policy {
+                observed["conflictPolicy"] = policy;
+            }
+            let server = ScriptedServer::start(vec![
+                linux_version(),
+                identity(),
+                identity(),
+                Reply::json(original),
+                identity(),
+                Reply::json(updated.clone()),
+                identity(),
+                Reply::json(observed),
+            ])
+            .await?;
+            let client = Client::connect(server.options()?).await?;
+            let patch = LocalSyncJobPatch::default().clear_group().mode(mode);
+            let result = client.local_sync().update_job(&job, &patch).await?;
+            assert_eq!(result.requested_fields_match, matches);
+            let requests = server.finish().await?;
+            let writes: Vec<_> = requests
+                .iter()
+                .filter(|request| request.starts_with("PUT "))
+                .collect();
+            assert_eq!(writes.len(), 1);
+            let body: serde_json::Value =
+                serde_json::from_str(writes[0].split_once("\r\n\r\n").ok_or("missing body")?.1)?;
+            assert_eq!(body, updated);
+        }
     }
     Ok(())
 }
