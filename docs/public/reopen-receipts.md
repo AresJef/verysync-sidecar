@@ -1,9 +1,15 @@
-# Check an earlier operation after the application exits
+# Check an earlier operation after restarting your application
 
-Save a private receipt when you need to inspect a change later. Give the new
-application the trusted endpoint, credentials, or managed state separately.
-A receipt records facts. The application still decides whether it can trust
-the instance and what future operations to allow.
+Reopen the saved receipt and verify the target independently. The commands
+below read evidence without repeating a change, starting a process or
+resubmitting a Local Sync run.
+
+1. Choose a receipt from private storage and check its origin, operation ID
+   and stage against your application's records.
+2. For a management read, obtain the address, key and expected device ID from
+   a trusted configuration independent of the receipt. Stop on a mismatch.
+3. Compare the new observation with the original reply. If the read fails,
+   keep the old receipt and restore read access. Leave the effect unconfirmed.
 
 ## Choose the evidence you can recover
 
@@ -27,7 +33,7 @@ its identity. If the reply was lost, the SDK may have no exact run to store.
 If storage fails after the reply, keep the in-memory receipt and verified
 effects from the report. Saving it separately does not submit another Run.
 
-## Read a private receipt
+## Check a running device
 
 Run the [reopen_receipt example](../../examples/reopen_receipt.rs) from the
 matching checkout, or copy the version from your selected package to
@@ -35,7 +41,9 @@ matching checkout, or copy the version from your selected package to
 [first project dependencies](first-success.md#set-up-an-empty-project)
 for the 0.3.0 example. Also add `serde_json = "1"` for the `current-program`
 outcome report. Set `VERYSYNC_EXAMPLE_API_KEY` locally for management reads.
-Use the address and expected device from a trusted source.
+Set `RECEIPT` to the saved file, `TRUSTED_URL` to the chosen management
+address and `EXPECTED_DEVICE` to its confirmed ID. Run just the line for
+your receipt type.
 
 ```sh
 cargo run --example reopen_receipt -- listener "$RECEIPT" "$TRUSTED_URL" "$EXPECTED_DEVICE"
@@ -43,10 +51,11 @@ cargo run --example reopen_receipt -- device "$RECEIPT" "$TRUSTED_URL" "$EXPECTE
 cargo run --example reopen_receipt -- local-sync "$RECEIPT" "$TRUSTED_URL" "$EXPECTED_DEVICE"
 ```
 
-Use only the command that matches your receipt. A rejected identity or denied
-read needs a trustworthy connection before you make another decision. A
-successful current-configuration read does not change the original submission
-state in the receipt.
+If a removed device appears again, check whether it registered again.
+If Local Sync history has moved on, keep the rows already verified for
+the original run. Never substitute the newest run for the saved one.
+
+## Compare a stopped program after an upgrade
 
 After a fixed upgrade, choose your own trusted program and stopped state from
 the original configuration. The loopback URL is the one in that trusted

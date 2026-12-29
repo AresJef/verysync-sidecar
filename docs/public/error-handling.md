@@ -1,9 +1,50 @@
-# Handle errors and preserve operation evidence
+# Decide what to do after a failure
 
-Start with what the operation could have changed. A failed read leaves a gap
-in your knowledge. A failed write may already have changed the engine. Keep
-the original result, then read back the selected state before deciding whether
-to start a new operation.
+If a write might have reached VerySync, keep the original result and read
+the same object on the trusted device before considering another write.
+A timeout explains why you stopped waiting. It cannot tell you whether
+the engine changed anything.
+
+## Find the failure stage
+
+| Stage | What to check next |
+| --- | --- |
+| `Validate` | Use `location()` to find the entry, parameter, field or list index. Correct the input before resubmitting. |
+| `Preflight` | Check identity, permissions and current state. Inspect dispatch for earlier steps in a multi-step operation. |
+| `Dispatch` or `Receive` | Check `dispatch()` and `reply()`. Headers alone leave the response body unknown. |
+| `Verify` or `Observe` | Restore read access and check the original object or run. Preserve any earlier reply. |
+| `Persist` or `Cleanup` | Keep the in-memory report. Check stored evidence or resource ownership separately from the original change. |
+
+For example, this URL contains a query. Run this in `src/main.rs` with
+[the SDK dependency](getting-started.md#add-the-sdk). It makes no request.
+
+```rust
+use verysync_sidecar::ManagementEndpoint;
+
+fn main() {
+    if let Err(error) = ManagementEndpoint::http("https://synthetic.invalid/?page=1") {
+        println!("{} {:?}", error.location().entry(), error.stage());
+    }
+}
+```
+
+It prints `ManagementEndpoint::http Validate`. Remove the query from the
+base address and pass query parameters to the individual request.
+
+## Separate the cause from the write outcome
+
+`Error::is_timeout` follows the underlying cause. `Error::is_outcome_unknown`
+checks whether the outer error is `MutationOutcomeUnknown`.
+
+| Error returned | `is_timeout()` | `is_outcome_unknown()` |
+| --- | --- | --- |
+| `Timeout` | true | false |
+| `MutationOutcomeUnknown` wrapping `Timeout` | true | true |
+| `MutationOutcomeUnknown` wrapping `Cancelled` | false | true |
+
+For either wrapped case, check current state first. A bare timeout still
+requires checking what the operation did and any earlier dispatch evidence.
+A false uncertainty flag alone never authorizes replay.
 
 ## Decide what the result establishes
 
@@ -21,25 +62,10 @@ outcome and [operation summary](operation-results.md). Keep the original
 reply separate from later observations. A matching read cannot prove which
 writer changed the state.
 
-```rust
-use verysync_sidecar::Error;
+Keep the full report if the reply and the verification disagree. After an
+application restart, [reopen a receipt](reopen-receipts.md) where available.
 
-fn next_step(error: &Error, idempotent_read: bool) -> &'static str {
-    if error.is_outcome_unknown() {
-        return "Check the current state before another write.";
-    }
-    match error {
-        Error::InvalidInput { .. } => "Check the selected input.",
-        Error::LimitExceeded { .. } => "Reduce the request or narrow the selection.",
-        _ if error.is_access_refused() => "Check access on the selected device.",
-        _ if idempotent_read && error.is_transient_read_error() =>
-            "Consider another read within the remaining budget.",
-        _ => "Inspect the failure and the last confirmed state.",
-    }
-}
-```
-
-## Inspect the 18 Error methods
+## Inspect the error
 
 | Question | Methods and interpretation |
 | --- | --- |
@@ -53,9 +79,7 @@ fn next_step(error: &Error, idempotent_read: bool) -> &'static str {
 Each variant carries an `ErrorContext`. Use the methods above to inspect it.
 An `ErrorLocation` has a static `entry()` and optional static `parameter()`
 and `field()` names, plus an optional `index()` for a collection element.
-They identify the input without echoing its value. `ErrorStage` distinguishes
-`Validate`, `Preflight`, `Dispatch`, `Receive`, `Verify`, `Persist`, `Cleanup`
-and `Observe`. A persistence failure after dispatch cannot rule out an effect.
+They identify the input without echoing its value.
 
 ## Retry only an idempotent read
 
@@ -97,10 +121,15 @@ may borrow caller state. Its error can be any `std::error::Error + Send +
 Sync + 'static`. Upgrade checkpoints and Local Sync receipts use
 `OperationOptions::save_upgrade_checkpoints` and `save_local_sync_receipt`.
 
+Add this helper to the module that owns your control workflow. Pass
+`checkpoint(store)` a nonblocking function that accepts private encoded bytes.
+Constructing the sink only registers the writer. The workflow invokes it
+when a checkpoint is ready.
+
 ```rust
 use verysync_sidecar::operation::CheckpointSink;
 
-fn checkpoint(
+pub fn checkpoint(
     store: fn(&[u8]) -> std::io::Result<()>,
 ) -> CheckpointSink<'static> {
     CheckpointSink::new(move |receipt| async move {

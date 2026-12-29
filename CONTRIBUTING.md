@@ -4,10 +4,9 @@ Use Rust 1.89 or later and the locked dependency set. Start with the
 [README](README.md) for usage and examples. Run these procedures
 from a source checkout at the worktree root.
 
-## Development workflow & engineering standards
+## Prepare a change
 
-From a source checkout, follow `AGENTS.md` and
-`docs/agents-md-refs/engineering-craft.md`. Keep the normal path clear, share
+Keep the normal path clear, share
 implementations of the same contract and fix failures at their source. Preserve
 independent safeguards. Never hide a native refusal with a workaround, a retry
 or a longer timeout.
@@ -28,13 +27,12 @@ Keep the primary checkout clean. Use a separate Git worktree outside synced
 drives and cloud-synced directories. Check its branch and status before editing.
 Build and test only there, using its private `<worktree>/target/`.
 Check inherited `CARGO_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR` overrides. Never
-point either across worktrees, share directories or create `.worktreeinclude`.
+share build directories or automatically copy untracked files between worktrees.
 
 Never contact, stop or modify the host's active VerySync instance.
 Never read, write, copy, keep or commit `.env*` files, `.envrc*` files or private
 `tools/` paths. Never copy local credentials into a project secret store or
-inject them into terminals. Agents, builds and routine tests must never access
-the real OS Keychain.
+inject them into terminals. Keep development, builds and routine tests isolated from the real OS Keychain.
 Use synthetic files, dedicated executables and fresh private
 state, identities, credentials and endpoints. Protect state and keys with OS
 permissions and Windows DACLs.
@@ -43,7 +41,6 @@ permissions and Windows DACLs.
 
 The `engine-tests` feature enables test support. Adding or building the crate
 never downloads or starts an engine. Use the following scripts from a source checkout.
-See `docs/agents-md-refs/testing-and-isolation.md` there for ownership checks.
 
 On macOS, run socket fixtures in a subshell with a private short temporary
 directory. The resolved path must fit in 53 bytes. A default path under
@@ -78,8 +75,6 @@ directory with mode 0700, and remove it with `rmdir "$TMPDIR"` after cleanup.
    The wrapper runs Cargo offline. Its default loopback proxy rejects requests
    with HTTP 403. Dedicated fixtures can opt into specific routes. Repository
    hygiene runs the separate HTTP and CONNECT canary and credential checks.
-   For local checks, follow `docs/agents-md-refs/testing-and-isolation.md` in
-   the source checkout.
    This cannot prove OS-wide isolation. Disable discovery, trackers, relay, NAT, external
    connections, tray and startup by default. Authenticate the private socket
    or loopback endpoint and verify the generated identity before any mutation.

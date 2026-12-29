@@ -1,8 +1,8 @@
 # Complete your first VerySync task in Rust
 
-Choose a task based on who owns the test instance:
+Choose one task. Each example replaces `src/main.rs` in a fresh project.
 
-- [Read a running instance](#read-a-running-instance) to see its version and device ID. The instance keeps running when your application exits.
+- [Read a running instance](#read-a-running-instance) to verify a device ID you already know and read the version and uptime. The instance keeps running when your application exits.
 - [Start and stop your own instance](#start-and-stop-your-own-instance) when your application should manage the process.
 - [Deliver one file](#deliver-one-file) when you want to review a Local Sync preview and check the file at its destination.
 
@@ -27,7 +27,7 @@ tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
 ```
 
 Cargo may select a compatible 0.3.x release. For exact reproduction,
-resolve all dependencies for the chosen task first, including `sha2` for delivery.
+add `sha2 = "0.10"` under `[dependencies]` first if you chose file delivery.
 Then select the release and verify 0.3.0 in your application's `Cargo.lock`.
 
 ```sh
@@ -37,8 +37,8 @@ cargo update -p verysync-sidecar --precise 0.3.0
 Add `--locked` after `cargo run` in the commands below to enforce that lock.
 
 Set `VSS_SOURCE` to the root of the unpacked [0.3.0 archive](https://crates.io/api/v1/crates/verysync-sidecar/0.3.0/download)
-for the three examples below. It only selects files to copy. The newer
-[host examples](host-integration.md) require the source revision of that guide.
+for the three examples below. This path selects the source files to copy.
+For a desktop app or service, see [host integration](host-integration.md).
 
 ### Local development
 
@@ -46,7 +46,7 @@ To test a local checkout, replace the crate line with
 `verysync-sidecar = { path = "/absolute/path/to/verysync-sidecar" }`
 and copy examples from the same checkout.
 
-### Read a running instance
+## Read a running instance
 
 Ask the test instance's owner for its local management URL, device ID and API key. Set `VERYSYNC_EXAMPLE_API_KEY` through your shell's hidden input or a secret manager. Keep the key out of command arguments and source. In the command, `TEST_URL` and `TEST_DEVICE` are the URL and device ID you obtained separately.
 
@@ -56,9 +56,20 @@ cargo run -- --help
 cargo run -- http "$TEST_URL" "$TEST_DEVICE"
 ```
 
-You can read the help without an address or key. The example prints a `Connected:` line with the device ID, version, OS and architecture. If authentication fails, check the key and address for the chosen instance. If the device ID differs, check the address with the owner before connecting again. The example only reads the engine. Its exit leaves the instance available to its owner.
+Run `--help` without a key or address to check the build. The last command
+checks `TEST_DEVICE` during connection. The `Connected:` line prints the
+VerySync version, OS and architecture. It omits the device ID.
 
-### Start and stop your own instance
+A separate status read reports the running time in seconds or prints
+`VerySync did not report its running time.` A missing value tells you nothing
+about when the engine started. If this read fails, the connection line still
+describes the earlier handshake.
+
+For an authentication failure, check the key and endpoint together. For an
+identity mismatch, confirm the address and ID with the owner before trying
+again. Exiting leaves the instance running.
+
+## Start and stop your own instance
 
 Use the verified official program path, a new state directory in a workspace owned by your user, and a free loopback port. Set `TEST_PROGRAM` and `TEST_STATE` to those absolute paths. This example starts the engine only when you run it. The address must be available to that instance.
 
@@ -69,9 +80,9 @@ cargo run -- "$TEST_PROGRAM" "$TEST_STATE" http://127.0.0.1:28384
 
 The ready line includes the process ID. The last line, `Normal exit and state release confirmed. The private state was kept.`, means the original process tree ended normally and the state is available again. If the exit cannot be confirmed, check the original instance before reusing its state. Keep the state directory if you want to retain its device identity. [Lifecycle details](managed-instances.md)
 
-### Deliver one file
+## Deliver one file
 
-Keep a dedicated local instance running. Use `http://127.0.0.1:PORT/` with an explicit nondefault port for `TEST_URL`. Set the device ID and key as in the read example. Choose a new, empty directory owned by your current user and set `DELIVERY_WORKSPACE` to its absolute path. The example creates two small source files and one sentinel at the destination. Both folders must be accessible to the engine on the same machine. Add `sha2 = "0.10"` under `[dependencies]`.
+Keep a dedicated local instance running. Use `http://127.0.0.1:PORT/` with an explicit nondefault port for `TEST_URL`. Set the device ID and key as in the read example. Choose a new, empty directory owned by your current user and set `DELIVERY_WORKSPACE` to its absolute path. The example creates two small source files and one sentinel at the destination. Both folders must be accessible to the engine on the same machine.
 
 ```sh
 cp "$VSS_SOURCE/examples/first_delivery.rs" src/main.rs

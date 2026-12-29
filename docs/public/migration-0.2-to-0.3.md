@@ -6,6 +6,11 @@ runtime and the official VerySync v2.33.2 engine. No build step installs or
 starts the engine. For older clients, first apply the
 [0.1 to 0.2 migration](migration-0.1-to-0.2.md).
 
+Use the [breaking-change appendix](#breaking-change-appendix) to find an
+exact replacement. Start with [input construction](#validate-inputs-in-two-phases)
+for compiler errors, [call sites](#update-each-call-site) for changed arguments
+and [error variants](#error-variants) for recovery code.
+
 ## Bound requests, storage and process lifetime
 
 Review explicit limits before raising any defaults. Byte counts use binary
@@ -66,32 +71,36 @@ relative paths, `NonZeroTimeout` for positive durations up to a day,
 `PageSize` for 1 through 1,000 items, `NonZeroPort` for fixed ports and
 `ListPage` for a one-based page and size with a bounded offset.
 
-Before (0.2.0)
+### Before (0.2.0)
 
-```text
-let options = OperationOptions::new(Duration::from_secs(30));
-let target = TargetPath::local(directory);
-let response = client.raw_request(&request).await?;
-```
+```text,0.2.0
+use std::time::Duration;
+use verysync_sidecar::OperationOptions;
 
-After (0.3.0)
-
-```rust
-use verysync_sidecar::{
-    Client, LocalAbsolutePath, NonZeroTimeout, OperationOptions, Result,
-    TargetPath, raw::RawRequest,
-};
-
-async fn prepare(client: &Client, directory: std::path::PathBuf, request: RawRequest)
-    -> Result<(OperationOptions, TargetPath)>
-{
-    let options = OperationOptions::new(NonZeroTimeout::from_secs(30)?);
-    let target = TargetPath::local(LocalAbsolutePath::new(directory)?);
-    let response = client.raw_request(request).await?;
-    let _ = response;
-    Ok((options, target))
+fn main() {
+    let _options = OperationOptions::new(Duration::from_secs(30));
 }
 ```
+
+### After (0.3.0)
+
+Validate the timeout before you build the options. Zero and durations
+over one day fail at this step, before the operation can start.
+
+```rust
+use verysync_sidecar::{NonZeroTimeout, OperationOptions};
+
+fn main() -> verysync_sidecar::Result<()> {
+    let timeout = NonZeroTimeout::from_secs(30)?;
+    let _options = OperationOptions::new(timeout);
+    println!("{} seconds", timeout.as_duration().as_secs());
+    Ok(())
+}
+```
+
+This prints `30 seconds`. The budget includes queueing and verification.
+
+### Select and validate patch fields
 
 Next assemble related fields and validate the combination. The 17 patch
 types have infallible setters. Remove `?` after those setters. Check
@@ -103,14 +112,16 @@ requesting a reset. Omitting a field preserves its existing value.
 ```rust
 use verysync_sidecar::{admin::FolderDefaultsPatch, Result};
 
-fn future_folders() -> Result<FolderDefaultsPatch> {
+fn main() -> Result<()> {
     let patch = FolderDefaultsPatch::default().clear_label().paused(true);
-    assert!(!patch.is_empty());
-    assert_eq!(patch.selected_field_count(), 2);
     patch.validate()?;
-    Ok(patch)
+    println!("{} selected fields", patch.selected_field_count());
+    Ok(())
 }
 ```
+
+This prints `2 selected fields`. Clearing the label counts as a selection.
+The example validates defaults for future folders without sending them.
 
 Apply this pattern to `FolderDefaultsPatch`, `GeneralOptionsPatch`,
 `CrashReportingPatch`, `GuiListenerPatch`, `GuiPreferencesPatch`, `LdapPatch`,
@@ -129,6 +140,7 @@ documented accessors for nine inputs. These are `ResourceTransferOptions`,
 1. **Connection.** `ManagementEndpoint::http` preserves the original spelling
    in `http_address()`, including a bare host with no trailing slash.
    `http_url()` provides the parsed URL. Use a native absolute socket path.
+   For a local directory, pass `LocalAbsolutePath::new(directory)?` to `TargetPath::local`.
 2. **Raw and Local API.** Both `Client::raw_request` and
    `LocalApiClient::raw_request` consume `RawRequest` by value. Propagate errors from `query` and `body`.
 3. **Administration.** Choose `BindPort`, `HttpUrl`, `HostPort` or
@@ -156,7 +168,7 @@ documented accessors for nine inputs. These are `ResourceTransferOptions`,
 8. **Devices and sharing.** Validate peer settings before sending them.
    Use `EncryptionPassword` for a peer password. Preserve device identity
    and inspect the registration separately from its shares.
-9. **Events.** Replace `EventOptions` with `ManagementEventSource` and
+9. **Events.** Use `ManagementEventSource` and
    `EventStreamPolicy`. Pass them to `client.sync().subscribe_events`.
    Use `EventFilter::from_set`. A shared reader receiving
    `Gap(SubscriberLagged)` must resync. Handle a terminal error separately.
@@ -170,7 +182,7 @@ documented accessors for nine inputs. These are `ResourceTransferOptions`,
     Replace empty root strings with `FolderScope::Root`. Resolve conflicts with
     `LocalSyncConflictResolution::at_path(&RelativeSubpath, LocalSyncConflictSide)`
     or `LocalSyncConflictResolution::subtree(&FolderScope, LocalSyncConflictSide)`.
-    Replace the removed `max_buffer_bytes` setter with
+    Set the byte budget through
     `LocalSyncEventOptions::byte_budget` using an `EventByteBudget` for `EventBuffer::LocalSync`.
 11. **Network.** Parse `RelayUrl`, supply `NonZeroPort` for fixed listeners
     and choose `RateLimitKibPerSecond` explicitly.
@@ -192,7 +204,7 @@ Verify receipt provenance independently.
 
 ## Error variants
 
-Use `crate::Error` from the SDK for fallible typed conversions, including
+Use `verysync_sidecar::Error` for fallible typed conversions, including
 `TryFrom` and `FromStr` implementations. For folder introductions, inspect the underlying
 `Error` and match `StateChanged` for changed observations. For a rejected
 checkpoint, match `Error::DownloadCheckpointRejected` and inspect its `CheckpointIssue`.

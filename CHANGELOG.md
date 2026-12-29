@@ -1,35 +1,42 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.0]
 
-- Add `FoldersClient::observe_many` for fixed groups of folder readers sharing
-  one Standard event stream and batched status reads. A lagged reader can
-  resynchronize in place while other readers continue.
-- Resume verified single-file downloads across processes with a private
-  49-byte checkpoint receipt. Request only the missing range, detect source
-  changes and reconcile pending publication without replacing a destination.
-  Existing single-call downloads retain their behavior.
-- Add host integration examples for diagnostics, desktop events and owned
-  services. For the breaking 0.3.0 release, run host checks against the frozen
-  candidate (C) alone. From 0.3.1 through 0.3.x, run the same candidate examples
-  and inputs against both published 0.3.0 (B) and the candidate (C).
-- Bound inputs, buffers, caches and OS threads. Check lengths and arithmetic
-  before allocation and reject malformed payloads without amplifying memory
-  use through duplicate buffers.
-- Require explicitly constructed, validated values at public entry points.
-  Keep input fields private and expose read-only results. Reject implicit
-  conversions and reject `.`, `..` and `\0` in local absolute paths across
-  platforms. Check encapsulation with rustdoc JSON and exercise shared
-  validation rules across entry points.
-- Mark public error classifications `#[non_exhaustive]` and classify failures
-  by cause. Reconcile uncertain writes without blindly retrying them. Preserve
-  I/O and callback errors through `source()` and isolate callback panics.
-  Validation errors identify the entry point and parameter. Default `Display`
-  and `Debug` output redacts sensitive data. Bounded safe previews mask
-  sensitive values with `[REDACTED]` before truncation.
+### Breaking changes
 
-See the [0.2 to 0.3 migration guide](docs/public/migration-0.2-to-0.3.md)
-for breaking changes and replacements.
+- If you pass paths, timeouts, ports or page sizes directly, construct validated
+  values first. Local absolute paths reject `.`, `..` and embedded NUL bytes.
+- If you edit settings, select fields with patch setters and validate the
+  combination. Pass raw requests by value and check fallible builder steps.
+- If you store receipts, use the appropriate `decode` method. Use explicit
+  accessors when you need an identifier in plaintext.
+- If you match errors, handle the new cause-specific cases and keep a fallback
+  arm for non-exhaustive types. Preserve the original write outcome.
+
+Use the [migration guide](docs/public/migration-0.2-to-0.3.md) for limits,
+replacement calls and the full list of changed signatures.
+
+### New capabilities
+
+- Share a Standard event stream and batched status reads across a fixed group
+  with `FoldersClient::observe_many`. A lagging reader can resynchronize
+  while other readers continue.
+- Resume a verified file download in another process with a private 49-byte
+  checkpoint. The SDK detects source changes and checks pending publication
+  without replacing an existing destination.
+- Use the [host examples](docs/public/host-integration.md) for diagnostics,
+  desktop events and services that own a process.
+
+### Safety, bounds, and diagnostics
+
+- The SDK checks lengths and arithmetic before allocation and limits buffers,
+  caches and worker threads. Review the limits before raising a budget.
+- Validation errors identify the entry and parameter. Inspect `source()` for
+  I/O and callback failures. The SDK catches callback unwinds and preserves
+  earlier submission evidence. [Check uncertain writes](docs/public/error-handling.md)
+  before considering another request.
+- Default `Display` and `Debug` output hides sensitive data. Bounded previews
+  mask known secrets with `[REDACTED]` before truncation.
 
 ## [0.2.0] - 2026-12-23
 

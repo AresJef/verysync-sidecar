@@ -1,39 +1,49 @@
 # Read the result of a change
 
-Start with `operation_summary()` on a workflow report that provides it. The
-method reads facts already held in the report. It does not contact VerySync,
-start a program, inspect a file, or copy result pages. Keep the full report
-for typed errors, exact result rows and private receipts.
+A reply tells you what VerySync returned. To find out whether a setting was
+saved, read it back on the same device. To find out whether it took effect,
+check the running service or the files that should have changed.
 
-See [error handling](error-handling.md) for diagnostic limits and retry decisions.
+## Did the change take effect?
+
+Suppose you asked VerySync to disable its GUI listener.
+
+1. **Submission.** Check `dispatch`. If the request might have entered
+   transport, inspect the listener before considering another write.
+2. **Reply.** Read `reply`. HTTP headers can arrive without a complete body.
+   Even a complete HTTP 200 needs a check for an application refusal.
+3. **Saved setting.** Read back the enable flag. A matching value establishes
+   the configuration reported now. It cannot identify the writer or prove
+   that the value will survive a restart.
+4. **Runtime effect.** Check the original endpoint independently. VerySync
+   v2.33.2 can keep listening after the flag changes. Keep access controls
+   in place and follow [listener recovery](gui-listener.md).
 
 ## Read the request, effect and next step
 
-```rust
-use verysync_sidecar::{operation::OperationNextStep, OperationSummary};
+On reports that provide `operation_summary()`, pass its return value to
+this function in your application. It reads the report without contacting
+the engine, opening files or copying result pages.
 
-fn show_result<Effect>(result: OperationSummary<'_, Effect>) {
+```rust
+use verysync_sidecar::OperationSummary;
+
+pub fn show_result<Effect>(result: OperationSummary<'_, Effect>) {
     println!("Request: {:?}. Reply: {:?}.", result.dispatch, result.reply);
-    println!("Goal: {:?}. Verified effect: {:?}.", result.completion, result.observation);
-    match result.next_step {
-        OperationNextStep::Done => println!("The selected goal was verified."),
-        other => println!("{other}"),
-    }
+    println!("Goal: {:?}. Evidence: {:?}.", result.completion, result.observation);
+    println!("{}", result.next_step);
 }
 ```
 
-- `dispatch` says whether the request entered transport. A possibly sent
-  request needs a read-back before you decide whether to send it again.
-- `reply` distinguishes headers, a complete reply, and a reply that was
-  never observed. Keep that fact even after a later read succeeds.
-- `completion` says how much of the selected goal was established.
-  `observation` describes the scope. A current snapshot records what was
-  true when read. Some conditions are verifiable for the original run.
-- `effect` gives small facts specific to the selected operation. An
-  unavailable value leaves that part open. The original and verification
-  errors, when present, borrow the same typed errors held in the full report.
-- `next_step` is a typed suggestion. Printing it gives an English action
-  for the user. Reading it does not take that action.
+The first line preserves the initiating call. The second shows how much of
+the selected goal was verified (`completion`) and what the evidence covers
+(`observation`). `CurrentState` describes a snapshot. `OriginalOperation`
+ties evidence to the original run or process. Check `effect` for individual
+unknowns. The last line suggests an action without executing it.
+
+Keep the full report for receipts, result rows and [typed errors](error-handling.md).
+`original_error`, `observation_error` and `persistence_error` can describe
+different failures. A lost reply stays lost even if the next read matches.
 
 ## Keep separate facts when a reply or read is missing
 
@@ -72,7 +82,7 @@ lock. If recovery holds the shared lock, cleanup leaves the receipt in place.
 
 All writers and readers of the sample store must use its lock. Place the
 store beneath a private directory, including when you use it on Windows.
-For a trusted read of the native device, use the existing recovery command
+For a trusted read of the native device, use the [read-only recovery command](reopen-receipts.md)
 with the reopened receipt, trusted address, and expected device identity.
 
 For a failure that is difficult to reproduce, see

@@ -1,15 +1,11 @@
-# Getting started
+# Connect to a running instance and register a folder
 
-`verysync-sidecar` controls the official VerySync program through an explicit
-management connection. The official synchronization engine remains a separate
-program with its own license. The crate does not download or start it when added
-as a dependency or compiled. This release's `Client` borrows a running instance;
-dropping it leaves that instance running.
+Use a `Client` when someone else owns the running VerySync process. You need
+its management address, API key and an independently confirmed device ID.
+Dropping the client leaves the engine running. To start and stop your own
+copy, follow [the owned instance example](first-success.md#start-and-stop-your-own-instance).
 
-For a first connection, use the address and API key of a running test instance.
-Read the device identity and status before making any changes. When you later
-submit a change, an accepted reply confirms that VerySync received it. Read back
-the settings to check what changed. A file or scan result needs its own observation.
+## Add the SDK
 
 Add the published crate to your application's `Cargo.toml`. Cargo can resolve
 a compatible 0.3.x release. To reproduce 0.3.0, run
@@ -40,14 +36,10 @@ an instance containing real data. Obtain the API key and device ID from that
 chosen instance; the crate never discovers another running instance.
 
 Use `ManagementEndpoint::unix_socket(LocalAbsolutePath)` for an absolute Unix socket, or
-`ManagementEndpoint::http(url)` for an explicit HTTP(S) base URL. Private LAN
-addresses and reverse-proxy base paths are accepted. URL user information,
-queries and fragments are rejected. HTTPS verifies the server certificate and
-hostname. The 0.1.1-rc.2 tests on all six standard native profiles exercised the
-fixed engine's own HTTPS listener, authenticated takeover with the selected
-certificate, restart and reconnection. A separate fixture covers caller-provided
-reverse proxies. Use the trust configuration for your selected endpoint.
-[Native test run](https://github.com/AresJef/verysync-sidecar/actions/runs/44998190581)
+`ManagementEndpoint::http(url)` for an explicit HTTP(S) base URL. For a reverse proxy, include its base path. The SDK preserves the
+supplied prefix without adding a trailing slash. Omit URL user information,
+queries and fragments. HTTPS checks the certificate and hostname. Configure
+[trust and proxies](management-transport.md) for the chosen connection.
 
 Keep API keys out of command arguments, logs and source. The three command-line examples below read
 `VERYSYNC_EXAMPLE_API_KEY` from their environment. Set it locally through a hidden
@@ -55,19 +47,22 @@ terminal input or your own secret manager; do not send the key in a chat.
 
 ## Connect and inspect
 
+Copy this function into your application and await
+`connect_dedicated(url, key, expected_id)` on your Tokio runtime. Pass the ID
+you obtained from the owner. A mismatch stops the connection before the
+function returns a usable client.
+
 ```rust
-use std::path::PathBuf;
 use verysync_sidecar::{ApiKey, Client, ConnectOptions, DeviceId, ManagementEndpoint};
 
-async fn connect_dedicated(
-    socket: PathBuf,
-    key: String,
+pub async fn connect_dedicated(
+    url: &str,
+    key: &str,
     expected_id: &str,
 ) -> verysync_sidecar::Result<Client> {
-    let options = ConnectOptions::new(
-        ManagementEndpoint::unix_socket(verysync_sidecar::LocalAbsolutePath::new(socket)?)?,
-        ApiKey::new(&key)?,
-    ).expected_device_id(DeviceId::parse(expected_id)?);
+    let endpoint = ManagementEndpoint::http(url)?;
+    let options = ConnectOptions::new(endpoint, ApiKey::new(key)?)
+        .expected_device_id(DeviceId::parse(expected_id)?);
     Client::connect(options).await
 }
 ```
@@ -91,18 +86,25 @@ explicit `PathStyle`; the controller does not normalize remote paths. A path
 that cannot be represented by the management protocol fails without lossy
 conversion. Folder IDs remain opaque values.
 
+In a separate module, add this function for an engine on the same host.
+Await `register_paused(&client, "demo", directory)` with a fresh folder ID
+and a native absolute directory path. A successful call returns the folder
+configuration read back from the device.
+
 ```rust
 use std::path::PathBuf;
-use verysync_sidecar::{Client, folders::CreateFolderOptions, folders::FolderConfig, FolderId, TargetPath};
+use verysync_sidecar::{
+    folders::{CreateFolderOptions, FolderConfig},
+    Client, FolderId, LocalAbsolutePath, TargetPath,
+};
 
-async fn register_paused(
+pub async fn register_paused(
     client: &Client,
     id: &str,
-    local_path: PathBuf,
+    directory: PathBuf,
 ) -> verysync_sidecar::Result<FolderConfig> {
-    let options = CreateFolderOptions::new(
-        FolderId::parse(id)?, TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(local_path)?),
-    ).paused(true);
+    let path = TargetPath::local(LocalAbsolutePath::new(directory)?);
+    let options = CreateFolderOptions::new(FolderId::parse(id)?, path).paused(true);
     client.folders().create(&options).await
 }
 ```
@@ -113,31 +115,15 @@ an intentional identical string. Symlinks, case aliases and independent writers
 are not part of that check. The upstream POST is an upsert, so coordinate other
 writers; the precheck is not an external atomic transaction.
 
-`folders().list()` and `folders().get(&id)` read exact current folder configuration.
-`folders().update` with `FolderPatch` sends only explicit label/pause fields.
-`folders().create_and_verify` and `folders().join_and_verify` return the original
-reply alongside a check of the specified registration. They keep an existing
-ID out of the creation path. Check actual folder activity and peer delivery
-with the corresponding observation APIs.
-Use `folders().set_paused(&id, true)` to pause a folder and
-`folders().set_paused(&id, false)` to resume it. Both change only that folder's pause setting.
-Use `folders().set_paused_and_verify` to check the same folder and skip a write if
-its pause setting already matches. You can also select a runtime state to wait
-for. Read `completion()` to see whether the configured flag and the requested
-activity were both observed. The fixed native release can return an empty
-activity state for a paused folder. In that case a matching pause flag alone
-leaves a requested activity check unconfirmed.
-Check each `FolderUpdate::requested_fields_match` and its actual configuration;
-false can mean pending application or another writer's change.
+### Choose the next check
 
-`folders().remove_keep_files` sends only the configuration DELETE, with no file
-deletion switch or body. Check `FolderRemoval::configuration_absent` after the
-write. A missing ID is an error. The library does not inspect or delete local
-files; fixed-engine tests separately verify retained directories and hashes.
-Use `folders().unregister_and_verify` for a bounded operation that skips the
-DELETE when the folder is already absent. Its report gives the original reply
-and the readback separately. Check the selected device's files independently
-when you need evidence of retention.
+| Goal | Call on `client.folders()` | What to inspect |
+| --- | --- | --- |
+| Find a registration | `list()` or `get(&id)` | Compare the exact ID and target path. |
+| Check a new registration | `create_and_verify` or `join_and_verify` | Inspect the original reply and the registration separately. Check peer delivery at the receiver. |
+| Edit a label or pause flag | `update` with a `FolderPatch` | Compare `requested_fields_match` with the returned configuration. Another writer may have changed it. |
+| Pause or resume | `set_paused(&id, true)` or `set_paused(&id, false)` | For an activity check, use `set_paused_and_verify` and inspect `completion()`. It skips a matching write. |
+| Unregister | `remove_keep_files` or `unregister_and_verify` | Check that the registration disappeared, then inspect files independently. Only the verified workflow skips an already absent ID. |
 
 ## Interpret observations and failures
 
@@ -156,7 +142,7 @@ a completed operation. Raw requests still retain the exact raw response for
 explicit caller interpretation. Diagnostic bodies and raw headers may contain
 secrets and require explicit inspection before logging.
 
-After `MutationOutcomeUnknown`, read the exact ID before choosing to retry.
+After `MutationOutcomeUnknown`, [read the exact ID](error-handling.md) before considering another write.
 Dropping a future stops waiting and produces no result; already sent work can
 still apply. The crate never retries modifying requests. The fixed engine's
 state may need reconciliation even when the caller saw a timeout.
@@ -193,7 +179,7 @@ explicit [peer and sharing controls](sharing.md),
 The six standard native profiles for VerySync v2.33.2 include macOS, Linux
 and Windows on AMD64 and ARM64. The tests exercised Unix sockets on macOS
 and Linux, selected loopback HTTP setups, and the fixed engine's native HTTPS
-listener described above. Check [Platform validation](platform-validation.md)
+listener. Check [Platform validation](platform-validation.md)
 for the tested system builds, controller/engine pairings and additional
 environments. Authorized Local-API writes, Pro features and official enterprise
 control have their own [scope and prerequisites](licenses.md).
