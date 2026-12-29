@@ -54,18 +54,22 @@ async fn trusted_management_tls_and_explicit_proxies_preserve_authentication_and
     let endpoint = peer.endpoint(true)?;
     let options =
         || ConnectOptions::new(endpoint.clone(), key.clone()).expected_device_id(identity.clone());
-    assert!(matches!(
-        Client::connect(options()).await,
-        Err(Error::Transport { .. })
-    ));
+    let assert_certificate_rejected = |result: Result<Client>| {
+        assert!(matches!(
+            &result,
+            Err(error @ Error::TlsCertificateRejected { source, .. })
+                if error.stage() == verysync_sidecar::operation::ErrorStage::Verify
+                    && matches!(source.as_ref(), Error::Transport { .. })
+        ));
+    };
+    assert_certificate_rejected(Client::connect(options()).await);
     let trust = ManagementTransport::default().trusted_certificates_pem(&peer.pem()?)?;
-    assert!(matches!(
+    assert_certificate_rejected(
         Client::connect(
-            ConnectOptions::new(peer.endpoint(false)?, key.clone()).transport(trust.clone())
+            ConnectOptions::new(peer.endpoint(false)?, key.clone()).transport(trust.clone()),
         )
         .await,
-        Err(Error::Transport { .. })
-    ));
+    );
     assert!(!peer
         .observations()?
         .iter()

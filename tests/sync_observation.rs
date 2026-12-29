@@ -2510,7 +2510,10 @@ async fn actual_receiveonly_revert_and_marker_repair_restore_owned_data() -> Tes
             .folders()
             .request_override_remote_changes(&bf.configuration.id)
             .await,
-        Err(Error::InvalidInput { .. })
+        Err(error @ Error::PreconditionFailed {
+            condition: verysync_sidecar::operation::Precondition::IncompatibleState,
+            ..
+        }) if error.stage() == verysync_sidecar::operation::ErrorStage::Preflight
     ));
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
@@ -3014,7 +3017,10 @@ async fn actual_sendonly_override_restores_remote_data_and_preserves_authority()
             .folders()
             .request_revert_local_changes(&af.configuration.id)
             .await,
-        Err(Error::InvalidInput { .. })
+        Err(error @ Error::PreconditionFailed {
+            condition: verysync_sidecar::operation::Precondition::IncompatibleState,
+            ..
+        }) if error.stage() == verysync_sidecar::operation::ErrorStage::Preflight
     ));
     assert_eq!(std::fs::read(source.join("override.bin"))?, original);
     a.client().devices().set_paused(&b_id, true).await?;

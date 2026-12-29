@@ -690,17 +690,13 @@ async fn actual_event_name_filters_select_native_types_and_independent_buffers()
     );
     resumed.close().await?;
     assert!(matches!(
-        client
-            .sync()
-            .subscribe_events(
-                verysync_sidecar::sync::ManagementEventSource::new(
-                    verysync_sidecar::sync::EventSource::Filtered(paused),
-                    Some(saved_cursor)
-                )?,
-                fast()?
-            )
-            .await,
-        Err(Error::InvalidInput { .. })
+        verysync_sidecar::sync::ManagementEventSource::new(
+            EventSource::Filtered(paused),
+            Some(saved_cursor)
+        ),
+        Err(error @ Error::InvalidInput { .. })
+            if error.stage() == verysync_sidecar::operation::ErrorStage::Validate
+                && error.location().parameter() == Some("cursor")
     ));
     authenticated(&client, &identity).await?;
     assert!(client.folders().get(&id).await?.paused);
