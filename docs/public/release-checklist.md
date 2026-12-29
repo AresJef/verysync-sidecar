@@ -1,5 +1,10 @@
 # Release checks
 
+Use this checklist to decide which package, platform and network results support
+a release. Earlier runs apply to their recorded inputs and cannot by themselves
+qualify a new candidate. If you are upgrading an application, follow the
+[migration guide for SDK 0.3.0](migration-0.2-to-0.3.md).
+
 Review the exact candidate crate, generated API docs, examples and user-facing
 output. Sign off each message or page against the behavior it describes.
 Check that caller examples use the candidate's error types and verify that
@@ -10,6 +15,9 @@ the recorded test commits with the fixed VerySync v2.33.2 engine. Identify
 reused evidence separately. Verify actual consumption of the published package.
 
 ## First stable release coverage
+
+The [initial alpha scope](alpha-scope.md) lists the operations tested before the
+first stable release.
 
 Release 0.1.0 with VerySync v2.33.2 verified entitled selective sync,
 global audit history and automatic local storage jobs in isolated tests.
@@ -55,7 +63,7 @@ actual filesystem effects and exact cleanup. Verify complete positive effects
 for ordinary file operations and the other applicable native profiles.
 
 The six required native functional profiles cover macOS, Windows and Linux
-on AMD64 and ARM64. Use the [platform index](https://github.com/AresJef/verysync-sidecar/blob/main/docs/platforms.csv) to identify
+on AMD64 and ARM64. Use the [platform index](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/platforms.csv) to identify
 additional targets and their actual execution mode.
 
 ### Minimum verified systems
@@ -91,6 +99,9 @@ persisted settings, actual file effects, authenticated identity and exact cleanu
 
 ### Resource measurements
 
+The [resource measurement record](resource-measurements.md) explains which
+workloads, limits and rerun results belong to each profile.
+
 Release 0.1.0 completed four formal and two independent Intel resource cycles
 on macOS 15.7.9 with the approved per-process resident memory bounds. The
 accepted 24 workloads and the five other standard profiles remain linked to
@@ -100,7 +111,7 @@ from the corresponding frozen inputs.
 [Intel release result](https://github.com/AresJef/verysync-sidecar/actions/runs/44906299987/job/136852498144) and
 [RC2 input checks](https://github.com/AresJef/verysync-sidecar/actions/runs/44998190563)
 
-The final [capability index](https://github.com/AresJef/verysync-sidecar/blob/main/docs/capabilities.csv), platform index and release
+The final [capability index](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/capabilities.csv), platform index and release
 notes record the precise support, conditions and evidence. A deferral contributes
 no passing evidence. Keep a prerelease candidate with accurate gaps whenever an
 applicable required outcome remains open.

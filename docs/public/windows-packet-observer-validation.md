@@ -1,8 +1,8 @@
 # Windows packet observer feasibility
 
-This check asks whether the Windows runner can observe the packet data needed
-for the test. If the runner has no usable capture, the packet contents remain
-unknown. Use the linked independent receiver observations for actual headers.
+The Windows runners captured no loopback packets, leaving the traffic class
+unknown. Check the independent receiver results below for actual headers.
+For SDK 0.3.0, see [traffic class settings and verification](configuration.md#ipv6-packet-class-validation).
 
 This page records the Windows loopback feasibility checks for the in-box
 Packet Monitor. The [independent receiver results][receiver] cover the later

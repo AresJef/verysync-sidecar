@@ -1,5 +1,10 @@
 # Explicit official tracker validation
 
+This live check requires explicit access to the official tracker. An offline
+test cannot confirm registration, and a past connection says nothing about
+current availability. To interpret tracker status in SDK 0.3.0, see [Transport
+settings](transports.md).
+
 This test observes whether a selected VerySync instance met the tracker
 connection conditions. A tracker connection is an intermediate step. Check
 for the intended peer address and then verify an authenticated peer connection

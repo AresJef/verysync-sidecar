@@ -1,8 +1,8 @@
 # Initial alpha validation scope
 
-This page records the original `0.1.0-alpha.1` milestone. For a new installation,
-start with the [stable connection guide](getting-started.md). The statements below
-describe what that first alpha was tested to do.
+The first alpha tested control of an already running instance. Its results apply
+to `0.1.0-alpha.1` and cannot establish coverage for later releases. To connect
+with SDK 0.3.0, follow [Getting started](getting-started.md).
 
 The initial alpha controls an explicitly chosen, already running official
 **VerySync v2.33.2** instance. Its Rust API provides authenticated identity/version

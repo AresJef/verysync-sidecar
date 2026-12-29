@@ -1,5 +1,10 @@
 # CI execution and acceptance
 
+Use the recorded commit and attempt to decide which CI results count toward a
+release. A passing pull request alone cannot qualify a release candidate. To
+choose an SDK version for your application, see the [0.3.0 compatibility
+policy](api-compatibility.md).
+
 Ten of the sixteen workflows bind release evidence. Check all 61 jobs at
 their recorded commits and final attempts. Pull request results help review
 changes. For release acceptance, dispatch the five heavy workflows manually.

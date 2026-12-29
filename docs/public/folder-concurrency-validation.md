@@ -1,10 +1,14 @@
 # Native folder concurrency validation
 
+These tests count folders syncing at the same time on one receiver. They do not
+measure how quickly your workload will finish or resolve conflicting writes. To
+set the limit in SDK 0.3.0, see [Native folder
+concurrency](configuration.md#native-folder-concurrency).
+
 `GeneralOptionsPatch::max_folder_concurrency` has functional evidence for
 selecting one and two simultaneously synchronizing folders. The controlled
 fixture uses two independent authenticated source peers and one receiver;
 each source provides one shared folder over its own private TCP connection.
-See [configuration](configuration.md#native-folder-concurrency) for the contract.
 
 The existing three-instance fixture already passed all six standard native
 profiles in PR #186, source `fb4e9677151394f250441fc9db672fb15a50f401`.

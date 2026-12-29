@@ -1,5 +1,10 @@
 # Native core preference validation
 
+Check each preference below for the effect the test actually observed. Reading
+back crash settings cannot establish that a crash report reached a server. For
+SDK 0.3.0, see how to [configure diagnostic
+preferences](configuration.md#diagnostic-preferences).
+
 Use these recorded results to check which preferences produced an observable
 effect. The tested source changed process priority, retained temporary files
 by age after restart, produced an event audit, used a private proxy and read

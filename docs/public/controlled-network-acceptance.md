@@ -1,5 +1,10 @@
 # Controlled network acceptance nodes
 
+Use these checks to distinguish a ready node, a peer connection and a verified
+file transfer. Results apply only to the routes and files tested. For everyday
+connection checks in SDK 0.3.0, see [Network settings and live
+observations](network.md).
+
 Start only the dedicated nodes named in your test plan. A node's ready receipt
 confirms that its test management endpoint is ready. To confirm a transfer, use
 the observer's result for the selected files and compare their byte counts and
@@ -69,6 +74,10 @@ ready and receipt program fields to the owned executable digest and authenticate
 version response. It logs no keys.
 
 ## Observe a prepared pair
+
+For a separate check of peer reachability, the [tunnel probe
+results](tunnel-probe-validation.md) show which isolated peers answered through
+a configured tunnel.
 
 Configure only the two dedicated test nodes for the selected scenario. Confirm
 that the receiver lacks the sample before writing it to the sender. Keep the
@@ -146,6 +155,9 @@ recorded header counts and indicated TCP payload lengths.
 [Receiver header diagnostic](https://github.com/AresJef/verysync-sidecar/actions/runs/44458772679).
 
 ## Windows packet traffic class
+
+The [Windows packet observer checks](windows-packet-observer-validation.md)
+explain why loopback captures alone left the header values unresolved.
 
 An isolated Windows Server 2022 AMD64 runner booted a diskless Linux guest
 with one Hyper-V internal switch and no guest default route. Explicitly bound

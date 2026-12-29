@@ -1,9 +1,9 @@
 # Current dial and temporary-advertisement validation
 
-These cases check two network settings on owned instances. One controls how
-many connection attempts run at once. The other changes what an isolated
-instance announces temporarily. The results below identify where these
-behaviors were actually observed and where test machines were unavailable.
+These tests count simultaneous connection attempts and check when a peer
+advertises blocks of an incomplete file. A cancelled job leaves that platform
+unverified for that attempt. For SDK 0.3.0, see [dial concurrency](configuration.md#pending-native-dial-concurrency)
+and [temporary index settings](configuration.md#temporary-index-threshold-validation).
 
 The original dial-concurrency run 43991606649 had actual Windows AMD64,
 Windows ARM64 and Linux ARM64 passes. Both macOS jobs were cancelled without a

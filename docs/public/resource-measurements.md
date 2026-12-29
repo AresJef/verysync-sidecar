@@ -1,5 +1,10 @@
 # Resource measurement evidence
 
+Compare resource use only across runs with matching workloads, platforms and
+measurement rules. The recorded limits cannot predict memory use in your
+application. For SDK 0.3.0, see how to [integrate an owned
+service](host-integration.md#h3-owned-service).
+
 ## Protocol v35
 
 The six profiles use `.github/scripts/release_domains.py` to compute

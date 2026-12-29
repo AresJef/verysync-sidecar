@@ -1,9 +1,9 @@
 # Native tunnel probe validation
 
-A successful tunnel probe means the peer answered the probe through the
-configured route. It does not sign in or verify that you can manage that peer.
-Use the separate authenticated connection for management and check the
-expected device identity.
+In these isolated tests, a successful probe meant the peer answered through
+the configured route. It did not sign in or verify management access. In SDK
+0.3.0, use a separate [authenticated management connection](remote-management.md)
+and check the expected device identity.
 
 The existing public Rust `client.network().probe_device_tunnel()` has a positive native
 path with two isolated VerySync v2.33.2 instances and explicit auxiliary

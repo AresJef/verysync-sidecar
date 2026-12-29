@@ -1,5 +1,9 @@
+# Read-only nodes and source handoff
 
-## Read-only nodes and source handoff
+The macOS loopback test verified that a read-only peer could serve files after
+the original source stopped. Relay clients were disabled, so this run cannot
+establish relay service behavior. To register a share in SDK 0.3.0, see [Sharing
+keys and folder registration](sharing.md).
 
 A read-only sharing permission prevents a receiver from becoming a writer for
 that share. It does not, by itself, establish whether a particular engine can

@@ -1,6 +1,11 @@
 # Platform validation
 
-Find your system and processor in [the platform table](https://github.com/AresJef/verysync-sidecar/blob/main/docs/platforms.csv).
+Match your operating system and processor to the recorded run before relying on
+a result. A build or an emulated run cannot confirm native behavior on your
+machine. To select a program for SDK 0.3.0, see [Program
+preparation](program-preparation.md).
+
+Find your system and processor in [the platform table](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/platforms.csv).
 Use the evidence for your exact combination. A native run used the target
 program on the corresponding architecture. Compatibility or emulation tests
 ran the selected program through a compatibility layer or emulator. A compile
@@ -308,6 +313,19 @@ or firewall examples. Native backend refusals, skipped tests and compile-only
 results are not positive runtime support evidence.
 
 ## Focused native diagnostics
+
+Use the individual reports to check what changed after a settings update.
+
+- [Folder concurrency](folder-concurrency-validation.md) counts folders syncing
+  at once on a single receiver.
+- [Incoming request admission](incoming-request-admission-validation.md)
+  compares the work admitted under two byte budgets.
+- [Core preferences](native-core-preferences-validation.md) identifies which
+  process, file and logging effects the tests observed.
+- [Dial limits and temporary announcements](native-policy-current-validation.md)
+  records platform results and cancelled attempts for both settings.
+- [Progress intervals](progress-interval-validation.md) compares event activity
+  with file delivery when reporting was enabled, disabled and restored.
 
 Earlier source-bound focused results include six-profile temporary-index threshold
 validation ([run 44040037108](https://github.com/AresJef/verysync-sidecar/actions/runs/44040037108)),
