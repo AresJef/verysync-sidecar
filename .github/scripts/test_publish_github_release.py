@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -37,7 +38,7 @@ release = load(SCRIPT)
 def metadata():
     return {
         "repository": "AresJef/verysync-sidecar", "crate": "verysync-sidecar",
-        "source": "a" * 40, "tree": "b" * 40, "version": "0.1.2",
+        "source": "a" * 40, "tree": "b" * 40, "version": "0.2.1",
         "publisher": "AresJef", "publisher_id": 448021, "package_sha256": "c" * 64,
         "candidate_runs": {lane: {"id": n, "attempt": 2}
                            for n, lane in enumerate(release.ACTION_WORKFLOWS, 1)},
@@ -173,7 +174,7 @@ label]:
 class HostedEvidence(unittest.TestCase):
     def setUp(self):
         self.data = metadata()
-        self.base = {"source": "d" * 40, "tree": "e" * 40, "version": "0.1.1"}
+        self.base = {"source": "d" * 40, "tree": "e" * 40, "version": "0.2.0"}
         self.data["reuse_baseline"] = self.base
         self.compare = {"status": "ahead", "ahead_by": 2, "behind_by": 0,
                         "merge_base_commit": {"sha": self.base["source"]}}
@@ -235,6 +236,22 @@ class HostedEvidence(unittest.TestCase):
         })
         return counts
 
+    def test_unregistered_candidates_refused_before_hosted_queries(self):
+        for version in ("0.1.1", "0.1.2", "0.1.99", "0.4.0"):
+            for origin in ("fresh", "reused"):
+                with self.subTest(version=version, origin=origin):
+                    self.github.reset_mock()
+                    self.proof.reset_mock()
+                    data = deepcopy(self.data) if origin == "reused" else metadata()
+                    data["version"] = version
+                    if origin == "reused":
+                        data["reuse_baseline"]["version"] = version.rsplit(".", 1)[0] + ".0"
+                    release.validate_metadata(data)
+                    with self.assertRaises(ValueError):
+                        release.verify_candidate_actions(data)
+                    self.github.assert_not_called()
+                    self.proof.assert_not_called()
+
     def test_package_comparison_tracks_the_candidate_line(self):
         del self.data["reuse_baseline"]
         for lane in release.HEAVY:
@@ -250,9 +267,6 @@ class HostedEvidence(unittest.TestCase):
             self.verify()
             with patch.dict(comparison, future), self.assertRaisesRegex(ValueError, "required step"):
                 self.verify()
-        self.data["version"] = "0.4.0"
-        with self.assertRaisesRegex(ValueError, "stable 0.2.x or 0.3.x"):
-            self.verify()
         self.data["version"] = "0.3.1"
         with self.assertRaisesRegex(ValueError, "published 0.3.0 pin"):
             self.verify()
@@ -281,15 +295,36 @@ class HostedEvidence(unittest.TestCase):
 
     def test_fresh_and_workflow_steps(self):
         del self.data["reuse_baseline"]
+        repo_version = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
+        self.data["version"] = repo_version
+        baseline = release.compat.comparison_plan(repo_version).baseline
+        (job_name, required), = self.roster["package"].items()
+        package_steps = tuple(
+            re.sub(r"pinned [0-9.]+ baseline", f"pinned {baseline} baseline", step)
+            for step in required
+        )
+        self.assertEqual(len(package_steps), 8)
+        self.roster["package"] = {job_name: package_steps}
         for lane, ref in self.data["candidate_runs"].items():
             ref.pop("origin", None)
             self.add_run(lane)
             workflow = (ROOT / ".github/workflows" / release.ACTION_WORKFLOWS[lane]).read_text()
+            if lane == "package":
+                comparisons = re.findall(r"^      - name: (Compare candidate API .+)$", workflow, re.M)
+                expected, = (step for step in package_steps if step.startswith("Compare candidate API "))
+                self.assertEqual(comparisons, [expected])
             for steps in self.roster[lane].values():
                 for step in steps:
                     self.assertIn("      - name: " + step + "\n", workflow)
         release.validate_metadata(self.data, "all")
         self.verify()
+        job, = self.jobs["package"]
+        for step in job["steps"]:
+            others = [entry for entry in job["steps"] if entry != step]
+            for invalid in (others, others + [dict(step, name=step["name"] + " renamed")]):
+                with self.subTest(step=step["name"], count=len(invalid)), patch.dict(job, steps=invalid):
+                    with self.assertRaisesRegex(ValueError, "required step"):
+                        self.verify()
         self.proof.assert_not_called()
 
     def test_release_contracts_require_fresh_candidate_push_or_dispatch(self):
@@ -334,7 +369,7 @@ class HostedEvidence(unittest.TestCase):
             lambda m: m["candidate_runs"]["engine"].update(attempt=True),
             lambda m: m["candidate_runs"]["engine"].update(attempt=0),
             lambda m: m["candidate_runs"]["engine"].update(attempt=-1),
-            lambda m: m["reuse_baseline"].update(version="0.2.0"),
+            lambda m: m["reuse_baseline"].update(version="0.3.0"),
             lambda m: m["reuse_baseline"].update(source=m["source"]),
             lambda m: m.pop("reuse_baseline"),
             lambda m: m.update(version="01.1.1"),
@@ -1217,7 +1252,10 @@ jobs:
 class Planning(unittest.TestCase):
     def test_cli_and_immutable_git_proof(self):
         fixture = domains.ReleaseDomains()
-        fixture.setUp()
+        version = tomllib.loads(domains.MANIFEST)["package"]["version"]
+        with patch.multiple(domains, MANIFEST=domains.MANIFEST.replace(version, "0.2.0"),
+                            LOCK=domains.LOCK.replace(version, "0.2.0")):
+            fixture.setUp()
         self.addCleanup(fixture.doCleanups)
         repo, base = fixture.repo, fixture.base
         doc = fixture.commit({"README.md": "Revised"})
@@ -1259,7 +1297,7 @@ class Archives(unittest.TestCase):
         self.data = metadata()
         self.files = dict.fromkeys(release.PACKAGE_REQUIRED, b"text")
         self.files[".cargo_vcs_info.json"] = json.dumps({"git": {"sha1": self.data["source"]}}).encode()
-        self.files["Cargo.toml"] = b'[package]\nname="verysync-sidecar"\nversion="0.1.2"\n'
+        self.files["Cargo.toml"] = b'[package]\nname="verysync-sidecar"\nversion="0.2.1"\n'
 
     def archive(self):
         output = io.BytesIO()
@@ -1274,7 +1312,7 @@ class Archives(unittest.TestCase):
 
     def test_series_guide_must_ship_in_archive(self):
         self.data["version"] = "0.3.0"
-        self.files["Cargo.toml"] = self.files["Cargo.toml"].replace(b"0.1.2", b"0.3.0")
+        self.files["Cargo.toml"] = self.files["Cargo.toml"].replace(b"0.2.1", b"0.3.0")
         self.files["docs/public/migration-0.1-to-0.2.md"] = b"Historical"
         with self.assertRaisesRegex(ValueError, "migration guide"):
             release.validate_package(self.data, self.archive())
@@ -1448,7 +1486,7 @@ Setext
             def reference(command, **kwargs):
                 output = Path(command[-1]) / "package"
                 output.mkdir()
-                (output / "verysync-sidecar-0.1.2.crate").write_bytes(content)
+                (output / "verysync-sidecar-0.2.1.crate").write_bytes(content)
             git = [os.fsencode(Path.cwd()), f'{self.data["source"]}\n{self.data["tree"]}'.encode(),
                    b"", b"100644 blob " + b"0" * 40 + b"\tsrc/lib.rs\0"]
             with patch.object(subprocess, "check_output", side_effect=git), patch.object(subprocess, "run", reference):
@@ -1505,7 +1543,7 @@ class Publication(unittest.TestCase):
         tag = {"object": {"type": "tag", "sha": "d" * 40}}
         commit = {"object": {"type": "commit", "sha": data["source"]}}
         with patch.object(release, "github", side_effect=[tag] * 4 + [commit]):
-            self.assertEqual(release.tag_target(data["repository"], "v0.1.2"), data["source"])
+            self.assertEqual(release.tag_target(data["repository"], "v0.2.1"), data["source"])
         row = dict(vers=data["version"], name=data["crate"], cksum=data["package_sha256"], yanked=False)
         with patch.object(release, "public_bytes", return_value=json.dumps(row).encode()):
             release.verify_sparse_index(data)
@@ -1535,7 +1573,7 @@ class Publication(unittest.TestCase):
 
     def publication(self):
         data = metadata()
-        data["reuse_baseline"] = {"source": "d" * 40, "tree": "e" * 40, "version": "0.1.1"}
+        data["reuse_baseline"] = {"source": "d" * 40, "tree": "e" * 40, "version": "0.2.0"}
         runs = {}
         for lane, ref in data["candidate_runs"].items():
             reused = lane in release.HEAVY
@@ -1593,7 +1631,7 @@ class Publication(unittest.TestCase):
         self.assertFalse(self.writes)
         self.target = None
         release.publish(data)
-        self.assertEqual(self.writes[0], {"ref": "refs/tags/v0.1.2", "sha": data["source"]})
+        self.assertEqual(self.writes[0], {"ref": "refs/tags/v0.2.1", "sha": data["source"]})
         body = self.writes[1]["body"]
         self.assertEqual(body.count("/attempts/2"), 10)
         for lane, ref in data["candidate_runs"].items():
