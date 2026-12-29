@@ -142,6 +142,9 @@ def check_preview(preview):
 STALE = re.compile(
     r"/v?0\.1\.[01](?:/|[)#])|(?:unreleased|unpublished)\s+(?:version\s+)?`?0\.2\b|"
     r"0\.2(?:\.0)?\b[^.\n]*(?:once published|not (?:yet )?(?:been )?published|unreleased|unpublished)|"
+    r"(?:^|[.!?]\s+|\b(?:sdk|verysync-sidecar|current release|current crate)\s+)"
+    r"(?:version\s+)?`?v?0\.3(?:\.0)?\b`?\s+"
+    r"(?:is\s+(?:unreleased|unpublished|not (?:yet )?published)|has not (?:yet )?been published)|"
     r"(?<![\w./])(?:\./)?scripts/[\w.-]+\.py|(?:--example\s+|examples/)folders\(\)\.",
     re.IGNORECASE,
 )
@@ -151,9 +154,9 @@ OLD_VERSION = r"\bv?0\.2(?:\.(?:\d+|x))?(?!\w|\.\w)"
 CONSUMER_PREFIX = re.compile(
     r"(?<!\w)(?:compatible with|compatibility (?:with|for)|supports?|works with|runs on|"
     r"use|install|add|select|choose|pin|target|depends? on|start with|upgrade to|stick with|"
-    r"compatible|reproduce|lock|cargo\.lock (?:for|to)|"
+    r"compatible|reproduce|lock|cargo\.lock (?:for|to|contains|lists|pins)|examples? for|"
     r"requires?|prerequisites?|minimum|current|latest|recommended|verysync-sidecar =|--precise):?"
-    r"(?: (?:the|published|crate|package|sdk|release|version|series|verysync-sidecar|is|to|of))*"
+    r"(?: (?:the|published|crate|package|sdk|release|versions?|series|verysync-sidecar|is|to|of))*"
     r"\s*[:=@^~]?\s*$"
 )
 CONSUMER_SUFFIX = re.compile(
@@ -163,8 +166,8 @@ CONSUMER_SUFFIX = re.compile(
 
 
 SDK_DOWNLOAD = re.compile(
-    r"https://(?:crates\.io/api/v1/crates/verysync-sidecar/([^/]+)/download|"
-    r"static\.crates\.io/crates/verysync-sidecar/verysync-sidecar-([^/]+)\.crate)"
+    r"https://(?:crates\.io/api/v1/crates/verysync-sidecar/([^/\s]+)/download|"
+    r"static\.crates\.io/crates/verysync-sidecar/verysync-sidecar-([^/\s]+)\.crate)"
 )
 COMPATIBILITY_PROMISE = re.compile(
     r"^ (?:series |patches |updates )?(?:will )?(?:maintain|preserve|guarantee|retain)s? "
@@ -182,9 +185,11 @@ BASELINE = re.compile(
 def consumer_link(match):
     # An old SDK download overrides even a current archive label.
     label, target = match.groups()
+    target = re.split(r"\s", target.strip(), maxsplit=1)[0]
     download = SDK_DOWNLOAD.fullmatch(target.partition("?")[0].partition("#")[0])
     if download and re.fullmatch(OLD_VERSION, download[1] or download[2]):
-        return f"{download[1] or download[2]} archive"
+        prefix = "current " if re.search(r"\b0\.3\b", label) else ""
+        return f"{prefix}{download[1] or download[2]} archive"
     return label
 
 
@@ -192,6 +197,10 @@ def stale_consumer_version(before, after):
     if re.search(r"\b(?:not|never|cannot|no longer) (?:[\w-]+ ){0,5}$", before):
         return False
     if after.startswith((" to 0.3", " migration")) or BASELINE.match(after):
+        return False
+    if re.search(r"\bif you use $", before) and re.match(r"^, migrate to 0\.3(?:\.0)?(?![\w.])", after):
+        return False
+    if re.search(r"\b(?:previous|past) (?:release|version|sdk|crate) was compatible with $", before):
         return False
     package = re.search(r"(?:-p |--package[ =])([\w-]+) --precise $", before)
     if package and package[1] != "verysync-sidecar":
@@ -212,7 +221,8 @@ def stale_consumer_version(before, after):
 def check_consumer_versions(path, text):
     # Keep soft wraps within sentences and dots within versions.
     for sentence in re.finditer(r"[^\s.!?].*?(?=[.!?](?:\s|$)|\n\s*\n|$)", text, re.S):
-        prose = re.sub(r"\[([^\]]*)\]\(([^)]*)\)", consumer_link, sentence[0].lower())
+        prose = re.sub(r"\[([^\]]*)\]\(([^()]*(?:\([^()]*\))?)\)", consumer_link, sentence[0].lower())
+        prose = SDK_DOWNLOAD.sub(lambda match: f"{match[1] or match[2]} archive", prose)
         prose = " ".join(re.sub(r"[`*\"'\[\]]", "", prose).split())
         for version in re.finditer(OLD_VERSION, prose):
             if stale_consumer_version(prose[:version.start()], prose[version.end():]):

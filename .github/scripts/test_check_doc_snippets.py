@@ -2,6 +2,7 @@
 from pathlib import Path
 import json
 import tempfile
+import tomllib
 from contextlib import redirect_stdout
 from io import StringIO
 from importlib import import_module
@@ -170,6 +171,16 @@ class GuideTests(unittest.TestCase):
     def test_stale_consumer_sentences(self):
         path = Path("events.md")
         for stale in (
+            "The current SDK version 0.3 is unpublished.",
+            "The current SDK 0.3.0 is not yet published.",
+            "Version 0.3 is unreleased.",
+            "The current crate is compatible with versions 0.2.x.",
+            "Verify that Cargo.lock contains verysync-sidecar 0.2.0.",
+            "Check Cargo.lock lists verysync-sidecar version 0.2.0.",
+            "Run the example for the 0.2.0 example walkthrough.",
+            "If you use 0.2.x, migrate to 0.3.0, then install 0.2.0.",
+            "The previous release was compatible with 0.2.x, so use 0.2.x.",
+            "If you use 0.2.x, keep it for new apps.",
             "The current crate is still compatible with\n`0.2.x`.",
             "We maintain backward compatibility with verysync-sidecar 0.2.7.",
             "New consumers should install `verysync-sidecar = \"0.2.0\"`.",
@@ -190,12 +201,43 @@ class GuideTests(unittest.TestCase):
             with self.subTest(stale=stale), self.assertRaisesRegex(ValueError, "outdated consumer"):
                 CHECK["check_guide"](path, stale)
         for valid in (
+            "If you use 0.2.x, migrate to 0.3.0.",
+            "The previous release was compatible with 0.2.x.",
+            "A past release was compatible with 0.2.x.",
+            "Version 0.3 was unreleased at the time.",
+            "The libc version 0.3 is unreleased.",
+            "Dependency libc 0.3.0 is not yet published.",
+            "Verify that Cargo.lock contains libc 0.2.186.",
+            "## [Unreleased]",
             "Migrate from 0.2.0. Use 0.3.0 for new projects.",
             "Use the 0.2 to 0.3 migration guide.",
             "This release is not compatible with 0.2.x.",
             "Do not use 0.2.0 for new projects.",
             "Use libc 0.2.186. Use version 0.20.",
             "Compare against the published 0.2.0 archive.",
+        ):
+            with self.subTest(valid=valid):
+                CHECK["check_guide"](path, valid)
+
+    def test_sdk_download_destinations(self):
+        path = Path("events.md")
+        url = "https://crates.io/api/v1/crates/verysync-sidecar/0.2.0/download"
+        static = "https://static.crates.io/crates/verysync-sidecar/verysync-sidecar-0.2.0.crate"
+        for stale in (
+            f'[0.3.0 archive]({url} "SDK source")',
+            f"Copy examples from [source]({url}?raw=1 'SDK source').",
+            f"Download [source]({static}#docs (SDK source)).",
+            f"Download {url} and copy examples.",
+            f"Copy examples from {static}.",
+        ):
+            with self.subTest(stale=stale), self.assertRaisesRegex(ValueError, "outdated consumer"):
+                CHECK["check_guide"](path, stale)
+        for valid in (
+            f"Download {url} as a migration baseline.",
+            f"Use [archive]({url} (SDK source)) as a historical baseline.",
+            f"Use [archive]({url} 'source') as a historical baseline.",
+            f"Download {url.replace('verysync-sidecar', 'libc')} and copy examples.",
+            f"Download {static.replace('0.2.0', '0.3.0')} and copy examples.",
         ):
             with self.subTest(valid=valid):
                 CHECK["check_guide"](path, valid)
@@ -270,10 +312,25 @@ class GuideTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 CHECK["check_guide"](path, guide + "\n" + invalid)
 
-    def test_frozen_after_example_compiles_with_missing_docs_denied(self):
-        target = CHECK["ROOT"] / "target"
-        target.mkdir(exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=target) as directory:
+    def test_frozen_after_example_checks_documented_modules_and_propagates_failure(self):
+        command = ["cargo", "+1.99.1", "check", "--offline", "--locked", "--example", "migration_after"]
+
+        def reject(args, *, cwd, check):
+            self.assertEqual(args, command)
+            self.assertEqual(cwd, root)
+            self.assertTrue(check)
+            manifest = tomllib.loads((cwd / "Cargo.toml").read_text())
+            self.assertEqual(manifest["lints"]["rust"]["missing_docs"], "deny")
+            self.assertEqual(manifest["example"], [{"name": "migration_after", "path": "after.rs"}])
+            source = (cwd / "after.rs").read_text()
+            self.assertTrue(source.startswith("//! "))
+            self.assertNotRegex(source, r"allow\s*\(\s*missing_docs\s*\)")
+            self.assertIn("fn main() {}", source)
+            for index in range(2):
+                self.assertIn(f"mod example{index} {{\nconst _: u8 = {index + 1};\n}}", source)
+            raise subprocess.CalledProcessError(101, args)
+
+        with tempfile.TemporaryDirectory() as directory, patch("subprocess.run", side_effect=reject) as run:
             root = Path(directory)
             (root / "Cargo.toml").write_text(
                 '[package]\nname = "history"\nversion = "0.1.0"\nedition = "2021"\n'
@@ -282,10 +339,10 @@ class GuideTests(unittest.TestCase):
             guide = root / (CHECK["MIGRATION"] + ".md")
             guide.write_text("```text,0.1.1\nold\n```\n```text,0.1.2-dev\nold\n```\n"
                              "```rust\nconst _: u8 = 1;\n```\n```rust\nconst _: u8 = 2;\n```")
-            CHECK["verify_frozen_guide"](root, guide)
-            source = (root / "after.rs").read_text()
-            self.assertTrue(source.startswith("//! "))
-            self.assertNotIn("allow(missing_docs)", source)
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                CHECK["verify_frozen_guide"](root, guide)
+            run.assert_called_once()
+            self.assertEqual(failure.exception.returncode, 101)
 
     def test_command_arguments_and_example_pairing(self):
         cases = {
