@@ -67,10 +67,11 @@ pub(super) fn pipe_ready(pipe: &impl AsRawHandle) -> io::Result<bool> {
     Ok(available != 0)
 }
 
-pub(super) fn file_identity(file: &std::fs::File) -> io::Result<(u64, u64)> {
+pub(super) fn file_identity(file: &std::fs::File) -> io::Result<(u64, u128)> {
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_REPARSE_POINT,
+        FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ID_INFO,
     };
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the borrowed File retains its handle for the complete query.
@@ -84,8 +85,25 @@ pub(super) fn file_identity(file: &std::fs::File) -> io::Result<(u64, u64)> {
             "unexpected fixture reparse point or hard link",
         ));
     }
-    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-    Ok((u64::from(info.dwVolumeSerialNumber), index))
+    // Match Python's full-width stat identity without a legacy fallback.
+    let mut id = FILE_ID_INFO::default();
+    // SAFETY: The borrowed file keeps this handle live. FileIdInfo writes
+    // exactly one FILE_ID_INFO into the aligned, writable output buffer.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&mut id as *mut FILE_ID_INFO).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((
+        id.VolumeSerialNumber,
+        u128::from_le_bytes(id.FileId.Identifier),
+    ))
 }
 
 const MAX_JOB_MEMBERS: usize = 256;

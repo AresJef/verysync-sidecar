@@ -255,7 +255,7 @@ impl Drop for OwnedChild {
 }
 
 #[derive(PartialEq)]
-struct Identity(u64, u64);
+struct Identity(u64, u128);
 
 #[cfg(unix)]
 #[allow(unsafe_code)]
@@ -266,7 +266,7 @@ fn identity(file: &File) -> TestResult<Identity> {
     if meta.uid() != unsafe { libc::geteuid() } || (meta.is_file() && meta.nlink() != 1) {
         return Err("unexpected fixture owner or hard link".into());
     }
-    Ok(Identity(meta.dev(), meta.ino()))
+    Ok(Identity(meta.dev(), u128::from(meta.ino())))
 }
 
 #[cfg(windows)]

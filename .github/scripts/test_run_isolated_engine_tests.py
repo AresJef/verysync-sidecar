@@ -411,9 +411,66 @@ class FixtureHandoff(unittest.TestCase):
     def finish(self, status=0):
         with patch.object(sys, "stderr", io.StringIO()) as log:
             result = HELPER.finish_fixtures(self.root, self.original, self.env, status)
-        self.assertNotIn(str(self.root), log.getvalue())
+        self.diagnostics = log.getvalue()
+        for private in (str(self.root), self.root.name, str(self.short), "vs-test-abc123"):
+            self.assertNotIn(private, self.diagnostics)
         self.assertNotIn("synthetic-secret", log.getvalue())
         return result
+
+    def test_full_width_identity_requires_both_high_halves(self):
+        home, marker = self.instance()
+        device, inode = (1 << 63) + 12345, (1 << 127) + 67890
+        real_identity = HELPER.fixture_identity
+
+        def identity(path, **kwargs):
+            observed = real_identity(path, **kwargs)
+            return (device, inode) if path == home else observed
+
+        with patch.object(HELPER, "fixture_identity", side_effect=identity):
+            for volume, index in ((12345, inode), (device, 67890), (device, inode)):
+                marker.write_bytes(f"{self.root.name} {home.name} {volume} {index}\n".encode("ascii"))
+                if (volume, index) == (device, inode):
+                    self.assertEqual(self.finish(), 0)
+                    self.assertFalse(self.root.exists())
+                    continue
+                self.assertEqual(self.finish(), 1)
+                self.assertTrue(home.is_dir() and marker.is_file())
+                self.assertIn("stage=record_mismatch", self.diagnostics)
+                self.assertIn(f"device_match={volume == device}", self.diagnostics)
+                self.assertIn(f"inode_match={index == inode}", self.diagnostics)
+                for value in (volume, index, device, inode):
+                    self.assertNotIn(str(value), self.diagnostics)
+
+    def test_replaced_marker_with_identical_contents_is_rejected(self):
+        home, marker = self.instance()
+        real_identity = HELPER.fixture_identity
+
+        def replace_after_stat(path, **kwargs):
+            observed = real_identity(path, **kwargs)
+            if path == marker:
+                saved = marker.rename(self.root / "saved")
+                marker.write_bytes(saved.read_bytes())
+                marker.chmod(0o600)
+            return observed
+
+        with patch.object(HELPER, "fixture_identity", side_effect=replace_after_stat):
+            self.assertEqual(self.finish(), 1)
+        self.assertIn("stage=marker_changed", self.diagnostics)
+        self.assertTrue(home.is_dir() and marker.is_file())
+
+    def test_linked_marker_and_changed_root_preserve_home(self):
+        home, marker = self.instance()
+        alias = self.root / "alias"
+        os.link(marker, alias)
+        self.assertEqual(self.finish(), 1)
+        self.assertIn("stage=marker_identity", self.diagnostics)
+        self.assertTrue(alias.is_file() and marker.is_file() and home.is_dir())
+        alias.unlink()
+        changed = (self.original[0], self.original[1] ^ 1)
+        with patch.object(self, "original", changed):
+            self.assertEqual(self.finish(), 1)
+            self.assertIn("stage=root_identity", self.diagnostics)
+            self.assertTrue(home.is_dir() and marker.is_file())
 
     def test_only_released_instance_is_removed_when_sibling_is_pending(self):
         first, marker = self.instance()
@@ -429,6 +486,7 @@ class FixtureHandoff(unittest.TestCase):
         valid = marker.read_bytes()
         marker.unlink()
         self.assertNotEqual(self.finish(), 0)
+        self.assertIn("stage=marker_set", self.diagnostics)
         marker.write_bytes(os.fsencode(self.short) + b" synthetic-secret")
         marker.chmod(0o600)
         self.assertNotEqual(self.finish(), 0)
@@ -437,6 +495,7 @@ class FixtureHandoff(unittest.TestCase):
         conflict = home.with_suffix(".retained")
         conflict.touch()
         self.assertNotEqual(self.finish(), 0)
+        self.assertIn("stage=marker_set", self.diagnostics)
         conflict.unlink()
         original = self.root / "saved"
         home.rename(original)
@@ -451,8 +510,13 @@ class FixtureHandoff(unittest.TestCase):
         with patch.object(HELPER, "verify_fixture_processes", side_effect=subprocess.CalledProcessError(1, [])):
             self.assertEqual(self.finish(9), 9)
             self.assertNotEqual(self.finish(), 0)
-        with patch.object(HELPER.shutil, "rmtree", side_effect=PermissionError):
+        error = PermissionError(13, "synthetic-secret", str(home))
+        error.winerror = 32
+        with patch.object(HELPER.shutil, "rmtree", side_effect=error):
             self.assertNotEqual(self.finish(), 0)
+        self.assertIn("stage=remove_home", self.diagnostics)
+        self.assertIn("winerror=32", self.diagnostics)
+        self.assertIn("errno=13", self.diagnostics)
         self.assertTrue(home.is_dir() and marker.is_file())
         self.assertEqual(self.finish(), 0)
         self.assertFalse(self.root.exists())

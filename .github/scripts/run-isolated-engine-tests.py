@@ -745,38 +745,80 @@ def verify_fixture_processes(env):
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def fixture_diagnostic(stage, error=None, *, device_match=None, inode_match=None):
+    # Exception messages and fixture records can contain private paths and identifiers.
+    fields = [f"fixture_cleanup stage={stage}"]
+    if device_match is not None:
+        fields.extend((f"device_match={device_match}", f"inode_match={inode_match}"))
+    for name in ("winerror", "errno"):
+        code = getattr(error, name, None)
+        if type(code) is int:
+            fields.append(f"{name}={code}")
+    print(*fields, file=sys.stderr)
+
+
 def finish_fixtures(root, original, env, returncode):
     try:
+        stage = "processes"
         verify_fixture_processes(env)
+        stage = "root_identity"
         if fixture_identity(root) != original:
             raise ValueError("Fixture parent changed")
+        stage = "list_root"
         entries = {entry.name for entry in root.iterdir()}
         for name in sorted(entries):
             if not re.fullmatch(r"vs-test-[A-Za-z0-9]{6}", name):
+                if not name.endswith(".released") or name.removesuffix(".released") not in entries:
+                    fixture_diagnostic("unexpected_entry")
                 continue
             home = root / name
             marker = home.with_suffix(".released")
             if {entry for entry in entries if entry.startswith(name + ".")} != {marker.name}:
+                fixture_diagnostic("marker_set")
                 continue
+            stage = "home_identity"
             device, inode = fixture_identity(home)
             expected = f"{root.name} {name} {device} {inode}\n".encode("ascii")
+            stage = "marker_identity"
             marker_id = fixture_identity(marker, directory=False)
             flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
             if os.name != "nt":
                 flags |= os.O_NONBLOCK | os.O_NOFOLLOW
+            stage = "open_marker"
             with os.fdopen(os.open(marker, flags), "rb") as record:
+                stage = "stat_marker"
                 info = os.fstat(record.fileno())
-                if (info.st_dev, info.st_ino) != marker_id or record.read(256) != expected:
+                if (info.st_dev, info.st_ino) != marker_id:
+                    fixture_diagnostic("marker_changed", device_match=info.st_dev == marker_id[0],
+                                       inode_match=info.st_ino == marker_id[1])
                     continue
-            if fixture_identity(root) != original or fixture_identity(home) != (device, inode):
+                stage = "read_marker"
+                actual = record.read(256)
+                if actual != expected:
+                    # Compare fields for diagnostics only. Admission requires exact bytes.
+                    fields = actual.split()
+                    fixture_diagnostic("record_mismatch",
+                                       device_match=len(fields) == 4 and fields[2] == str(device).encode(),
+                                       inode_match=len(fields) == 4 and fields[3] == str(inode).encode())
+                    continue
+            stage = "recheck_root"
+            if fixture_identity(root) != original:
+                raise ValueError("Fixture parent changed")
+            stage = "recheck_home"
+            if fixture_identity(home) != (device, inode):
                 raise ValueError("Fixture changed before removal")
+            stage = "remove_home"
             shutil.rmtree(home)
+            stage = "remove_marker"
             marker.unlink()
         # Includes unpaired, malformed, pending and unknown entries.
+        stage = "final_root"
         if fixture_identity(root) != original:
             raise ValueError("Fixture parent changed before removal")
+        stage = "remove_root"
         root.rmdir()
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        fixture_diagnostic(stage, error)
         print("Private fixture cleanup was not confirmed. Inspect retained state locally.", file=sys.stderr)
         return returncode or 1
     return returncode
