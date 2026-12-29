@@ -42,6 +42,7 @@ class Inventory(unittest.TestCase):
         source = self.workflows[name]
         self.assertIn(old, source)
         self.workflows[name] = source.replace(old, new, 1)
+        self.assertNotEqual(self.workflows[name], source)
         with self.assertRaises(ValueError, msg=f"{name} {new}"):
             self.check()
         self.workflows[name] = source
@@ -861,6 +862,24 @@ class Inventory(unittest.TestCase):
         for bypass in ('if [[ "$RUNNER_OS" == Windows ]]; then exit 0; fi', "set -e +o pipefail",
                        "false || exit 0", "return 0"):
             self.reject_workflow(workflow, "          unset VERYSYNC", f"          {bypass}\n          unset VERYSYNC")
+
+    def test_windows_engine_checks_require_both_profiles_and_all_targets(self):
+        workflow = "cross-os-contracts.yml"
+        targets = ("browser_engine", "configuration_engine", "windows_lifetime_probes")
+        check = "cargo +1.99.1 check" + "".join(f" --test {target}" for target in targets)
+        commands = [f"{check} {features} --locked --offline"
+                    for features in ("--features engine-tests", "--all-features")]
+        for command in commands:
+            with self.subTest(command=command):
+                self.reject_workflow(workflow, command, "")
+                self.reject_workflow(workflow, command, command + " || true")
+                for target in targets:
+                    reduced = command.replace(f" --test {target}", "")
+                    self.reject_workflow(workflow, command, reduced)
+
+        body = "\n".join(f"            {command}" for command in commands)
+        guarded = 'if [[ "$RUNNER_OS" == Windows ]]; then\n' + body + "\n          fi"
+        self.reject_workflow(workflow, guarded, body.lstrip())
 
     def test_uncovered_rust_files(self):
         for path, message in (

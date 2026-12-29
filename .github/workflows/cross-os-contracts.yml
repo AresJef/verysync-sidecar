@@ -49,6 +49,10 @@ jobs:
             ignored+=(--allow-ignored download_receipt_controls::download_receipt_windows_same_call_recovery_after_rollback)
           fi
           python -B -S .github/scripts/run-fast-checks.py cargo "${ignored[@]}" -- cargo +1.99.1 test --test client_contract --test transport_contract --test managed_contract --test local_api_contract --test input_validation_contract --locked --offline -- --test-threads=1
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cargo +1.99.1 check --test browser_engine --test configuration_engine --test windows_lifetime_probes --features engine-tests --locked --offline
+            cargo +1.99.1 check --test browser_engine --test configuration_engine --test windows_lifetime_probes --all-features --locked --offline
+          fi
           unset VERYSYNC_RECEIPT_TEST_STORE VERYSYNC_RECEIPT_TEST_ID
           python -B -S .github/scripts/run-fast-checks.py cargo --expect-passed 2 --expect-test tests::event_buffer_coalesces_progress_and_counts_overflow --expect-test tests::a_new_operation_cannot_overwrite_an_existing_receipt -- cargo +1.99.1 test --example gui_listener_recovery --locked --offline -- --test-threads=1
           python -B -S .github/scripts/run-fast-checks.py cargo --expect-passed 1 --expect-test tests::only_expired_terminal_unreferenced_receipt_is_selected --allow-ignored tests::reopen_fixture_process -- cargo +1.99.1 test --example receipt_retention --locked --offline -- --test-threads=1

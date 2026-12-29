@@ -967,6 +967,13 @@ def cross_prelude(lines, *, x86=False, input_contract=False):
         if input_contract:
             suite += " --test " + INPUT_CONTRACT
         expected.append(prefix + ' "${ignored[@]}"' + cargo + suite + flags)
+        check = "cargo +1.99.1 check --test browser_engine --test configuration_engine --test windows_lifetime_probes"
+        expected.extend([
+            windows,
+            check + " --features engine-tests --locked --offline",
+            check + " --all-features --locked --offline",
+            "fi",
+        ])
     require(lines == expected, "invalid cross-OS test execution or verification")
 
 
