@@ -111,7 +111,8 @@ pub struct PreferenceReport {
     pub observation_error: Option<Error>,
     /// Application check. Inspect an inner error separately from field readback.
     pub application: Option<Result<ConfigurationSyncState>>,
-    /// Runtime for network, transport or relay changes. A failed sample can
+    /// Runtime for network, transport, bandwidth or relay changes.
+    /// `Bandwidth` uses `PreferenceRuntime::Transport`. A failed sample can
     /// coexist with matching stored settings.
     pub runtime: Option<Result<PreferenceRuntime>>,
 }

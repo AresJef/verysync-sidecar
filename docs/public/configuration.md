@@ -707,8 +707,9 @@ async fn disable_crash_reports(client: &Client) -> verysync_sidecar::Result<Pref
 }
 ```
 
-An explicit URL selects an HTTP(S) collector; userinfo, fragments, zero ports,
-control characters and values above 32 KiB are rejected before a request.
+Pass `HttpUrl::parse(text)?` to `CrashReportingPatch::url` to select an HTTP(S)
+collector. Both the input and encoded URL must fit in 4,096 bytes. Parsing
+rejects userinfo, fragments, port zero, whitespace and control characters.
 Query tokens remain private. URL validation does not authenticate a collector.
 Enabling reporting can affect future native network activity. The SDK does not
 generate a crash, upload a report, accept terms, retry writes or restart the core.
@@ -776,8 +777,10 @@ The proxy field selects a SOCKS5 **authority**, such as `proxy.example:1080`,
 `[::1]:1080` or `user:password@proxy.example:1080`. Percent-encode reserved
 credential characters. Supply no URI scheme or path: v2.33.2 adds its own
 `socks5://` prefix. HTTP(S) and SOCKS5 URI inputs are rejected before a write.
-An empty address clears the stored selection. Readback establishes the selection;
-the update does not test a connection or restart the core.
+Pass `Socks5ProxyAuthority::parse(text)?` to `SystemPreferencesPatch::proxy_address`.
+The parser rejects empty text. Use `SystemPreferencesPatch::clear_proxy_address()`
+to store an empty address. Readback confirms the selection. The update does
+not test a connection or restart the core.
 
 Apply the selection with an explicit restart. Managed startup reads the native
 persisted preference and passes `ALL_PROXY` and `ALL_PROXY_NO_FALLBACK` only to

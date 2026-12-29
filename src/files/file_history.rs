@@ -48,12 +48,12 @@ pub enum FolderVersioningPolicy {
 #[derive(Clone, Eq, PartialEq)]
 pub struct ExternalVersioningCommand(String);
 impl ExternalVersioningCommand {
-    /// Retain 1\u{2013}8192 bytes of nonempty command text without control characters.
+    /// Retain 1–8192 bytes of nonblank command text without control characters.
     /// The SDK does not parse arguments, add quoting or select an executable.
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if the command is empty or contains a forbidden character. Returns
+    /// Returns `InvalidInput` if the command is blank or contains a control character. Returns
     /// `LimitExceeded` when input exceeds its size budget.
     pub fn new(command: impl Into<String>) -> Result<Self> {
         let command = command.into();
@@ -119,6 +119,7 @@ impl VersionArchiveLocation {
     /// # Errors
     ///
     /// Returns `InvalidInput` if the archive URI lacks a valid FTP or SFTP authority.
+    /// Returns `LimitExceeded` if the input or encoded URI exceeds 4,096 bytes.
     pub fn remote_uri(uri: impl AsRef<str>) -> Result<Self> {
         ArchiveRemoteUri::parse(uri.as_ref())
             .map(Self::RemoteUri)

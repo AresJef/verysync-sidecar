@@ -11,7 +11,7 @@ Versioning belongs to a configured synchronization folder, independently from
 file-manager mounts and the global Pro history log. It archives remote changes;
 it is not a backup of arbitrary controller edits or a snapshot of every local
 operation. Use `folder_versions(folder, None)` to browse from the root. With
-`Some(prefix)`, the engine lists descendants, so a file prefix can yield
+`Some(&prefix)`, the engine lists descendants, so a file prefix can yield
 nothing. Choose an exact relative path and its reported `version_time`
 for `FileVersionRestore::new`. Do not assume the first entry is the one you need.
 
@@ -56,7 +56,7 @@ then explicit age-based removal while current source/receiver bytes stay intact.
 
 `External { command: ExternalVersioningCommand }` is an explicit caller choice
 to run a program with the target core's permissions during archival. The SDK
-retains 1–8192 bytes of command text without controls; it does not parse, quote,
+accepts 1–8192 bytes of nonblank text without control characters. It does not parse, quote,
 expand or execute it on the controller. Native `%FOLDER_PATH%` and `%FILE_PATH%`
 placeholders are target arguments. Choose and verify the executable, quoting and
 retention behavior for that target. `native_command()` explicitly exposes the
@@ -71,16 +71,18 @@ existing receiver, newer source and both earlier archives. Native synchronizatio
 can retry independently; a configuration readback is not a callback-completion
 or cancellation receipt.
 
-`files().set_version_archive_location(folder, &VersionArchiveLocation)` selects either
-`FolderDefault`, `BasicDirectory(TargetPath)`, or an explicit `RemoteUri(Url)`.
-`VersionArchiveLocation::remote_uri(text)` parses a bounded native FTP/SFTP URI
-without performing I/O. It rejects other schemes, missing hosts, fragments and
-control-containing text. The selected URI supplies the native backend and is
-independent of the management target's Windows/Unix path style. Basic selects the native basic
-filesystem backend. Native relative paths and tilde expansion are interpreted on
-the target; remote syntax must match that target. The SDK opens no controller
-path and never joins target paths with host strings. Logical path text is bounded
-to 32 KiB.
+Choose a location for `files().set_version_archive_location(folder, &location)`.
+
+- Use `VersionArchiveLocation::FolderDefault` to restore the folder default.
+- Use `BasicDirectory(TargetPath)` for a directory on the target (up to 32 KiB).
+  Match the target's path style. The target interprets relative paths and expands
+  a leading tilde. The SDK opens no controller path.
+- Use `VersionArchiveLocation::remote_uri(text)?` for FTP or SFTP. The variant
+  holds an `ArchiveRemoteUri`, so you can also construct
+  `VersionArchiveLocation::RemoteUri(ArchiveRemoteUri::parse(text)?)`.
+  Both the input and encoded URI must fit in 4,096 bytes. Parsing requires a
+  host and rejects fragments, port zero, whitespace and control characters.
+  It performs no I/O and is independent of the target's path style.
 
 Remote URIs can contain credentials and native query selectors. They are sent
 explicitly to the core and omitted from ordinary Debug; protect serialized
@@ -170,12 +172,12 @@ this setting does not rewrite its command. The public local case checks selected
 and restored-default archival, old-location data retention and actual native age
 cleanup.
 
-Archive browsing returns one bounded native response. `None` selects the root;
-an explicit relative target path selects a prefix. Prefix browsing lists
-descendants, so using a file as the prefix can produce an empty listing. A
-native null is an observed empty listing. Returned paths and timestamps remain
-untrusted data and are never opened as controller paths. Use `TargetPath::remote`
-with the target's syntax when controlling another system.
+Start with `client.files().folder_versions(folder, None).await?` at the root.
+To browse a directory, build `let prefix = RelativeSubpath::parse("reports")?;`
+and call `client.files().folder_versions(folder, Some(&prefix)).await?`.
+Even on a remote target, the prefix is a logical path relative to the folder.
+A file prefix can yield an empty listing. The SDK treats native null as an
+empty listing. Treat returned paths and timestamps as untrusted data.
 
 The browse response describes one directory level. A directory entry has an
 empty version array, even when descendants have archived files. Read that

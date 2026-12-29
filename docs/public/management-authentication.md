@@ -116,8 +116,8 @@ for native platform acceptance or GUI/password/LDAP/account-session evidence.
 
 ## Native GUI password sessions
 
-`admin().set_local_gui_credentials()` selects the native static GUI authentication mode
-and PATCHes only the username and password. The API key is retained. Its receipt
+`admin().set_local_gui_credentials()` sends the username, password and
+`authMode` set to `static` in one PATCH. It preserves the API key. The receipt
 reports actual username readback and password presence; a separate GUI login
 verifies the supplied password. The owned-instance method adopts the API-key
 connection authenticated after GUI reload, without restarting the core.
@@ -181,8 +181,9 @@ reads. Reading the GUI configuration explicitly makes its API key available as
 a redacted value; callers can separately choose an API-key `Client`. GUI sessions
 and API-key connections remain independent authentication contexts.
 
-`logout()` posts once, then tests the exact preceding cookie for native 401/403
-refusal. Clones of the logged-out session retain that revoked cookie. Native
+`logout()` posts once, then checks the original cookie. Clones retain that
+cookie. Check `session_rejected` for a native 401 or 403 response. If it is
+false, the status check still succeeded with the cookie. Native
 tests check that another independently logged-in session and the API-key client
 remain usable. Password hashing and session invalidation are performed by the
 official program. LDAP-mode correctness and official account login require
