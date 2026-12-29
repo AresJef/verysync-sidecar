@@ -54,9 +54,9 @@ different failures. A lost reply stays lost even if the next read matches.
 | [Device removed](devices.md) | A complete DELETE response can coexist with a denied registration read. Use `CheckReadAccess` to regain access and read the original device. Today's registration can differ from an earlier one. |
 | [Local Sync run](local-sync.md) | A verified cancellation can retain earlier successful selected actions. A result page of uncertain origin does not add successes. The native completion state and the destination file's bytes require separate checks. |
 | [Listener change](gui-listener.md) | Keep the original PATCH reply. Reconnect explicitly to the trusted device to check the selected listener settings and confirm reachability. |
-| [Folder changes](sharing.md) | A pause flag and observed folder activity are separate. A missing registration says nothing about bytes on disk. |
+| [Folder changes](getting-started.md#choose-the-next-check) | A pause flag and observed folder activity are separate. A missing registration says nothing about bytes on disk. |
 | [File changes](file-transfers.md) | An upload can have verified bytes after a lost reply. A verified download reports the published local file and any earlier read interruption. If a remote read is refused, check your read access. A failure saving the verified file calls for checking the local destination. |
-| [Receiving-side evidence](control-observation.md) | A scan reply and receiving file bytes are separate. Keep any verified receiver when another is unavailable. |
+| [Receiving-side evidence](sync-observation.md) | A scan reply and receiving file bytes are separate. Keep any verified receiver when another is unavailable. |
 
 `ManagedInstance::start` returns an owned, authenticated instance on
 success. On failure, check `dispatch()` on the error for independent creation

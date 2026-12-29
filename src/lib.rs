@@ -32,7 +32,7 @@
 //!
 //! ## Production risks in VerySync v2.33.2
 //!
-//! - **Upgrades.** The official feed uses plaintext HTTP and lacks a Windows ARM64 package. Verify the artifact and digest independently.
+//! - **Upgrades.** The tested official upgrade feed used plaintext HTTP and offered no Windows ARM64 package. Verify the artifact and digest independently.
 //! - **Windows directories.** A move with merge or recursive delete can return HTTP 500 after changing children. Inspect both source and destination before trying again.
 //! - **Local Sync over SFTP.** The engine does not verify host keys. Avoid this backend when you need to authenticate the server.
 //! - **LDAP.** Strict StartTLS fails before login. Keep certificate checks enabled and avoid plaintext fallback.
@@ -53,8 +53,10 @@
 //!   [Preparing a program](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/program-preparation.md)
 //!   requires an explicit call. Starting it is a separate decision.
 //! - **File transfers** work without `download`. Use
-//!   [`files::FilesClient::download_file_and_verify`] for a file and
-//!   [`DownloadCheckpoint`] to retain progress across processes.
+//!   [`files::FilesClient::download_file_and_verify`] for one call. To resume
+//!   across processes, call [`files::FilesClient::prepare_resumable_download`],
+//!   save the [`DownloadCheckpoint`] privately and pass the reopened checkpoint
+//!   to [`files::FilesClient::download_from_checkpoint`].
 //!
 //! ## Find a call by object
 //!

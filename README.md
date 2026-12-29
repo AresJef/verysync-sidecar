@@ -17,12 +17,12 @@ Use Rust 1.89 or later. Add the dependency to `Cargo.toml`.
 verysync-sidecar = "0.3.0"
 ```
 
-Cargo can select a compatible 0.3.x release. To reproduce 0.3.0, run
+Paste the example below into `src/main.rs`. For a compatible 0.3.x release,
+run `cargo run` and let Cargo create or update `Cargo.lock`. To reproduce 0.3.0, run
 `cargo update -p verysync-sidecar --precise 0.3.0`, then check the
-resolved version in your application's `Cargo.lock` and build with `--locked`.
+resolved version in your application's `Cargo.lock` before using `cargo run --locked`.
 
-Paste this into `src/main.rs` and run `cargo run --locked`. Once dependencies
-are cached, add `--offline`. This example needs no engine, network or API key.
+Once dependencies are cached, add `--offline`. This example needs no engine, network or API key.
 
 ```rust
 use verysync_sidecar::ManagementEndpoint;
@@ -41,7 +41,7 @@ reverse proxy prefix exactly. It adds no trailing slash to `/control`.
 
 ## Production risks in VerySync v2.33.2
 
-- **Upgrades.** The official feed uses plaintext HTTP and lacks a Windows ARM64 package. Verify the artifact and digest independently.
+- **Upgrades.** The tested official upgrade feed used plaintext HTTP and offered no Windows ARM64 package. Verify the artifact and digest independently.
 - **Windows directories.** A move with merge or recursive delete can return HTTP 500 after changing children. Inspect both source and destination before trying again.
 - **Local Sync over SFTP.** The engine does not verify host keys. Avoid this backend when you need to authenticate the server.
 - **LDAP.** Strict StartTLS fails before login. Keep certificate checks enabled and avoid plaintext fallback.

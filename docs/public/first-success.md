@@ -26,15 +26,18 @@ verysync-sidecar = "0.3.0"
 tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
 ```
 
-Cargo may select a compatible 0.3.x release. For exact reproduction,
-add `sha2 = "0.10"` under `[dependencies]` first if you chose file delivery.
-Then select the release and verify 0.3.0 in your application's `Cargo.lock`.
+**For file delivery, add `sha2 = "0.10"` under `[dependencies]` now.**
+The delivery example imports it directly on both version paths.
+
+For a compatible 0.3.x release, skip the update command and run your chosen
+example as shown. Cargo will create or update the lock file on the first run.
+For exact reproduction, run the command below and verify 0.3.0 in your application's `Cargo.lock`.
 
 ```sh
 cargo update -p verysync-sidecar --precise 0.3.0
 ```
 
-Add `--locked` after `cargo run` in the commands below to enforce that lock.
+Only after checking the lock file, add `--locked` after `cargo run` in the commands below to enforce that lock.
 
 Set `VSS_SOURCE` to the root of the unpacked [0.3.0 archive](https://crates.io/api/v1/crates/verysync-sidecar/0.3.0/download)
 for the three examples below. This path selects the source files to copy.
@@ -82,7 +85,7 @@ The ready line includes the process ID. The last line, `Normal exit and state re
 
 ## Deliver one file
 
-Keep a dedicated local instance running. Use `http://127.0.0.1:PORT/` with an explicit nondefault port for `TEST_URL`. Set the device ID and key as in the read example. Choose a new, empty directory owned by your current user and set `DELIVERY_WORKSPACE` to its absolute path. The example creates two small source files and one sentinel at the destination. Both folders must be accessible to the engine on the same machine.
+Check that `sha2` is in your dependencies. Keep a dedicated local instance running. Use `http://127.0.0.1:PORT/` with an explicit nondefault port for `TEST_URL`. Set the device ID and key as in the read example. Choose a new, empty directory owned by your current user and set `DELIVERY_WORKSPACE` to its absolute path. The example creates two small source files and one sentinel at the destination. Both folders must be accessible to the engine on the same machine.
 
 ```sh
 cp "$VSS_SOURCE/examples/first_delivery.rs" src/main.rs

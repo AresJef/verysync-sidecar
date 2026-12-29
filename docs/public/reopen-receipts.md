@@ -39,8 +39,10 @@ Run the [reopen_receipt example](../../examples/reopen_receipt.rs) from the
 matching checkout, or copy the version from your selected package to
 `examples/reopen_receipt.rs` in your application. Use the
 [first project dependencies](first-success.md#set-up-an-empty-project)
-for the 0.3.0 example. Also add `serde_json = "1"` for the `current-program`
-outcome report. Set `VERYSYNC_EXAMPLE_API_KEY` locally for management reads.
+and add `serde_json = "1"` under `[dependencies]` before selecting a version.
+Every mode needs it to compile. Let the first run update the lock file, or
+follow the exact version instructions before adding `--locked` to `cargo run`.
+Set `VERYSYNC_EXAMPLE_API_KEY` locally for management reads.
 Set `RECEIPT` to the saved file, `TRUSTED_URL` to the chosen management
 address and `EXPECTED_DEVICE` to its confirmed ID. Run just the line for
 your receipt type.
@@ -72,6 +74,5 @@ only if your application explicitly needs that different operation. A receipt
 cannot restore the original process ownership.
 Use `request-finished` in the command when opening the saved final record.
 
-See the [operation index](sdk-operations.md) for the limits of event
-positions, delivery evidence, shutdown observations, download continuation
-and operations that have no reproducible receipt.
+See the [operation index](sdk-operations.md) for other checks you can make
+on the selected device.

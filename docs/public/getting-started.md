@@ -8,7 +8,7 @@ copy, follow [the owned instance example](first-success.md#start-and-stop-your-o
 ## Add the SDK
 
 Add the published crate to your application's `Cargo.toml`. Cargo can resolve
-a compatible 0.3.x release. To reproduce 0.3.0, run
+a compatible 0.3.x release on your first `cargo build`. To reproduce 0.3.0, run
 `cargo update -p verysync-sidecar --precise 0.3.0`, then check your application's
 `Cargo.lock` for that exact version and build with `--locked`.
 
@@ -122,6 +122,7 @@ writers; the precheck is not an external atomic transaction.
 | Find a registration | `list()` or `get(&id)` | Compare the exact ID and target path. |
 | Check a new registration | `create_and_verify` or `join_and_verify` | Inspect the original reply and the registration separately. Check peer delivery at the receiver. |
 | Edit a label or pause flag | `update` with a `FolderPatch` | Compare `requested_fields_match` with the returned configuration. Another writer may have changed it. |
+| Verify an edit | `update_and_verify` with the folder ID, patch and `OperationOptions` | Matching fields skip the write. Inspect the report for the original reply and the current fields separately. |
 | Pause or resume | `set_paused(&id, true)` or `set_paused(&id, false)` | For an activity check, use `set_paused_and_verify` and inspect `completion()`. It skips a matching write. |
 | Unregister | `remove_keep_files` or `unregister_and_verify` | Check that the registration disappeared, then inspect files independently. Only the verified workflow skips an already absent ID. |
 
@@ -147,14 +148,14 @@ Dropping a future stops waiting and produces no result; already sent work can
 still apply. The crate never retries modifying requests. The fixed engine's
 state may need reconciliation even when the caller saw a timeout.
 
-`raw_request` preserves every HTTP status, duplicate headers and exact bounded
+Build a `RawRequest` with the method, path components and explicit request effect. Pass it by value to `Client::raw_request`. The response preserves every HTTP status, duplicate headers and exact bounded
 bytes, with caller-declared read-only or possibly modifying effects. A raw HTTP
-response requires protocol/business interpretation by the caller. Raw transport
-does not make an unimplemented typed feature supported.
+response requires protocol/business interpretation by the caller. Declare any request that can change state as `MayModify`, even for GET.
+Raw transport does not make an unimplemented typed feature supported.
 
 ## Run the examples
 
-From the unpacked crate or matching source checkout, build the examples with
+From the unpacked crate or matching source checkout with its supplied `Cargo.lock`, build the examples with
 `cargo build --examples --locked`. For a dedicated instance, run the compiled `connect_existing`, `create_folder` or
 `manage_existing` executable. Pass arguments as separate native arguments;
 replace the placeholders below with your chosen values.
