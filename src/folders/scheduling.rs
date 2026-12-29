@@ -180,7 +180,8 @@ impl BandwidthPatch {
         self.receive = Some(value.get());
         self
     }
-    /// Include or exempt connections classified by the engine as local.
+    /// Apply global limits to local connections with `true` or exempt them with
+    /// `false`. The engine decides which connections are local.
     pub fn limit_in_lan(mut self, value: bool) -> Self {
         self.lan = Some(value);
         self

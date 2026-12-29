@@ -1,5 +1,4 @@
-
-## Explicit folder recovery
+# Explicit folder recovery
 
 Identify which copy of the files you intend to keep. Reverting local changes
 can replace tracked files on the receiving device. Overriding remote changes
@@ -23,14 +22,15 @@ Observe actual `sync().local_changes`, need/status and the relevant complete fil
 The fixed RO-key engine leaves an unindexed local addition intact while
 reverting the tracked edit. This API does not promise a filesystem reset.
 
-```no_run
-# async fn example(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-// Choose this only for an actual receive-only folder whose edits should revert.
-client.folders().request_revert_local_changes(folder).await?;
-let changes = client.sync().local_changes(folder,
-    verysync_sidecar::ListPage::new(1, 100)?).await?;
-# let _ = changes;
-# Ok(()) }
+Review the first 100 entries without changing any files. Read subsequent
+pages before deciding what to keep. Repeat the read after recovery.
+
+```rust,no_run
+use verysync_sidecar::{Client, FolderId, ListPage, Result, sync::SyncFilePage};
+
+async fn review_edits(client: &Client, folder: &FolderId) -> Result<SyncFilePage> {
+    client.sync().local_changes(folder, ListPage::new(1, 100)?).await
+}
 ```
 
 `folders().request_marker_repair` asks the engine to repair the selected folder's marker.
@@ -46,12 +46,31 @@ replace keys, reset configuration or restart the engine automatically.
 `folders().repair_marker_and_verify` takes the expected configured folder path.
 It resolves the path through an unambiguous native local mount and reads the
 marker directory through VerySync. A matching directory already in place
-requires no request. After a repair, review the observed marker and folder
+requires no repair write. After a repair, review the observed marker and folder
 activity separately. When the target storage cannot be verified, the function
 leaves the folder untouched. To confirm a resumed scan, observe its activity and
 check the relevant files.
 
-All three mutations perform a fresh identity and exact-folder preflight, share
+Only proceed once you have checked the storage and the expected path.
+
+```rust,no_run
+use verysync_sidecar::{Client, FolderId, OperationOptions, Result, TargetPath};
+use verysync_sidecar::folders::MarkerRepairReport;
+
+async fn repair_marker(
+    client: &Client, folder: &FolderId, path: &TargetPath, options: OperationOptions,
+) -> Result<MarkerRepairReport> {
+    client.folders().repair_marker_and_verify(folder, path, options).await
+}
+```
+
+For `repair_marker_and_verify`, read `original`, `marker_present` and
+`folder_status` separately. A marker check can fail in `observation_error`
+while a status read fails in `status_error`. For `recover_and_verify`, compare
+`before` and `current` even when `original` contains a submission error.
+The file list limits verification. Recovery still targets the entire folder.
+
+The direct requests perform a fresh identity and exact-folder preflight, share
 the Client clone mutation lock, and have no automatic write retries. External
 writers remain the caller's responsibility. An unexpected nonempty recovery
 acknowledgement or malformed marker response after a possible write is

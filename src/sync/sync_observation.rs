@@ -276,10 +276,9 @@ impl IndexBrowseOptions {
         self.prefix = Some(prefix);
         self
     }
-    /// Native level zero returns immediate entries without children. Positive
-    /// levels include that many descendant levels. None explicitly requests
-    /// the native unbounded-depth default; response size/deadline/JSON bounds
-    /// still apply and the SDK does not follow additional requests.
+    /// Use `Some(0)` (the default) for immediate entries or `Some(n)` to include
+    /// n descendant levels. `None` lets the engine return all depths in one
+    /// response. Size, deadline and JSON limits still apply.
     pub fn levels(mut self, levels: Option<u16>) -> Self {
         self.levels = levels;
         self

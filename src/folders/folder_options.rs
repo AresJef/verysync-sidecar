@@ -3,8 +3,9 @@ use crate::{DiskFreeRequirement, Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
 
-/// Actual native selections. Missing fields remain absent rather than becoming
-/// false or zero. Matching configuration is not proof of platform or data effects.
+/// Read the folder settings that VerySync returned. `None` means the engine
+/// omitted a value. Preserve that distinction from an explicit `false` or zero
+/// when choosing fields for a patch.
 #[derive(Clone, Deserialize)]
 pub struct FolderAdvancedConfig {
     /// Actual native folder type, independent of sharing-key permission.
@@ -38,7 +39,7 @@ pub struct FolderAdvancedConfig {
     /// Native hashing worker selection; zero retains native policy.
     #[serde(rename = "hashers")]
     pub hashers: Option<u32>,
-    /// Ignore selection for remotely announced deletions.
+    /// Whether this folder is configured to ignore deletions announced by peers.
     #[serde(rename = "ignoreDelete")]
     pub ignore_delete: Option<bool>,
     /// Native pull retry pause in whole seconds.
@@ -50,7 +51,7 @@ pub struct FolderAdvancedConfig {
     /// Retained conflict-copy limit; minus one requests no numeric limit.
     #[serde(rename = "maxConflicts")]
     pub max_conflicts: Option<i32>,
-    /// Native sparse-file disable selection.
+    /// Whether the engine was asked to disable sparse files.
     #[serde(rename = "disableSparseFiles")]
     pub disable_sparse_files: Option<bool>,
     /// Native parent-ownership selection; OS effects require separate verification.
@@ -239,7 +240,7 @@ impl FolderAdvancedPatch {
         self.hashers = Some(value);
         self
     }
-    /// Ignore selection for remotely announced deletions.
+    /// Whether this folder is configured to ignore deletions announced by peers.
     pub fn ignore_delete(mut self, value: bool) -> Self {
         self.ignore_delete = Some(value);
         self
@@ -259,7 +260,7 @@ impl FolderAdvancedPatch {
         self.max_conflicts = Some(value);
         self
     }
-    /// Native sparse-file disable selection.
+    /// Whether the engine was asked to disable sparse files.
     pub fn disable_sparse_files(mut self, value: bool) -> Self {
         self.disable_sparse_files = Some(value);
         self

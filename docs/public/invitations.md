@@ -6,7 +6,7 @@ who requested contact. When a folder needs a sharing key, get it through an
 approved channel and verify the permission VerySync reports.
 
 `folders().pending_folders()` reads the actual remote folder IDs and their offering device
-identities. An optional device filter restricts this read. A remote offer ID,
+identities. Pass `Some(&peer)` to see only that device's offers or `None` for all devices. A remote offer ID,
 an engine-proposed local registration ID, and a sharing key have distinct roles;
 the library does not equate them. Offer encryption flags describe the upstream
 announcement and do not grant read/write permission or supply a sharing key.
@@ -22,23 +22,19 @@ readback separately; asynchronous application and other writers can race them.
 
 Joining remains an explicit choice of a validated sharing key and a target path.
 Obtain and verify the key through the caller's chosen channel, independently of
-the displayed offer. The library cannot infer the correct key from an offer ID.
+the displayed offer. [Join with the reviewed key](sharing.md) and keep the registration result.
+Use its local `configuration.id` below only after checking the registration.
+Check `association_present` on the returned update. If sharing fails, the
+registration can still exist. Read both records before another write.
 
-```no_run
-use verysync_sidecar::{Client, DeviceId, folders::JoinFolderOptions, folders::ShareKey, TargetPath};
+```rust,no_run
+use verysync_sidecar::{Client, DeviceId, FolderId, Result, folders::FolderPeerUpdate};
 
-# async fn join(client: &Client, peer: DeviceId, key: ShareKey, path: TargetPath)
-# -> verysync_sidecar::Result<()> {
-let offers = client.folders().pending_folders(Some(&peer)).await?;
-// The caller checks that the independently supplied key corresponds to its
-// chosen offer. No returned label or remote ID is treated as authorization.
-let prepared = client.folders().validate_share_key(&key).await?;
-let joined = client.folders().join(&JoinFolderOptions::new(prepared, path)).await?;
-let shared = client.folders().share_with(&joined.configuration.id, &peer).await?;
-assert!(shared.association_present);
-# let _ = offers;
-# Ok(())
-# }
+async fn share_registered(
+    client: &Client, local: &FolderId, peer: &DeviceId,
+) -> Result<FolderPeerUpdate> {
+    client.folders().share_with(local, peer).await
+}
 ```
 
 `folders().share_with()` requires existing local folder and remote device

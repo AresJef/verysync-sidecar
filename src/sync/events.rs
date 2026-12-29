@@ -48,15 +48,20 @@ impl EventFilter {
     /// Empty names, commas, controls and whitespace are rejected. Unknown names
     /// can be supplied through [`EventKind::Unknown`] without losing spelling.
     ///
-    /// ```
-    /// use verysync_sidecar::{sync::EventFilter, sync::EventKind};
-    /// let filter = EventFilter::from_set([
-    ///     EventKind::StateChanged,
-    ///     EventKind::ConfigurationSaved,
-    ///     EventKind::StateChanged,
-    /// ])?;
-    /// assert_eq!(filter.names().collect::<Vec<_>>(), ["ConfigSaved", "StateChanged"]);
-    /// # Ok::<(), verysync_sidecar::Error>(())
+    /// Duplicate kinds collapse. This prints `ConfigSaved, StateChanged`.
+    ///
+    /// ```rust
+    /// use verysync_sidecar::{Result, sync::{EventFilter, EventKind}};
+    ///
+    /// fn main() -> Result<()> {
+    ///     let filter = EventFilter::from_set([
+    ///         EventKind::StateChanged,
+    ///         EventKind::ConfigurationSaved,
+    ///         EventKind::StateChanged,
+    ///     ])?;
+    ///     println!("{}", filter.names().collect::<Vec<_>>().join(", "));
+    ///     Ok(())
+    /// }
     /// ```
     ///
     /// # Errors
@@ -190,7 +195,9 @@ pub struct EventCursor {
     last_id: u64,
 }
 impl EventCursor {
-    /// Bind a sequence position to a native source, identity and generation.
+    /// Restore a position for the original source and device. Supply the saved
+    /// engine start time as `Some(value)` or `None` if it was unavailable.
+    /// Without it the cursor alone cannot establish continuity across restarts.
     ///
     /// # Errors
     ///
@@ -851,6 +858,7 @@ impl Client {
 }
 
 impl crate::LocalApiClient {
+    /// Pass `None` for new index events or `Some(cursor)` to resume the same index.
     /// Observe the native licensed Local-API index buffer using the same bounded
     /// queue, source-bound cursor, explicit gap notifications and finite read
     /// recovery as management streams. Initial failures start no task and are
@@ -879,7 +887,8 @@ impl crate::LocalApiClient {
         .await
     }
     /// Observe one explicit canonical name filter on the Local-API index source.
-    /// Filtered/default and GUI-key cursors remain distinct. Unknown names are
+    /// Pass `None` to start at the current head or `Some(cursor)` to resume
+    /// the same filter. Default and GUI-key cursors remain distinct. Unknown names are
     /// sent explicitly, without claiming native recognition or reliable history.
     ///
     /// # Errors

@@ -1,4 +1,15 @@
-//! Folder configuration inputs and readback, preserving upstream defaults.
+//! Register a folder, change its settings or share it with a peer.
+//!
+//! Start with [`Client::folders`](crate::Client::folders). Read an existing
+//! registration with `get`. Use `create` for a new folder or `join` for a
+//! [validated sharing key](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/sharing.md).
+//! Check the proposed local ID before writing. A remote offer can use another ID.
+//!
+//! Use `update_and_verify` to compare requested settings with a later read.
+//! For a live view, [watch the folder](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/control-observation.md).
+//! To check specific files on another device, use `client.sync()` and
+//! [verify a delivery batch](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/sync-observation.md).
+//! Unregistering removes configuration without requesting file deletion.
 
 pub(crate) mod delivery;
 pub(crate) mod folder_options;
@@ -192,7 +203,8 @@ pub struct FolderConfigurationReport {
     pub observed: Option<FolderConfig>,
     /// Failure to establish a trustworthy current configuration.
     pub observation_error: Option<Error>,
-    /// Explicit optional runtime observation after confirming the configuration.
+    /// Present when a runtime state was requested and the configuration matched.
+    /// Check `expected_state_observed` before relying on the last snapshot.
     pub runtime: Option<FolderRuntimeObservation>,
 }
 
@@ -555,7 +567,10 @@ pub use scans::ScanProgressInterval;
 
 crate::internal::redact::private_debug!(FoldersClient<'_>);
 
-/// Borrowed folders operations sharing the connection and mutation lock.
+/// Borrow `client.folders()` to manage folder registrations.
+///
+/// Copies borrow the same client and share its authenticated connection and
+/// write lock with client clones. Coordinate writes from independent clients separately.
 #[derive(Clone, Copy)]
 pub struct FoldersClient<'a>(pub(crate) &'a crate::Client);
 

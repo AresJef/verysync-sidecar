@@ -68,7 +68,7 @@ impl FolderScanPatch {
         self.watcher = Some(value);
         self
     }
-    /// Set notification coalescing delay in seconds.
+    /// Set how long to group notifications in seconds. Fractions such as 1.5 are valid.
     pub fn watcher_delay_seconds(mut self, value: f64) -> Self {
         self.delay = Some(value);
         self
@@ -215,7 +215,7 @@ impl FolderScanPatch {
 pub enum ScanProgressInterval {
     /// Use the native default interval.
     NativeDefault,
-    /// Disable this feature.
+    /// Disable scan progress reporting while leaving scanning enabled.
     Disabled,
     /// Select a positive value through i32::MAX.
     Seconds(std::num::NonZeroU32),

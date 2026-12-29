@@ -482,7 +482,8 @@ pub struct LocalSyncRunReport {
     pub write: ManagementWriteEvidence,
     /// The acknowledgement or original error. A read-only observation leaves this unset.
     pub initial: Option<Result<LocalSyncRun>>,
-    /// Reference to the one identified run, when available.
+    /// Save this privately for `observe_execution`. If absent, inspect job
+    /// status before considering a new run. A lost reply can hide an active run.
     pub receipt: Option<LocalSyncRunReceipt>,
     /// Terminal snapshot only after its match to the acknowledged run is verified.
     pub terminal: Option<LocalSyncRun>,
@@ -660,7 +661,8 @@ impl fmt::Display for LocalSyncRunReport {
 pub struct LocalSyncPreviewReport {
     /// Dispatch and completeness of the single preview request.
     pub write: ManagementWriteEvidence,
-    /// Original acknowledgement or error.
+    /// Check this analysis acknowledgement or error before reviewing actions.
+    /// Successful analysis submission alone does not establish a complete plan.
     pub initial: Result<LocalSyncOperation>,
     /// The exact produced preview, when it could be established.
     pub preview: Option<LocalSyncPreview>,

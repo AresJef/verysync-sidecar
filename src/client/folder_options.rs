@@ -19,7 +19,8 @@ impl crate::folders::FoldersClient<'_> {
         .await
     }
 
-    /// PATCH explicit advanced settings for one existing folder, once.
+    /// Change only the selected advanced settings on one existing folder.
+    /// Check `requested_fields_match` against the returned configuration.
     /// A matching readback establishes configuration only. Native changes may
     /// affect subsequent writes, deletes, metadata and durability. No restart,
     /// rollback, file operation or mutation retry is performed implicitly.

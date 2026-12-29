@@ -204,10 +204,10 @@ impl crate::folders::FoldersClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
-    /// original result and subsequent evidence.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// Invalid source, folder, file selection or request setup fails directly.
+    /// In `Ok(report)`, inspect `original` for failed checks or an uncertain
+    /// request. Compare `before` and `current` and check `observation_error`.
+    /// Recovery can affect files outside the verification set.
     pub async fn recover_and_verify(
         self,
         expected_path: &TargetPath,
@@ -349,10 +349,9 @@ impl crate::folders::FoldersClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
-    /// original result and subsequent evidence.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// Invalid folder or request setup fails directly. In `Ok(report)`, check
+    /// `original` for path or repair failures, `observation_error` for marker
+    /// checks and `status_error` for a separate failure reading folder activity.
     pub async fn repair_marker_and_verify(
         self,
         folder: &FolderId,

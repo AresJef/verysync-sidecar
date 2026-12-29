@@ -461,7 +461,8 @@ pub struct DeliveryRecipientReport {
 pub struct DeliveryReport {
     /// The selected batch identity.
     pub batch_fingerprint: [u8; 32],
-    /// Actual observations for every selected receiver.
+    /// Look up each receiving device here, then check each file's outcome.
+    /// A peer can report full progress while a file still lacks byte evidence.
     pub recipients: BTreeMap<DeviceId, DeliveryRecipientReport>,
     /// Sender-side progress error; independent receiving-side evidence remains usable.
     pub source_progress_error: Option<Error>,

@@ -108,12 +108,12 @@ impl crate::sync::SyncClient<'_> {
     /// No scan, filesystem read, transfer, normalization or retry is implicit.
     ///
     /// ```rust,no_run
-    /// # async fn example(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-    /// let path = verysync_sidecar::TargetPath::remote(verysync_sidecar::PathStyle::Unix, "sample.bin")?;
-    /// let native = client.sync().index_file_diagnostics(folder, &path).await?;
-    /// // Inspect records explicitly; an empty name is a native zero placeholder.
-    /// let _local_name = native.local.name;
-    /// # Ok(()) }
+    /// use verysync_sidecar::{Client, FolderId, PathStyle, Result, TargetPath, sync::IndexFileInfo};
+    ///
+    /// async fn inspect(client: &Client, folder: &FolderId) -> Result<IndexFileInfo> {
+    ///     let path = TargetPath::remote(PathStyle::Unix, "sample.bin")?;
+    ///     client.sync().index_file_diagnostics(folder, &path).await
+    /// }
     /// ```
     ///
     /// # Errors
@@ -246,7 +246,8 @@ impl crate::sync::SyncClient<'_> {
         .await
     }
 
-    /// Read one explicit page of local need. This does not launch a transfer.
+    /// List one page of files this device needs. Use `remote_need` to inspect
+    /// a peer instead. Neither read starts a transfer.
     ///
     /// # Errors
     ///

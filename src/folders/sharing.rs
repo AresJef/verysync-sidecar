@@ -197,7 +197,8 @@ pub enum JoinPeerObservation {
     Unobserved,
 }
 
-/// Actual local registration readback; not a peer acceptance/transfer receipt.
+/// Check the three key comparisons and the local registration ID after a join.
+/// Verify peer association and file arrival separately.
 #[derive(Clone, Debug)]
 pub struct JoinFolderResult {
     /// Fresh configuration for the prepared ID.

@@ -1,9 +1,10 @@
+# Synchronization snapshots and explicit pages
 
-## Synchronization snapshots and explicit pages
+Use `client.sync().remote_need` for files a peer still needs and
+`folder_need` for the connected device. For proof about a specific batch,
+compare the recipients' bytes with your expected files. A percentage alone
+cannot identify which version arrived.
 
-Use progress and need snapshots to see what the selected engine reports as
-remaining. When you need to prove that particular files have arrived, compare
-those files on the two endpoints. A reported percentage describes the index.
 For the separate bounded disk-full case on Windows, verify the owned VHD
 attachment and teardown independently of sync progress. DiskPart creates
 the volume. Cleanup checks the exact image and private processes before
@@ -34,7 +35,11 @@ to 256 selected source paths. It checks the source bytes and sends one scan
 request if the batch still needs delivery. With `RequireReceiverReads`,
 missing recipient access prevents dispatch. `BestEffort` allows the request
 with incomplete access and keeps any unverified files in the report. If all
-recipients already match, it can return without a scan.
+recipients already match, it can return without a scan. Inspect `before`,
+`write` and `original` together. Strict admission can leave an error in
+`original` without sending a scan. If the write is uncertain, check
+`observed` and `observation_error`, then use the read-only batch check
+before deciding whether a new scan is needed.
 
 `sync().folder_completion`, `sync().folder_completions` and `sync().batch_folder_status` read actual
 engine snapshots. A completion value is a reported percentage for an index;
@@ -50,17 +55,14 @@ at most 1000 items per page and keeps the requested item offset in signed
 is limited to that length. The existing response-byte limit also applies.
 No method automatically follows another page or starts a scan/transfer.
 
-```no_run
-# async fn example(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId, peer: &verysync_sidecar::DeviceId) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::ListPage;
-let first = ListPage::new(1, 100)?;
-let completion = client.sync().folder_completion(folder, peer).await?;
-let needed = client.sync().folder_need(folder, first).await?;
-let remote = client.sync().remote_need(folder, peer, first).await?;
-let changes = client.sync().local_changes(folder, first).await?;
-let errors = client.sync().folder_errors(folder, first).await?;
-# let _ = (completion, needed, remote, changes, errors);
-# Ok(()) }
+```rust,no_run
+use verysync_sidecar::{Client, DeviceId, FolderId, ListPage, Result, sync::SyncFilePage};
+
+async fn peer_needs(
+    client: &Client, folder: &FolderId, peer: &DeviceId,
+) -> Result<SyncFilePage> {
+    client.sync().remote_need(folder, peer, ListPage::new(1, 100)?).await
+}
 ```
 
 Local need preserves the actual `progress`, `queued` and `rest` groups. Other
@@ -136,18 +138,16 @@ unknown values and nested contents. Returned names are never implicitly joined
 to a filesystem path. Index knowledge does not establish present filesystem
 access, local existence, selection, peer connectivity or completed transfers.
 
-```no_run
-# async fn indexed(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::{sync::IndexBrowseOptions, TargetPath};
-let tree = client.sync().browse_index(folder,
-    &IndexBrowseOptions::default()
-        .prefix(TargetPath::remote(verysync_sidecar::PathStyle::Unix, "reports/annual")?)
-        .levels(Some(1))
-        .directories_only(true),
-).await?;
-// Explicitly inspect tree.entries; redact private metadata before logging it.
-# let _ = tree;
-# Ok(()) }
+```rust,no_run
+use verysync_sidecar::{Client, FolderId, PathStyle, Result, TargetPath};
+use verysync_sidecar::sync::{IndexBrowseOptions, IndexTree};
+
+async fn directories(client: &Client, folder: &FolderId) -> Result<IndexTree> {
+    let prefix = TargetPath::remote(PathStyle::Unix, "reports/annual")?;
+    let options = IndexBrowseOptions::default()
+        .prefix(prefix).levels(Some(1)).directories_only(true);
+    client.sync().browse_index(folder, &options).await
+}
 ```
 
 The isolated native Rust case observes flat and nested depths, an explicit
@@ -195,13 +195,13 @@ normalized or applied. Unknown fields remain inspectable. Ordinary Debug omits
 private names, times, modifier IDs, permissions, vectors, hashes, signatures,
 peer IDs and extension values. Explicitly redact those fields before logging.
 
-```no_run
-# async fn indexed_file(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::TargetPath;
-let info = client.sync().index_file_info(folder, &TargetPath::remote(verysync_sidecar::PathStyle::Unix, "reports/annual.bin")?).await?;
-// Inspect actual global/local records; availability is not a download receipt.
-# let _ = info;
-# Ok(()) }
+```rust,no_run
+use verysync_sidecar::{Client, FolderId, PathStyle, Result, TargetPath, sync::IndexFileInfo};
+
+async fn annual_report(client: &Client, folder: &FolderId) -> Result<IndexFileInfo> {
+    let path = TargetPath::remote(PathStyle::Unix, "reports/annual.bin")?;
+    client.sync().index_file_info(folder, &path).await
+}
 ```
 
 Controlled native cases distinguish file/directory metadata, nested target paths,
@@ -277,12 +277,10 @@ its throttle, independently verifies all final file bytes, observes an empty
 native map and checks the paused-folder error. This is private loopback
 evidence, with current-source platform acceptance and real WAN tests separate.
 
-```no_run
-# async fn example(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-let snapshot = client.sync().folder_download_progress(folder).await?;
-for (untrusted_name, native) in &snapshot.files {
-    // Display explicitly as private data; do not infer a completed file here.
-    let _ = (untrusted_name, native.pulled_blocks, native.pulling_blocks);
+```rust,no_run
+use verysync_sidecar::{Client, FolderId, Result, sync::FolderDownloadProgress};
+
+async fn progress(client: &Client, folder: &FolderId) -> Result<FolderDownloadProgress> {
+    client.sync().folder_download_progress(folder).await
 }
-# Ok(()) }
 ```

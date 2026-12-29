@@ -59,7 +59,8 @@ pub struct DeviceAdvancedConfig {
     /// Select native introduction-removal behavior.
     #[serde(rename = "skipIntroductionRemovals")]
     pub skip_introduction_removals: Option<bool>,
-    /// Actual source identity or the native empty no-source selection.
+    /// Set the introduction source with `Some(id)` or clear it with `None`.
+    /// Omit this setter to leave the source unchanged.
     #[serde(rename = "introducedBy")]
     pub introduced_by: Option<IntroductionSource>,
     /// Native peer network rules; not controller routes or firewall rules.
@@ -163,7 +164,8 @@ impl DeviceAdvancedPatch {
         self.skip_introduction_removals = Some(value);
         self
     }
-    /// Actual source identity or the native empty no-source selection.
+    /// Set the introduction source with `Some(id)` or clear it with `None`.
+    /// Omit this setter to leave the source unchanged.
     pub fn introduced_by(mut self, value: Option<DeviceId>) -> Self {
         self.introduced_by =
             Some(value.map_or(IntroductionSource::None, IntroductionSource::Device));
@@ -287,15 +289,15 @@ impl DeviceAdvancedPatch {
     pub fn is_empty(&self) -> bool {
         self.selected_field_count() == 0
     }
-    /// Explicitly clear the selected setting.
+    /// Clear the configured certificate name by sending an empty string.
     pub fn clear_certificate_name(self) -> Self {
         self.certificate_name("")
     }
-    /// Explicitly clear the selected setting.
+    /// Replace all allowed network rules with an empty list.
     pub fn clear_allowed_networks(self) -> Self {
         self.allowed_networks(Vec::new())
     }
-    /// Explicitly clear the selected setting.
+    /// Clear the entire ignored-folder list for this peer or template.
     pub fn clear_ignored_folders(self) -> Self {
         self.ignored_folders(Vec::new())
     }

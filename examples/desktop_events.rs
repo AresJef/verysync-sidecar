@@ -1,4 +1,8 @@
 //! Deliver ordered summaries to a desktop view with bounded backpressure.
+//!
+//! Send private connection settings on standard input. The listener waits
+//! for the view to process each summary. A gap triggers a status refresh.
+//! Stopping the listener leaves the connected engine running.
 #[path = "common/host_connection.rs"]
 pub mod host_connection;
 
@@ -85,6 +89,7 @@ async fn forward(subscription: &mut EventSubscription, view: mpsc::Sender<Update
         view.send(Update { summary, processed })
             .await
             .map_err(|_| FAILED)?;
+        // Advance the processed cursor only after the view confirms this update.
         confirmation.await.map_err(|_| FAILED)??;
         processed_cursor = subscription.cursor().clone();
     }

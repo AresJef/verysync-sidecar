@@ -1,22 +1,53 @@
 # Native Local Sync and storage endpoints
 
-Preview a job to see what VerySync proposes to copy. Start it explicitly
-when you accept that plan. Compare the destination with the source after a run
-to verify the files you need. If the connection ends before the result is
-known, some files may already have been copied. Check the run and destination
-before resuming or starting another run. Removing the job removes its
-registration. Check the documented file retention behavior for the operation
-you are using.
+Start with `client.local_sync()` on the device that owns the job. VerySync
+connects to the storage endpoints. Keep the job ID separate from the IDs of
+its previews and runs.
 
-Use `local_sync().preview_and_verify` to generate one bounded preview and read
-its action pages. Review the actions, then pass that preview ID and your exact
-selection to `local_sync().execute_preview`. A completed report means that each
-selected action had a matching successful result and the native summary agreed.
-Check the individual results if VerySync reports a different action, an
-unsuccessful action, or incomplete results. The report keeps the original reply,
-the identified native run and the checked action results. It distinguishes
-cancellation and partial failure. Check actual destination data when you need
-proof that selected files arrived.
+| What you have | Call | What to check |
+| --- | --- | --- |
+| A job to review | `preview_and_verify` | Starts analysis. Check `initial`, the preview, scan issues and action pages. |
+| An approved preview ID and selection | `execute_preview` | Submits the selection. Keep the entire report and any run receipt. |
+| A saved run receipt | `observe_execution` | Reads the original run without executing it again. |
+| A live job, operation and run ID | `control_run` | Requests pause, resume or stop. Inspect the observed run. |
+
+```rust,no_run
+use verysync_sidecar::{Client, OperationOptions, Result};
+use verysync_sidecar::sync::{LocalSyncJobId, LocalSyncPreviewReport, LocalSyncWorkflowOptions};
+
+async fn review(
+    client: &Client, job: &LocalSyncJobId, operation: OperationOptions,
+) -> Result<LocalSyncPreviewReport> {
+    let limits = LocalSyncWorkflowOptions::new(500, operation);
+    client.local_sync().preview_and_verify(job, limits).await
+}
+```
+
+This limits review to 500 records. If `initial` failed or `observation_error`
+left the plan incomplete, inspect the job before starting another analysis.
+Review the returned actions before authorizing any copy. Action IDs include
+zero and both endpoints of a range count.
+
+```rust
+use verysync_sidecar::{Result, sync::LocalSyncActionRange};
+
+fn main() -> Result<()> {
+    let range = LocalSyncActionRange::new(0, 2)?;
+    println!("Selected actions: {}", range.last() - range.first() + 1);
+    Ok(())
+}
+```
+
+This prints `Selected actions: 3` without contacting a device.
+
+## Execute once and reopen the result
+
+For execution, inspect `initial` for the original attempt and `outcome` for
+the result. Keep `terminal`, `results` and `observation_error` together.
+A failed save (`persistence_error`) cannot undo a run. A completed report
+requires matching successful actions and an agreeing summary. After a
+partial failure or uncertain submission, check job status and destination
+bytes before considering another write. Never replay the selection blindly.
 
 You can read an acknowledged run later with `local_sync().observe_execution`.
 Store the encoded receipt privately and reopen the trusted device connection.
@@ -25,13 +56,27 @@ when the engine supplied it. The decoder also accepts version-1 receipts.
 An older receipt for a subset can show the engine's original run and rows,
 but it lacks the action IDs needed to verify which subset the caller selected.
 A newer run or restarted engine can make the older results unavailable.
-If the original response
-never identified a run, inspect the job before deciding whether to run it again.
+Without a run ID there is no receipt to reopen.
+
+## Register, change or control a job
 
 Use `local_sync().create_job_and_verify` when you need a report for job
 registration. After a lost response, it looks for one newly observed job that
 matches the requested endpoints and settings. Coordinate other job writers so
 they cannot create an indistinguishable job during that check.
+
+Use `local_sync().change_registration_and_verify` when editing or removing a
+reviewed job. Keep its last observed configuration as the expected starting
+state. If the registered job has changed, review its latest configuration before
+trying again. A matching edit or an already absent job requires no write.
+The report ties the original request to the exact job ID and its later
+registration. Check the run and files separately before assuming work stopped
+or data changed.
+
+For registration, control, conflict resolution and repair reports, check
+`original` for a refusal or an uncertain submission. Inspect `write` for
+dispatch and `observation_error` for failure to verify the result. Later
+state cannot recreate a missing reply.
 
 Use `local_sync().control_run` with the job, operation and run IDs
 to pause, resume or stop ongoing execution. A clone of the executing client
@@ -39,18 +84,14 @@ can issue that command while the original call waits for results. Cancelling
 only the SDK wait leaves the native run alone. A paused status can arrive before
 writes already in flight finish. A verified stop includes a terminal record
 for that run with cancellation set. Check destination files to see which
-actions had already affected them. Ending the SDK wait sends no stop command.
+actions had already affected them.
 
 `local_sync().resolve_conflict_and_verify` applies a selected side to one path
 or subtree of the reviewed preview. The report identifies the acknowledged
 replacement and the conflicts still present inside and outside your
 selection. Review the replacement before submitting it for execution.
 
-The Local Sync API controls the official core's storage jobs. These
-registrations are distinct from P2P synchronization folders and file-manager
-volumes. Every method uses the selected authenticated connection. The SDK does
-not implement a copy engine, open target files on the controller or install a
-background helper. Dependency resolution and compilation run no storage job.
+## Choose the storage endpoints
 
 Use `StorageTarget::new(backend, transfers, timeout)` for writes. A
 `StorageEndpoint` is a readback. Revalidate it with
@@ -140,8 +181,8 @@ issue count. `local_sync().preview_actions()` pages the exact preview's actions;
 numeric action ID zero is valid. Reading or starting analysis does not execute
 those actions.
 
-`local_sync().run_preview()` explicitly requests every action in one exact
-preview. It refuses a changed preview ID or unresolved scan issues before POST.
+`local_sync().run_preview()` requests only your selection from one exact
+preview. Use `LocalSyncSelection::all()` only after reviewing every action. It refuses a changed preview ID or unresolved scan issues before POST.
 The target still decides expiry, active-operation and conflict conditions;
 preflights cannot lock external writers. Inspect the job's direction, deletion
 and permission settings and the preview's actual actions before requesting a
@@ -162,38 +203,33 @@ Choosing a missing side can plan deletion. Review the replacement actions and
 explicitly execute that exact new preview. No old data backup or rollback is
 provided by the SDK.
 
-The initial `LocalSyncRun` is a receipt. Observe `local_sync().run()` and compare
+The direct call returns a `LocalSyncRun`. For a reopenable
+`LocalSyncRunReceipt`, use `execute_preview` and keep its `receipt` field. Observe `local_sync().run()` and compare
 its exact run ID before interpreting finish time, counters and result pages.
 The native zero finish timestamp means unfinished. Even a finished run can have
 failed or skipped actions. `local_sync().run_results()` returns per-action details
 for the exact run. `local_sync().history()` returns native action history with
-explicit page limits; it is separate from file-version archives. Verify actual
+explicit page limits. Pass `Some(&job)` for one job ID or `None` for all jobs.
+History cannot restore file versions. Verify actual
 target bytes and source retention when those effects matter.
 
-HTTP success is not native business success: the SDK rejects known error
-envelopes, malformed success schemas and wrong job identities. A failure after a
-possible write returns an unknown mutation outcome rather than retrying. Dropping
-a request future does not prove native work stopped. No automatic mutation retry, rollback, target restart or archive migration occurs.
+A successful HTTP status can carry a native error. Direct calls reject
+known error envelopes, malformed replies and mismatched job IDs. If a write
+might have reached the engine, preserve `MutationOutcomeUnknown` and check
+current state. Dropping the request cannot stop work on the target.
 
 ## In-flight control and Local Sync events
 
-A native `paused` state does not cancel an already opened file transfer. In one
-macOS ARM native run, an existing temporary payload committed more than one
-second after the pause readback. The SDK reports actual state and makes no
-immediate filesystem-quiescence promise. The dedicated per-protocol tests retain their initial one-second settling period, then
-waits up to five additional seconds for an already-open native temporary payload
-to commit. It then
-asserts one unchanged 500ms full-directory hash window while paused; it does not
-ignore temporary files, retry a failed stability window or change the workload.
+Pause can leave a transfer in flight. On macOS ARM a temporary file
+committed more than a second after the pause readback. Check for stable
+files before touching the destination.
 
-Separate FTP, SFTP, SMB and WebDAV native cases have each observed actual
-in-flight progress, paused file stability, resumed progress, cancellation of the
-exact run, stopped file stability, source/sentinel retention and native events.
-Each uses sixteen 256 KiB files and an explicit 40 ms delay at the private peer's
-real data-write boundary. This delay creates observable work; it is not an SDK
-throttle or a throughput measurement. Local macOS observations do not complete
-the final same-source platform gate or protocol-specific disconnect recovery.
-
+The FTP, SFTP, SMB and WebDAV tests observed progress, pause, resume,
+cancellation, native events and source retention. Each peer delayed writes
+by 40 ms for sixteen 256 KiB files to keep work observable. After a one-second
+settling period, the test allows five more seconds for a pending commit,
+then requires one stable 500 ms directory hash window including temporary
+files. These timings describe the fixture, not a throughput guarantee.
 
 `local_sync().control_operation()` requires the reviewed job and operation IDs and
 an explicit pause, resume or stop choice. Client clones serialize the identity
@@ -232,42 +268,23 @@ Reconcile actual partial files/status, explicitly update a changed endpoint,
 review a fresh preview, then choose a separate run. An ordinary Client does not
 acquire process ownership over an existing instance.
 
-An endpoint can also disappear after a run has completed and the job is idle.
-Failed probes or browsing do not roll back that run or remove its files. The
-controlled backend case preserves the saved run and exact destination snapshot
-across completed native refusals, then explicitly updates the endpoint and
-reviews a new preview before copying additional bytes. This is separate from
-interrupting active work. Native retries can outlast the default request timeout;
-choose a request bound explicitly when observing their final response. A deadline
-still leaves an uncertain outcome and never counts as a completed refusal.
-The independent idle-outage case passed for FTP, SFTP, SMB and WebDAV on all six
-standard native profiles in
-[the backend request run](https://github.com/AresJef/verysync-sidecar/actions/runs/44147287980).
-Both probe and browse returned completed native HTTP 500 errors. Source bytes,
-old run identity, the destination snapshot and destination-only data survived;
-reviewing the new preview did not copy, and separate explicit execution copied
-the additional complete payload. This does not claim that an interrupted old
-run finished, replace the in-flight recovery cases, or establish licensed
-watch/schedule behavior or complete final-source acceptance.
+### Recover after an outage
 
-Private recovery cases distinguish FTP's failed run and saved action errors from
-deliberately chosen owned termination for the other protocols. A peer failure can
-finish before a separate stop request arrives, so the optional native `cancelled`
-flag is preserved as observed; an acknowledged stop never fabricates cancellation.
-The last operation ID can remain in status after its failed run has finished.
-For the fixed native FTP case, a later Stop then returns HTTP 404 with
-`job not found`, although the registered job still exists. The SDK retains its
-mutation-uncertainty error and performs no retry or automatic recovery. A caller
-must separately reconcile the exact existing job, operation, finished failed run
-and actual partial files before deciding to update an endpoint, review a new
-preview and start a different run. A generic 404, timeout or unrelated error is
-not a successful Stop or evidence that recovery is safe. The controlled terminal
-case checks this specific refusal and all data effects separately from successful
-in-flight pause/resume/stop controls.
-Each still requires unchanged source/sentinel, retained partial files, a fresh
-preview without copying, separate execution and sixteen exact completed payloads.
-An interrupted old run is never relabelled successful. Local effects and the
-complete final-source platform gate remain separate.
+If the job was idle, keep the finished run and check its destination before
+updating the endpoint. In [the backend request run](https://github.com/AresJef/verysync-sidecar/actions/runs/44147287980),
+probe and browse returned HTTP 500 on all six standard profiles for FTP,
+SFTP, SMB and WebDAV. The run and files survived. After an explicit endpoint
+update, the preview left data untouched and a new execution copied the extra
+payload. A timeout alone cannot establish that the peer refused a request.
+
+If the connection broke during a transfer, compare the job, operation ID,
+run result and partial files. A failed run can leave its operation ID in
+status. On v2.33.2 an FTP stop after that failure returned HTTP 404 with
+`job not found` even though the job was registered. Keep the uncertainty
+error. Do not infer cancellation or repeat the stop. Review a new preview
+after correcting the endpoint and authorize a separate run only when safe.
+
+### Read Local Sync events
 
 Choose `LocalSyncEventWait::ImmediateZero` or `LocalSyncEventWait::Seconds(1)` through 55 seconds.
 `local_sync().events(after, wait)` returns the native Local Sync event log,
@@ -299,47 +316,27 @@ seconds; the caller's management deadline remains independently enforced.
 
 ## Verification scope
 
-The 0.1.1-rc.2 regression exercised these public methods on all six standard
-native profiles with fixed v2.33.2, synthetic paths and independent credentials.
-The tests verified endpoint probes, browsing and nested directory creation,
-preview without writes, explicit execution and matching bytes, preservation of
-source and destination-only files, run results, scoped configuration and
-registration removal while keeping data.
-
-Each profile used independent FTP, SFTP, SMB and WebDAV loopback peers.
-The protocol cases checked wrong-password refusal, actual probes and directory
-effects, transfer of the expected payload, data retention and exact shutdown.
-The SMB test peer corrects two known
-Impacket 0.13.1 wire details: it retains session identity in LOGOFF responses and
-returns a named-object absence error for a missing CREATE/OPEN name. On Windows its
-share-file handles also grant native delete sharing, so server-side rename can
-commit an open request FileId. A real fd read/write/rename check runs before peer
-readiness; the global Python `os` module and SDK behavior are unchanged. Real
-credential validation, logout and filesystem effects remain in the peer; no
-native error is converted into success.
-
-The same six-profile run also exercised selected and excluded copies, reverse
-mirror, two-way newer/larger/manual conflict handling, and in-flight pause,
-resume and cancellation. It checked file and event behavior, reset and restart
-continuity, and marker or comparison-baseline recovery with a separate explicit
-run. Licensed watching, fixed intervals and calendar schedules still require
-an authorized positive test. Keep protocol behavior within the tested paths
-and settings. [Native test run](https://github.com/AresJef/verysync-sidecar/actions/runs/44998190581)
+The [0.1.1-rc.2 regression](https://github.com/AresJef/verysync-sidecar/actions/runs/44998190581)
+used v2.33.2 with independent loopback FTP, SFTP, SMB and WebDAV peers on
+six standard profiles. It checked credential refusal, probe, browse,
+directory creation, scoped edits and removal with files retained. It also
+covered preview without copying, selected and excluded files, reverse
+mirror, two-way conflicts, in-flight controls, event gaps, restarts and
+explicit recovery. Results apply to those endpoints and settings. Licensed
+watching and calendar or interval execution still need positive tests.
 
 ## Test peer environments
 
-Protocol tests require an explicitly prepared private Python environment and
-`VERYSYNC_STORAGE_TEST_PYTHON`. The test-only preparation script installs fixed
-versions into a fresh virtual environment; neither Cargo builds nor library
-calls invoke it. Servers bind ephemeral loopback ports, use random synthetic
-credentials and independent directories, and remain owned by their exact test
-child until cleanup. They create no system account, service or SSH configuration.
+Protocol tests use a private Python environment selected by
+`VERYSYNC_STORAGE_TEST_PYTHON`. The test preparation script installs pinned
+versions there. Cargo and the SDK start no peer. Tests isolate loopback
+ports, credentials, directories and child processes. CI records the peer
+interpreter and native Rust and VerySync architectures separately. An
+emulated peer on Windows ARM64 does not count as native SDK execution.
 
-CI records the Rust test architecture, the core's reported architecture and the
-peer interpreter platform separately. On Windows ARM64 only the protocol peer
-uses a dedicated x64 Python because a fixed cryptographic dependency has no
-ARM64 wheel. The Rust executable and VerySync core retain their separate native
-ARM64 requirements. An emulated peer is never reported as native SDK execution.
+The Impacket 0.13.1 fixture preserves session identity during logout and
+reports a missing name on failed opens. Windows share handles permit native
+rename. Tests check real read, write and rename operations before readiness.
 
 ## Native automatic triggers
 
@@ -363,8 +360,8 @@ off does not also turn off watching/startup or cancel existing work.
 These options are also available through `LocalSyncJobPatch`. A scoped update
 retains endpoint credentials and unselected native settings and reports
 `requested_fields_match` against the independent readback. Native normalization
-can make that flag false. If creation normalizes a requested option, creation
-returns `MutationOutcomeUnknown`; reconcile the actual job list before taking
+can make that flag false. If the engine normalizes a requested option during
+`create_job`, that direct call can return `MutationOutcomeUnknown`; reconcile the actual job list before taking
 further action. The registration may exist, and automatic retries can duplicate it.
 
 On fresh unlicensed v2.33.2 instances, watch, interval and calendar requests are
@@ -375,6 +372,14 @@ and after a core restart through the public Rust API. Optional observed schedule
 fields retain missing values as unknown; unknown native modes are preserved.
 
 ## Explicit marker and baseline recovery
+
+Use `local_sync().repair` for one explicit repair of a reviewed
+quiescent job. Marker repair returns the native acknowledgement and current
+job status. Check the actual marker directories before relying on them.
+Baseline recovery identifies a replacement preview when the original reply
+and a separate read agree. Review that preview before running it. If the
+original reply is unavailable, an observed preview alone leaves its origin
+unconfirmed.
 
 `local_sync().rebuild_markers(&reviewed_job)` and
 `local_sync().recover_baseline(&reviewed_job)` take a complete job snapshot obtained
@@ -444,17 +449,16 @@ changed keys, nonempty passwords and explicit nulls remain mismatches.
 ```rust,no_run
 use verysync_sidecar::sync::{NativeTimeoutOverride, SftpPrivateKey, StorageBackend,
     StorageProtocol, StorageRemoteUri, StorageTarget};
-# fn example(pem: String) -> verysync_sidecar::Result<()> {
-let uri = StorageRemoteUri::parse(StorageProtocol::Sftp, "sftp://127.0.0.1:12345/")?;
-let backend = StorageBackend::Sftp {
-    uri, key: Some(SftpPrivateKey::InlinePem(pem)), channels: None,
-    compression: None, insecure_tls: None,
-};
-let endpoint = StorageTarget::new(backend, 1, NativeTimeoutOverride::NativeDefault)?
-    .credentials("explicit-user", "")?;
-# let _ = endpoint;
-# Ok(())
-# }
+
+fn sftp_target(pem: String) -> verysync_sidecar::Result<StorageTarget> {
+    let uri = StorageRemoteUri::parse(StorageProtocol::Sftp, "sftp://127.0.0.1:12345/")?;
+    let backend = StorageBackend::Sftp {
+        uri, key: Some(SftpPrivateKey::InlinePem(pem)), channels: None,
+        compression: None, insecure_tls: None,
+    };
+    StorageTarget::new(backend, 1, NativeTimeoutOverride::NativeDefault)?
+        .credentials("explicit-user", "")
+}
 ```
 
 A fixed v2.33.2 public-API case observed actual wrong-key rejection,
@@ -557,54 +561,27 @@ ignore and clear behavior, explicit deletion, old endpoint and source retention,
 and a subsequent reverse copy into a new endpoint. Full source/platform acceptance
 and protocol-specific remaining conditions are independent of this local case.
 
-SFTP `insecure_tls: Some(false)` preserves the native option; it is not evidence that
-the target consults a particular trust store. An isolated v2.33.2 macOS ARM core
-accepted a probe despite a conflicting synthetic host key in its private-profile
-`known_hosts`. That attempted profile trust mechanism is unverified. The test
-failed before positive identity/copy acceptance, and no system or controller SSH
-configuration was changed. Do not infer verified host identity from a successful
-probe or this flag alone. Static inspection of the same fixed core confirms that
-its SFTP limits probe installs an unconditional accept host-key callback. The
-Local Sync backend does not supply a `known_hosts_file` setting to its SFTP
-constructor. These observations do not establish a supported way to configure
-verified SSH host identity through this API. Verified identity remains pending;
-the SDK adds no trust-policy bypass, SSH tunnel or controller trust-store edits. A
-separate actual native test selected `RCLONE_SFTP_KNOWN_HOSTS_FILE` only in fresh
-test-process environments and supplied explicit wrong and matching synthetic
-public keys. Both new core generations accepted browsing and limits probes with
-`insecureTls: false`. This environment candidate therefore does not establish
-verified host identity in the inspected build, even though upstream rclone
-supports a known-hosts configuration. No system SSH files or trust stores changed.
+### Check SFTP server identity separately
 
-The portable native server-policy case also checks actual data effects in two
-fresh core generations. It writes conflicting and matching synthetic public
-keys to both owned trust candidates, records probe and browse outcomes, and
-copies an entire Unicode-named payload whenever browsing succeeds. The matching
-policy must allow the real copy. Each completed copy must preserve the source,
-destination-only sentinel and files after registration removal, and both cores
-must exit normally. On the inspected macOS ARM build, both policies allowed
-the probe, browse and copy. This confirms the native identity limitation for
-that build; it does not verify the server's identity. All six standard native
-macOS, Windows and Linux AMD64/ARM64 profiles in
-[the native SFTP policy run](https://github.com/AresJef/verysync-sidecar/actions/runs/44144810067)
-accepted both policies, including complete file copies and normal cleanup in
-two distinct core identities on each profile. These observations cover the
-explicit environment and private-profile trust candidates; they establish no
-supported server-identity verification mechanism. Password/private-key
-authentication and data integrity are separate requirements. Additional
-architectures, minimum systems and complete final-source platform acceptance
-remain separate and must not be inferred from these cases.
+Do not rely on `insecure_tls: Some(false)`, successful authentication or a
+complete copy as evidence of SSH server identity. In v2.33.2 the SFTP
+limits probe accepts any host key. The storage backend supplies no
+`known_hosts_file` to its SFTP constructor.
+
+The first macOS ARM check accepted a conflicting key and stopped before
+positive copy verification. Later tests supplied conflicting and matching
+keys in a private `known_hosts` and through `RCLONE_SFTP_KNOWN_HOSTS_FILE`.
+Across six standard profiles, [the SFTP policy run](https://github.com/AresJef/verysync-sidecar/actions/runs/44144810067)
+accepted both policies in two fresh instances per profile. Probe, browse,
+complete Unicode-named file copies, retention checks and cleanup succeeded
+even with the wrong key. Neither trust setting established server identity.
+No system SSH configuration changed.
 
 The native job serializer can omit `insecureTls` when it is false. For SFTP and
 WebDAV, creation and endpoint-update verification recognize that known false
 default while preserving the omitted field in returned snapshots. An explicit
 true, null, malformed value or unrelated missing option still fails matching.
-This reconciliation neither enables a verification bypass nor establishes SSH
-server identity. The native strict HTTPS case separately requires a trusted
-chain and hostname, rejection of a wrong hostname and credentials, actual
-payloads across restart, and normal owned cleanup. These effects passed on the
-six standard macOS, Windows and Linux AMD64/ARM64 native profiles described below.
-
+Check HTTPS trust separately as described below.
 
 ## HTTPS WebDAV certificate boundary
 
@@ -644,12 +621,9 @@ configuration flags alone are not certificate verification proof.
 
 ## SMB domain and guest boundary
 
-The independent Impacket 0.13.1 test peer coordinates directory enumeration with
-CREATE, SET_INFO and CLOSE metadata requests. Its stock enumeration can otherwise
-stat a temporary filename after another request removes it, raise an unhandled
-`FileNotFoundError` and close the connection. Payload READ/WRITE handlers retain
-their actual concurrency and test-only delays. Native data hashes, zero failed
-actions, operation identities and process-exit requirements are checked in full.
+The Impacket 0.13.1 test peer coordinates directory enumeration with
+metadata operations so a disappearing temporary file cannot close the
+connection. Payload reads and writes remain concurrent.
 
 The dedicated native cases observe the selected domain in the actual NTLM
 exchange at a private standalone peer. A different domain is rejected; a wrong
@@ -670,21 +644,3 @@ producer `329e6680abd7dc5424e263ad2f41642112700642`, tree
 `5ab134ee957f7208391c2d99e8930c317049e5ac`. Other cases in that full run failed;
 these selected authentication effects retain their original producer and do not
 establish full final-source or minimum-system acceptance.
-
-
-Use `local_sync().change_registration_and_verify` when editing or removing a
-reviewed job. Keep its last observed configuration as the expected starting
-state. If the registered job has changed, review its latest configuration before
-trying again. A matching edit or an already absent job requires no write.
-The report ties the original request to the exact job ID and its later
-registration. Check the run and files separately before assuming work stopped
-or data changed.
-
-
-Use `local_sync().repair` for one explicit repair of a reviewed
-quiescent job. Marker repair returns the native acknowledgement and current
-job status. Check the actual marker directories before relying on them.
-Baseline recovery identifies a replacement preview when the original reply
-and a separate read agree. Review that preview before running it. If the
-original reply is unavailable, an observed preview alone leaves its origin
-unconfirmed.

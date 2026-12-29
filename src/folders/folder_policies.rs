@@ -3,7 +3,7 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
 
-/// Explicit native selector. A stored value is not proof of data-path effects.
+/// Choose the direction of synchronization for a folder. Check the stored type after applying it.
 #[derive(Clone, Eq, PartialEq, Deserialize, Serialize)]
 pub enum FolderType {
     /// Native bidirectional folder type.
@@ -45,7 +45,7 @@ impl fmt::Debug for FolderType {
     }
 }
 
-/// Explicit native selector. A stored value is not proof of data-path effects.
+/// Choose how to fetch blocks within a file. Set file priority separately with folder scheduling.
 #[derive(Clone, Eq, PartialEq, Deserialize, Serialize)]
 pub enum BlockPullOrder {
     /// Native standard block selection.
@@ -72,7 +72,7 @@ impl fmt::Debug for BlockPullOrder {
     }
 }
 
-/// Explicit native selector. A stored value is not proof of data-path effects.
+/// Select a copy strategy. Filesystem support determines which operations can run.
 #[derive(Clone, Eq, PartialEq, Deserialize, Serialize)]
 pub enum CopyRangeMethod {
     /// Native standard copy selection.

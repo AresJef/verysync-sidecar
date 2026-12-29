@@ -24,7 +24,9 @@ pub struct LocalSyncEventCursor {
 }
 crate::internal::redact::private_debug!(LocalSyncEventCursor);
 impl LocalSyncEventCursor {
-    /// Bind a native sequence to the device and reported generation.
+    /// Restore a Local Sync sequence on its original device. Use `Some(value)`
+    /// for the saved engine start time or `None` if absent. Without a start
+    /// time the sequence alone cannot establish continuity after a restart.
     ///
     /// # Errors
     ///
@@ -501,18 +503,16 @@ impl crate::sync::LocalSyncClient<'_> {
     /// cursor, the retained native history is requested from sequence zero;
     /// native missed/reset flags remain visible. No network read starts here.
     ///
+    /// Call `next().await` to poll. Save `cursor()` only after handling each
+    /// event or gap. Cancelling this subscription leaves the job running.
+    ///
     /// ```no_run
-    /// use verysync_sidecar::{Client, sync::LocalSyncEventOptions, Result};
-    /// # async fn observe(client: &Client) -> Result<()> {
-    /// let mut events = client.local_sync().subscribe_events(LocalSyncEventOptions::default())?;
-    /// let cancellation = events.cancellation_handle();
-    /// if let Some(item) = events.next().await {
-    ///     let _item = item?; // Inspect the event or gap and correlate actual state.
-    ///     let _consumed = events.cursor().clone(); // Persist explicitly if needed.
+    /// use verysync_sidecar::{Client, Result};
+    /// use verysync_sidecar::sync::{LocalSyncEventOptions, LocalSyncEventSubscription};
+    ///
+    /// fn open(client: &Client) -> Result<LocalSyncEventSubscription> {
+    ///     client.local_sync().subscribe_events(LocalSyncEventOptions::default())
     /// }
-    /// cancellation.cancel(); // Sends no command to the core or storage job.
-    /// # Ok(())
-    /// # }
     /// ```
     ///
     /// # Errors

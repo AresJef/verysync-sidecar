@@ -1,10 +1,8 @@
+# Selective index browsing and conditional selection requests
 
-## Selective index browsing and conditional selection requests
-
-Browse the index to see which files VerySync knows about. Request a selection
-explicitly when you want those files. If a selection is cancelled, check the
-destination for already received files. Verify the selected files after they
-appear on disk.
+Browse a known directory or search by name before selecting a path. Both
+reads leave the selection unchanged. Check the exact target path before
+requesting a change, especially when several matches share a name.
 
 `folders().browse_selective` reads one actual tree for an exact configured folder. Choose
 `FolderScope::Root` or an explicit target-relative file/directory path.
@@ -29,15 +27,14 @@ last page; retain that observation and request the next page explicitly instead
 of inventing the number of remaining matches. HTTP, schema, missing-folder and
 changed-identity errors do not become empty trees/pages.
 
-```no_run
-# async fn example(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::{folders::SelectiveBrowseOptions, folders::FolderScope, folders::SelectiveSearchOptions};
-let tree = client.folders().browse_selective(folder,
-    &SelectiveBrowseOptions::new(FolderScope::Root).levels(2)).await?;
-let page = client.folders().search_selective(folder,
-    &SelectiveSearchOptions::new("sample")?.limit(verysync_sidecar::PageSize::new(20)?)).await?;
-# let _ = (tree, page);
-# Ok(()) }
+```rust,no_run
+use verysync_sidecar::{Client, FolderId, PageSize, Result};
+use verysync_sidecar::folders::{SelectiveSearchOptions, SelectiveSearchPage};
+
+async fn find_sample(client: &Client, folder: &FolderId) -> Result<SelectiveSearchPage> {
+    let query = SelectiveSearchOptions::new("sample")?.limit(PageSize::new(20)?);
+    client.folders().search_selective(folder, &query).await
+}
 ```
 
 `folders().selective_configuration` and `folders().set_selective_enabled` expose only
@@ -55,14 +52,18 @@ infer retained files from an acknowledgement. Mutations recheck identity and
 configured scope, share the Client clone lock and are never retried.
 
 `folders().set_selective_path_and_verify` checks the requested path's selection after
-one change. Its local availability field is the core's report at that moment.
+one change. Pass `None` to check selection alone or `Some(true)` or
+`Some(false)` to also check index presence or absence. Inspect `original`
+for a refusal inside `Ok(report)` and `observation_error` for a failed read.
+After interruption, read the selection and destination before another write.
 Check the intended recipient's file when you need to verify the delivered
 bytes.
 
 **Licensed success is not yet verified.** The fixed free engine actually
 returns HTTP 200 with `code: 3000` and a Pro-license error for all tested file,
-directory and root requests. Typed APIs report `Error::LicenseRequired`, retain
-the original bounded response and do not call it successful selection. The raw
+directory and root requests. The direct request returns `Error::LicenseRequired`. In the verification
+workflow look for that error in `original` and check `outcome`. Keep the
+bounded response for diagnosis. The raw
 request API still returns the exact raw status/body for explicit interpretation.
 Other known error envelopes remain API errors; a possible modifying outcome
 stays unknown rather than being automatically retried.

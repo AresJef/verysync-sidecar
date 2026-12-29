@@ -380,10 +380,10 @@ impl crate::folders::FoldersClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` for invalid operation setup. Check `Ok(report)` for `NotSubmitted`,
-    /// `Rejected`, `Unconfirmed` or `CurrentDiffers` before treating the change as verified.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// Returns an error for invalid operation setup or if the proposed registration
+    /// fails validation. In `Ok(report)`, check `original` for a failed preflight,
+    /// refusal or uncertain write. Compare `observed` with the request and check
+    /// `observation_error` before deciding whether another change is needed.
     pub async fn create_and_verify(
         self,
         options: &CreateFolderOptions,
@@ -402,10 +402,10 @@ impl crate::folders::FoldersClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` for invalid operation setup. Check `Ok(report)` for `NotSubmitted`,
-    /// `Rejected`, `Unconfirmed` or `CurrentDiffers` before treating the change as verified.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// Returns an error for invalid operation setup or if the prepared share or target path
+    /// fails validation. In `Ok(report)`, check `original` for a failed preflight,
+    /// refusal or uncertain write. Compare `observed` with the request and check
+    /// `observation_error` before deciding whether another change is needed.
     pub async fn join_and_verify(
         self,
         options: &JoinFolderOptions,
@@ -425,10 +425,10 @@ impl crate::folders::FoldersClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` for invalid operation setup. Check `Ok(report)` for `NotSubmitted`,
-    /// `Rejected`, `Unconfirmed` or `CurrentDiffers` before treating the change as verified.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// Returns an error for invalid operation setup or if the target or patch
+    /// fails validation. In `Ok(report)`, check `original` for a failed preflight,
+    /// refusal or uncertain write. Compare `observed` with the request and check
+    /// `observation_error` before deciding whether another change is needed.
     pub async fn update_and_verify(
         self,
         folder: &FolderId,
@@ -453,13 +453,15 @@ impl crate::folders::FoldersClient<'_> {
     /// state within the same timeout. The pause configuration and the last
     /// reported state are separate facts. A folder state alone cannot verify
     /// a file delivery, drained connections, or another device's activity.
+    /// Pass `None` for configuration alone. With `Some(state)`, check `runtime`
+    /// after a match and inspect its `source` if the wait ended early.
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` for invalid operation setup. Check `Ok(report)` for `NotSubmitted`,
-    /// `Rejected`, `Unconfirmed` or `CurrentDiffers` before treating the change as verified.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// Returns an error for invalid operation setup or if the target
+    /// fails validation. In `Ok(report)`, check `original` for a failed preflight,
+    /// refusal or uncertain write. Compare `observed` with the request and check
+    /// `observation_error` before deciding whether another change is needed.
     pub async fn set_paused_and_verify(
         self,
         folder: &FolderId,
@@ -497,10 +499,9 @@ impl crate::folders::FoldersClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
-    /// original result and subsequent evidence.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// An invalid ID, request URL or operation setup fails directly. In `Ok(report)`,
+    /// check `original` for a failed check or DELETE and `outcome` for absence.
+    /// A missing `current` alone cannot distinguish absence from a failed read.
     pub async fn unregister_and_verify(
         self,
         folder: &FolderId,

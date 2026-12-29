@@ -67,10 +67,9 @@ impl crate::folders::FoldersClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
-    /// original result and subsequent evidence.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// An invalid folder ID, request URL or operation setup fails directly.
+    /// In `Ok(report)`, check `original` for failure or a skipped change. Inspect
+    /// `current` and `observation_error` before replacing rules again.
     pub async fn change_ignore_patterns_and_verify(
         self,
         change: IgnoreChange<'_>,

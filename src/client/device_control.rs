@@ -312,7 +312,8 @@ impl crate::devices::DevicesClient<'_> {
         .await
     }
 
-    /// Set this remote device's pause layer; inspect live connections separately.
+    /// Pause this peer with `true` or resume it with `false`. Check the returned
+    /// configuration separately from live connections and folder pauses.
     ///
     /// # Errors
     ///

@@ -1,4 +1,16 @@
-//! Explicit peer configuration, independent of connection and transfer state.
+//! Register a remote device or change how this instance treats a peer.
+//!
+//! Start with [`Client::devices`](crate::Client::devices). Use `list` to find
+//! configured identities, including this instance. Use `get` for a known ID.
+//! Read `defaults` before choosing overrides for a new peer.
+//!
+//! [Configure a peer](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/devices.md) with `create` or change selected
+//! fields with `update`. To keep submission and readback together, choose
+//! `create_and_verify` or `update_and_verify`. Check live connections separately.
+//!
+//! For [folder offers](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/invitations.md), use `client.folders()`.
+//! After an interrupted removal, [reopen the receipt](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/devices.md#recover-a-device-removal-result-after-an-interruption)
+//! before deciding whether another change is needed.
 pub(crate) mod device_options;
 /// Select whether to wait for disconnection before deleting the registration.
 #[derive(Debug, Clone, Copy)]
@@ -430,7 +442,8 @@ pub struct DeviceWorkflowReport {
     pub outcome: DeviceWorkflowOutcome,
     /// Transport facts about the single optional write.
     pub write: crate::ManagementWriteEvidence,
-    /// Original result or admission error, if there was one.
+    /// `None` when the patch already matched. Preserve `Some(Err(error))`
+    /// even when a later read shows the requested settings.
     pub original: Option<Result<()>>,
     /// The exact current remote device, when it was observed.
     pub observed: Option<DeviceConfig>,
@@ -502,7 +515,10 @@ pub use crate::device_options::IntroductionSource;
 
 crate::internal::redact::private_debug!(DevicesClient<'_>);
 
-/// Borrowed devices operations sharing the connection and mutation lock.
+/// Borrow `client.devices()` to configure remote peers.
+///
+/// Copies borrow the same client and share its authenticated connection and
+/// write lock with client clones. Coordinate writes from independent clients separately.
 #[derive(Clone, Copy)]
 pub struct DevicesClient<'a>(pub(crate) &'a crate::Client);
 
@@ -527,15 +543,15 @@ impl DevicePatch {
     pub fn is_empty(&self) -> bool {
         self.selected_field_count() == 0
     }
-    /// Explicitly clear the selected setting.
+    /// Send an empty peer name. The engine can later adopt a name on connection.
     pub fn clear_name(self) -> Self {
         self.name("")
     }
-    /// Explicitly clear the selected setting.
+    /// Replace the entire address list with an empty list.
     pub fn clear_addresses(self) -> Self {
         self.addresses(Vec::new())
     }
-    /// Explicitly clear the selected setting.
+    /// Send an empty list to use engine policy for allowed transports.
     pub fn clear_allowed_transports(self) -> Self {
         self.allowed_transports(Vec::new())
     }

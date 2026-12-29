@@ -1,5 +1,11 @@
 # Event subscriptions
 
+Choose the source for `client.sync().subscribe_events`. Pass `None` to
+`ManagementEventSource::new` for new events at the current head or
+`Some(cursor)` to resume on the same source and device.
+Read `subscription.next().await` until it returns `None` or you choose to
+close. Handle gaps even after a successful reconnect.
+
 Subscribe to watch changes on the selected VerySync v2.33.2 instance. A
 subscription belongs to the caller. Closing it leaves the program running.
 See [desktop event handling](host-integration.md#h2-desktop-events) for a host example.
@@ -10,38 +16,16 @@ as you receive those items. On the gap, read the current state you need before
 relying on later updates. Store the position only after your application has
 processed the item and any required refresh.
 
-```rust
-use verysync_sidecar::{Client, sync::EventStreamPolicy, sync::EventStreamItem, Result};
+```rust,no_run
+use verysync_sidecar::{Client, Result};
+use verysync_sidecar::sync::{
+    EventCursor, EventSource, EventStreamPolicy, EventSubscription, ManagementEventSource,
+};
 
-async fn observe(client: &Client) -> Result<()> {
-    let options = EventStreamPolicy::default()
-        .queue_capacity(32)?
-        .reconnect_attempts(3)?;
-    let mut subscription = client.sync().subscribe_events(
-        verysync_sidecar::sync::ManagementEventSource::new(
-            verysync_sidecar::sync::EventSource::Standard, None,
-        )?, options,
-    ).await?;
-    while let Some(item) = subscription.next().await {
-        match item? {
-            EventStreamItem::Event(event) => {
-                // Process before storing this cursor with your application state.
-                let cursor = event.cursor.clone();
-                // Inspect event.data() explicitly if needed; it may contain secrets.
-                let _ = cursor;
-            }
-            EventStreamItem::Gap(gap) => {
-                eprintln!("{}", gap.reason);
-                // Re-query all state relevant to your application before treating
-                // event-derived views as complete. This example only reads status.
-                let _status = client.system_status().await?;
-            }
-            EventStreamItem::Reconnected { .. } => {}
-            _ => {}
-        }
-    }
-    subscription.close().await?;
-    Ok(())
+async fn observe(client: &Client, saved: Option<EventCursor>) -> Result<EventSubscription> {
+    let source = ManagementEventSource::new(EventSource::Standard, saved)?;
+    let policy = EventStreamPolicy::default().queue_capacity(32)?.reconnect_attempts(3)?;
+    client.sync().subscribe_events(source, policy).await
 }
 ```
 
@@ -114,7 +98,7 @@ group's terminal `Arc<Error>` once, even when the cause is itself a timeout.
 Paused readers can inspect `group.terminal_error()` directly.
 
 Sharing cannot extend VerySync v2.33.2's native event history or guarantee
-continuity across interruptions. These offline examples check API usage.
+continuity across interruptions. The functions here need a live subscription when called.
 Confirm delivery and synchronization separately on isolated engines.
 
 ## Disk changes
@@ -158,21 +142,16 @@ endpoint. No event-name filter is invented for its fixed disk mask.
 Use `EventFilter::from_set` and `SyncClient::subscribe_events` to select event
 names on the native `GET /rest/events?events=...` endpoint:
 
-```rust
-use verysync_sidecar::{Client, sync::EventFilter, sync::EventKind, sync::EventStreamPolicy, Result};
+```rust,no_run
+use verysync_sidecar::{Client, Result};
+use verysync_sidecar::sync::{
+    EventFilter, EventKind, EventSource, EventStreamPolicy, EventSubscription, ManagementEventSource,
+};
 
-async fn selected(client: &Client) -> Result<()> {
-    let filter = EventFilter::from_set([
-        EventKind::ConfigurationSaved,
-        EventKind::StateChanged,
-    ])?;
-    let stream = client.sync().subscribe_events(
-        verysync_sidecar::sync::ManagementEventSource::new(
-            verysync_sidecar::sync::EventSource::Filtered(filter), None,
-        )?, EventStreamPolicy::default(),
-    ).await?;
-    // Consume events and gaps before committing application state.
-    stream.close().await
+async fn selected(client: &Client) -> Result<EventSubscription> {
+    let filter = EventFilter::from_set([EventKind::ConfigurationSaved, EventKind::StateChanged])?;
+    let source = ManagementEventSource::new(EventSource::Filtered(filter), None)?;
+    client.sync().subscribe_events(source, EventStreamPolicy::default()).await
 }
 ```
 

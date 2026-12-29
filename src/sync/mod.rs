@@ -1,4 +1,15 @@
-//! Event streams, synchronization and local jobs.
+//! Watch synchronization, verify files or run a storage job.
+//!
+//! Start with [`Client::sync`](crate::Client::sync) for shared folders.
+//! Read `folder_need` for this device or `remote_need` for a peer.
+//! [Check a delivery batch](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/sync-observation.md) for specific file bytes.
+//! Use an [event subscription](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/events.md) to follow changes.
+//! After a gap, refresh the state you depend on before saving a new position.
+//!
+//! For a job between storage endpoints, use [`Client::local_sync`](crate::Client::local_sync).
+//! [Review the preview](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/local-sync.md) before submitting any actions.
+//! Keep the run receipt so you can observe that run again without starting another.
+//! Local Sync events have their own sequence and cursor.
 pub(crate) mod events;
 pub(crate) mod local_sync;
 pub(crate) mod local_sync_events;
@@ -108,10 +119,16 @@ pub use crate::sync_observation::SyncFilePage;
 
 crate::internal::redact::private_debug!(SyncClient<'_>, LocalSyncClient<'_>);
 
-/// Borrowed sync operations sharing the connection and mutation lock.
+/// Borrow `client.sync()` to read progress and request scans.
+///
+/// Copies borrow the same client and share its authenticated connection and
+/// write lock with client clones. Coordinate writes from independent clients separately.
 #[derive(Clone, Copy)]
 pub struct SyncClient<'a>(pub(crate) &'a crate::Client);
 
-/// Borrowed local sync operations sharing the connection and mutation lock.
+/// Borrow `client.local_sync()` to manage storage jobs.
+///
+/// Copies borrow the same client and share its authenticated connection and
+/// write lock with client clones. Coordinate writes from independent clients separately.
 #[derive(Clone, Copy)]
 pub struct LocalSyncClient<'a>(pub(crate) &'a crate::Client);

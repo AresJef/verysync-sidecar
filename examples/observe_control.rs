@@ -1,4 +1,8 @@
 //! Save and resume a folder observation without starting or changing the engine.
+//!
+//! Use `start` with a new private position file. To continue, use `resume`
+//! with that saved file and a different output path. Supply fresh connection
+//! settings on standard input each time. Run with `--help` for the input format.
 
 use serde::Deserialize;
 use std::fs::{File, OpenOptions};
@@ -162,6 +166,7 @@ async fn observe(old: Option<PathBuf>, new: PathBuf) -> Result<(), Box<dyn std::
         Err(Error::Timeout { .. }) => println!("The wait ended before another update was ready."),
         Err(_) => (),
     }
+    // A timeout leaves this at the last delivered update, even with work queued.
     let position = observation.position().clone();
     observation.close().await?;
     if !matches!(result, Err(Error::Timeout { .. })) {

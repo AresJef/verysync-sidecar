@@ -1,28 +1,27 @@
 # Watch folders or wait for an owned exit
 
-Use `client.folders().observe` to watch one folder on a management connection. Supply an optional peer when you also need the completion percentage that VerySync reports for that peer. This watch reads the engine's index and event stream. It does not open files, scan the folder, start a transfer, or change settings.
+Use `client.folders().observe` to watch one folder on a management connection. Pass `Some(&peer)` to include that peer's completion percentage or `None` for folder status alone. This watch reads the engine's index and event stream. It does not open files, scan the folder, start a transfer, or change settings.
 
 The first snapshot is available from `watch.snapshot()`. It records when the reads began and when the identity checks finished. Folder status and peer completion come from separate native reads. They can describe different moments. The event subscription starts before these reads, so updates that arrive while the snapshot is being read can still reach the caller. An event's position identifies where reading can continue. It does not identify the exact moment represented by the snapshot or a server task. VerySync does not supply a task ID for this watch.
 
 ```rust,no_run
-use verysync_sidecar::{Client, Error, sync::EventStreamPolicy, FolderId, Result};
+use verysync_sidecar::{Client, FolderId, NonZeroTimeout, Result};
+use verysync_sidecar::operation::{FolderObservation, FolderObservationUpdate};
+use verysync_sidecar::sync::EventStreamPolicy;
 
-async fn watch_once(client: &Client, folder: &FolderId) -> Result<()> {
+async fn open_watch(client: &Client, folder: &FolderId) -> Result<FolderObservation> {
     let policy = EventStreamPolicy::default().queue_capacity(8)?;
-    let mut watch = client.folders().observe(folder, None, policy).await?;
-    match watch.next_within(verysync_sidecar::NonZeroTimeout::from_secs(2)?).await {
-        Ok(Some(update)) => {
-            // Handle the update and check its refresh result before using the snapshot.
-            let _ = (&update.item, &update.refresh, watch.snapshot());
-            // Save watch.position() only after handling the update.
-        }
-        Ok(None) | Err(Error::Timeout { .. }) => {}
-        Err(error) => return Err(error),
-    }
-    watch.close().await?;
-    Ok(())
+    client.folders().observe(folder, None, policy).await
+}
+
+async fn wait_once(watch: &mut FolderObservation) -> Result<Option<FolderObservationUpdate>> {
+    watch.next_within(NonZeroTimeout::from_secs(2)?).await
 }
 ```
+
+A timeout leaves the watch open. `Ok(None)` ends the stream. For
+`Ok(Some(update))`, handle `item` and inspect `refresh` before saving
+`watch.position()`. Call `watch.close().await` when finished.
 
 ## Read gaps and continue from a saved position
 
@@ -35,7 +34,7 @@ Save `FolderObservationPosition` in a private location after you handle an updat
 
 Use `next_within` to give one wait a deadline. If it times out while handling a pending update, the delivered position stays put. Call `next_within` again to continue that update, or `close` to end reads from this watch. Closing or dropping the watch leaves the program and any existing synchronization work running. If you close before handling a buffered update, save the last delivered position.
 
-The `observe_control` example opens a watch, waits for one update and saves a position. Run `cargo run --example observe_control -- --help` for both forms. Give each run a new position file in a directory you control. Send the host's private JSON on standard input to keep the API key out of command-line arguments. A second process can continue with the saved position and newly supplied credentials.
+The `observe_control` example opens a watch, waits for one update and saves a position. In the 0.3.0 checkout run `cargo run --locked --example observe_control -- --help` for both forms. New consumers can use the compatible 0.3.x dependency in the [quick start](../../README.md#quick-start). Give each run a new position file in a directory you control. Send the host's private JSON on standard input to keep the API key out of command-line arguments. A second process can continue with the saved position and newly supplied credentials.
 
 ## Watch several folders on one connection
 
@@ -55,31 +54,18 @@ with `Error::InvalidResponse`.
 
 ```rust,no_run
 use verysync_sidecar::{Client, FolderId, Result};
-use verysync_sidecar::folders::{
-    FolderObservationGroupOptions, FolderObservationStart, SharedFolderRefresh,
+use verysync_sidecar::operation::{
+    FolderObservationGroup, FolderObservationGroupOptions, FolderObservationStart,
+    SharedFolderObservation,
 };
 
-async fn initial_status(client: &Client) -> Result<()> {
+async fn open_group(client: &Client) -> Result<(FolderObservationGroup, Vec<SharedFolderObservation>)> {
     let starts = [
         FolderObservationStart::Current(FolderId::parse("sample-photos")?),
         FolderObservationStart::Current(FolderId::parse("sample-notes")?),
     ];
     let options = FolderObservationGroupOptions::default().ring_capacity(512)?;
-    let (group, readers) = client.folders().observe_many(starts, options).await?;
-    for reader in &readers {
-        let state = reader.snapshot();
-        match state.refresh {
-            SharedFolderRefresh::Read => {
-                if let Some(snapshot) = state.snapshot {
-                    println!("Status observed at {:?}", snapshot.observed_at);
-                }
-            }
-            SharedFolderRefresh::NotReported => eprintln!("Folder status unknown"),
-            SharedFolderRefresh::Failed(error) => eprintln!("Refresh failed: {error}"),
-            _ => eprintln!("Unrecognized refresh outcome"),
-        }
-    }
-    group.close().await
+    client.folders().observe_many(starts, options).await
 }
 ```
 
@@ -119,24 +105,13 @@ place of `previous`. This restores a view of state without recreating lost event
 
 ```rust,no_run
 use verysync_sidecar::Result;
-use verysync_sidecar::folders::{SharedFolderObservation, SharedFolderResyncOutcome};
-use verysync_sidecar::operation::{FolderObservationPosition, FolderObservationSnapshot};
+use verysync_sidecar::operation::{SharedFolderObservation, SharedFolderResyncOutcome};
 
-async fn recover(
-    reader: &mut SharedFolderObservation,
-    apply_and_save: impl FnOnce(&FolderObservationSnapshot, &FolderObservationPosition) -> Result<()>,
-) -> Result<()> {
+async fn recover(reader: &mut SharedFolderObservation) -> Result<Option<SharedFolderResyncOutcome>> {
     if reader.needs_resync() {
-        match reader.resync().await? {
-            SharedFolderResyncOutcome::Resumed { snapshot, current, .. } => {
-                apply_and_save(&snapshot, &current)?;
-            }
-            SharedFolderResyncOutcome::NotReported => eprintln!("Folder still missing from batch"),
-            SharedFolderResyncOutcome::LaggedDuringResync => eprintln!("Ring filled again"),
-            _ => eprintln!("Keep the saved position"),
-        }
+        return reader.resync().await.map(Some);
     }
-    Ok(())
+    Ok(None)
 }
 ```
 

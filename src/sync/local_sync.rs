@@ -2185,7 +2185,7 @@ pub struct OffsetPage {
     limit: crate::core::PageSize,
 }
 impl OffsetPage {
-    /// Validate the supplied values before use.
+    /// Request up to `limit` rows starting at the zero-based `offset`.
     ///
     /// # Errors
     ///
@@ -2229,7 +2229,7 @@ pub struct EventByteBudget {
     bytes: usize,
 }
 impl EventByteBudget {
-    /// Validate the supplied values before use.
+    /// Set a byte limit for the chosen event buffer, independently of its item count.
     ///
     /// # Errors
     ///
@@ -2369,7 +2369,8 @@ impl Default for ManagementEventSource {
     }
 }
 impl ManagementEventSource {
-    /// Validate the supplied values before use.
+    /// Start at the current head with `None` or resume a matching source with
+    /// `Some(cursor)`. Subscription also checks the device identity.
     ///
     /// # Errors
     ///

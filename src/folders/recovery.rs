@@ -30,7 +30,8 @@ impl fmt::Debug for MarkerRepairResult {
 pub struct MarkerRepairReport {
     /// Dispatch and response evidence for the optional repair.
     pub write: crate::ManagementWriteEvidence,
-    /// Original result. An inner empty value means the marker was already there.
+    /// `Ok(None)` means the marker was already present. For `Ok(Some(reply))`,
+    /// check `marker_present` separately before assuming the repair worked.
     pub original: crate::Result<Option<MarkerRepairResult>>,
     /// Whether the expected marker directory was observed on the same mount.
     pub marker_present: Option<bool>,
@@ -140,7 +141,8 @@ impl RecoveryReadback {
 pub struct FolderRecoveryReport {
     /// Original dispatch and response facts.
     pub write: crate::ManagementWriteEvidence,
-    /// Original native response. No response in a success means zero writes.
+    /// `Ok(None)` means no write was needed. Keep any error even if a later
+    /// file observation matches the requested bytes.
     pub original: crate::Result<Option<crate::ResponseReceipt>>,
     /// Readable file state at the selected locations before dispatch.
     pub before: Option<RecoveryReadback>,

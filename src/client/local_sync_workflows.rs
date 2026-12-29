@@ -364,10 +364,9 @@ impl crate::sync::LocalSyncClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
-    /// original result and subsequent evidence.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// Invalid limits or operation setup fail directly. Check `original` in
+    /// `Ok(report)` for a changed preview or failed resolution. Inspect
+    /// `replacement` and `observation_error` before approving the revised plan.
     pub async fn resolve_conflict_and_verify(
         self,
         job: &LocalSyncJobId,
@@ -518,10 +517,9 @@ impl crate::sync::LocalSyncClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
-    /// original result and subsequent evidence.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// Invalid operation setup fails directly. A stale run or refused command
+    /// can appear in `Ok(report).original`. Inspect `observed`, `observed_run`
+    /// and `observation_error` before deciding whether the command took effect.
     pub async fn control_run(
         self,
         job: &LocalSyncJobId,
@@ -708,10 +706,9 @@ impl crate::sync::LocalSyncClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` for invalid operation setup. Check `Ok(report)` for `NotSubmitted`,
-    /// `Rejected`, `Unconfirmed` or `CurrentDiffers` before treating the change as verified.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// Invalid job input or operation setup fails directly. In `Ok(report)`,
+    /// check `original` for a failed or uncertain registration. Use `outcome`
+    /// and `observed` to distinguish a confirmed job from an ambiguous match.
     pub async fn create_job_and_verify(
         self,
         input: &CreateLocalSyncJob,
@@ -880,10 +877,9 @@ impl crate::sync::LocalSyncClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
-    /// original result and subsequent evidence.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// Invalid target settings, snapshot, patch or operation setup fail directly.
+    /// In `Ok(report)`, check `original` for a stale job or failed submission and
+    /// `observation_error` before interpreting an absent `current` as removal.
     pub async fn change_registration_and_verify(
         self,
         change: LocalSyncRegistrationChange<'_>,
@@ -1088,10 +1084,9 @@ impl crate::sync::LocalSyncClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
-    /// original result and subsequent evidence.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// Request setup, an invalid snapshot or baseline recovery outside two-way
+    /// mode can fail directly. In `Ok(report)`, inspect `original` for rejection
+    /// or uncertainty and `observation_error` for missing status or preview evidence.
     pub async fn repair(
         self,
         expected: &LocalSyncJob,
@@ -1269,11 +1264,10 @@ impl crate::sync::LocalSyncClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` for invalid operation setup. Inspect `Ok(report)` for run evidence,
-    /// including persistence failures such as `CallbackFailed` or `CallbackPanicked`. A failed
-    /// callback cannot undo a submitted run.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// Invalid limits or operation setup fail directly. In `Ok(report)`, a changed
+    /// preview, scan issues, empty selection or failed submission can appear in
+    /// `initial`. Preserve `receipt` even if `persistence_error` records a failed
+    /// callback. Check `results` and `observation_error` before any further write.
     pub async fn execute_preview(
         self,
         job: &LocalSyncJobId,
@@ -1397,8 +1391,10 @@ impl crate::sync::LocalSyncClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `IdentityMismatch` for a receipt from another device. Inspect `Ok(report)` for
-    /// incomplete run evidence.
+    /// Invalid limits, receipt, device or version mismatch, operation setup and
+    /// initial identity checks can fail directly. In `Ok(report)`, inspect
+    /// `observation_error` for unavailable run data. This read leaves `initial`
+    /// unset and never resubmits the selection.
     pub async fn observe_execution(
         self,
         receipt: &LocalSyncRunReceipt,
@@ -1452,10 +1448,9 @@ impl crate::sync::LocalSyncClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
-    /// original result and subsequent evidence.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// Invalid limits or operation setup fail directly. In `Ok(report)`, inspect
+    /// `initial` for a missing job, refusal or uncertain analysis request.
+    /// Check `observation_error` before treating `actions` as a complete plan.
     pub async fn preview_and_verify(
         self,
         job: &LocalSyncJobId,

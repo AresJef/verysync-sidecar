@@ -427,8 +427,9 @@ impl crate::sync::SyncClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the observation cannot be initialized for the selected identity.
-    /// Inspect the report for incomplete reads or changed state.
+    /// Invalid batch inputs, source identity or operation setup can fail the call.
+    /// In `Ok(report)`, check each recipient and file for `read_error`. Missing
+    /// access leaves a file unverified unless other qualified evidence covers it.
     pub async fn observe_delivery_batch(
         self,
         batch: &DeliveryBatch,
@@ -472,10 +473,10 @@ impl crate::sync::SyncClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
-    /// original result and subsequent evidence.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// Returns an error for more than 256 files, invalid setup, failed source
+    /// generation or initial batch checks, or an invalid scan path. In `Ok(report)`,
+    /// strict admission can fail in `original` without dispatch. Check `write` and
+    /// `observation_error` before acting on missing or conflicting evidence.
     pub async fn scan_delivery_batch_and_verify(
         self,
         batch: &DeliveryBatch,

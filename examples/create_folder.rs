@@ -1,4 +1,8 @@
 //! Register a paused folder only on an explicitly chosen dedicated instance.
+//!
+//! Supply the endpoint, expected device ID, new folder ID and absolute local
+//! path. Read the dedicated instance key from `VERYSYNC_EXAMPLE_API_KEY`.
+//! Check the printed pause readback before relying on the new registration.
 use std::path::PathBuf;
 use verysync_sidecar::{
     folders::CreateFolderOptions, ApiKey, Client, ConnectOptions, DeviceId, FolderId,
@@ -47,6 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(path)?),
     )
     .paused(true);
+    // Keep the chosen ID for a read-only check if the registration reply is lost.
     let configured = client.folders().create(&options).await?;
     if configured.paused {
         println!("Registered paused folder: VerySync confirmed the paused setting.");

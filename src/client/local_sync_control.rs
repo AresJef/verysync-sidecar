@@ -1070,8 +1070,8 @@ impl crate::sync::LocalSyncClient<'_> {
         .await
     }
 
-    /// Read a bounded history page, optionally for one explicit job. Native
-    /// history rows are operation records, not file-version archives.
+    /// Read one page of operation history. Pass `Some(id)` for one job or
+    /// `None` to omit the job filter. These records cannot restore file versions.
     ///
     /// # Errors
     ///

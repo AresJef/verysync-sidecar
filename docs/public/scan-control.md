@@ -1,5 +1,4 @@
-
-## Scan scope and automatic scanning
+# Scan scope and automatic scanning
 
 Choose a whole folder or name the paths you want VerySync to scan within that
 folder. A request returning successfully means it was accepted. Observe the
@@ -28,15 +27,36 @@ scheduled scan can act on the same folder, the observed cycle may belong
 to that initiator. An event gap or deadline leaves unfinished observations
 in the report. Ending the wait sends no stop command or second scan.
 
-```no_run
-# async fn example(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::{folders::FolderScanPatch, TargetPath};
-client.sync().request_scan_subpaths(folder, &[TargetPath::remote(verysync_sidecar::PathStyle::Unix, "documents/sample.txt")?]).await?;
-let changed = client.sync().update_scan_configuration(folder,
-    &FolderScanPatch::default().rescan_interval_seconds(60)
-        .watcher(true).watcher_delay_seconds(1.5)).await?;
-# let _ = changed;
-# Ok(()) }
+```rust,no_run
+use verysync_sidecar::{Client, FolderId, OperationOptions, Result};
+use verysync_sidecar::operation::{ScanScope, ScanWorkflowReport};
+
+async fn scan_one(
+    client: &Client, folder: FolderId, options: OperationOptions,
+) -> Result<ScanWorkflowReport> {
+    client.sync().scan_and_observe(ScanScope::Folder(folder), options).await
+}
+```
+
+Inspect `original` for the scan request, then `event_gap`, `observation_error`
+and each entry in `folders`. If dispatch is uncertain, read status before
+requesting another scan.
+
+## Change the schedule
+
+This requests a one-minute interval and a 1.5-second watcher delay.
+
+```rust,no_run
+use verysync_sidecar::{Client, FolderId, Result};
+use verysync_sidecar::folders::{FolderScanPatch, FolderScanUpdate};
+
+async fn schedule_scans(client: &Client, folder: &FolderId) -> Result<FolderScanUpdate> {
+    let patch = FolderScanPatch::default()
+        .rescan_interval_seconds(60)
+        .watcher(true)
+        .watcher_delay_seconds(1.5);
+    client.sync().update_scan_configuration(folder, &patch).await
+}
 ```
 
 `sync().folder_scan_configuration` reads actual settings. `FolderScanPatch` submits

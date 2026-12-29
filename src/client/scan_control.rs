@@ -301,10 +301,9 @@ impl crate::sync::SyncClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
-    /// original result and subsequent evidence.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// Invalid scope or request setup fails directly. In `Ok(report)`, `original`
+    /// can contain a watch or submission failure. Check `event_gap`, `folders`
+    /// and `observation_error` for incomplete cycles. Do not replay a lost request.
     pub async fn scan_and_observe(
         self,
         scope: ScanScope,

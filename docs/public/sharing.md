@@ -19,20 +19,31 @@ authenticated engine and returns its reported permission and proposed local
 registration ID. Validation can reject a key with HTTP 200; that becomes
 `Error::ShareKeyRejected`, retaining a bounded private diagnostic.
 
-```rust
-use verysync_sidecar::{Client, folders::JoinFolderOptions, Result, folders::ShareKey, TargetPath};
+Build `JoinFolderOptions::new(prepared, path).paused(true)` with the validated
+key and a target path. Save `options.folder_id()` privately before submitting.
+If the reply is lost, look up that ID before considering another registration.
 
-async fn register_key(client: &Client, key: ShareKey, path: TargetPath) -> Result<()> {
-    let prepared = client.folders().validate_share_key(&key).await?;
-    let options = JoinFolderOptions::new(prepared, path).paused(true);
-    // Retain this ID before submitting: reconcile it after an uncertain outcome.
-    let _local_id = options.folder_id().clone();
-    let result = client.folders().join(&options).await?;
-    let material_matches = result.submitted_key_matches
-        && result.read_only_key_matches && result.read_write_key_matches;
-    // Configuration readback is separate from peer association and file effects.
-    let _ = (material_matches, result.peer_observation);
-    Ok(())
+```rust,no_run
+use verysync_sidecar::{Client, Result, folders::{JoinFolderOptions, JoinFolderResult}};
+
+async fn register_key(client: &Client, options: &JoinFolderOptions) -> Result<JoinFolderResult> {
+    client.folders().join(options).await
+}
+```
+
+If you need to retain a failed submission alongside a later read, choose
+`join_and_verify` **instead of** submitting `join`. Check `original` for the
+attempt, `observed` for the registration and `observation_error` if the read
+failed. A matching registration can coexist with an uncertain response.
+
+```rust,no_run
+use verysync_sidecar::{Client, OperationOptions, Result};
+use verysync_sidecar::folders::{FolderConfigurationReport, JoinFolderOptions};
+
+async fn register_and_check(
+    client: &Client, options: &JoinFolderOptions, operation: OperationOptions,
+) -> Result<FolderConfigurationReport> {
+    client.folders().join_and_verify(options, operation).await
 }
 ```
 
@@ -53,7 +64,7 @@ It rejects a colliding local ID, an already registered sharing group, and by
 default an identical configured path string. Path matching does not resolve
 aliases or symlinks. Independent clients and other writers still require
 coordination: the upstream POST is an upsert, not an atomic create-if-absent.
-Check each returned material-readback flag. A false flag can represent pending
+Check `submitted_key_matches`, `read_only_key_matches` and `read_write_key_matches`. A false flag can represent pending
 application, a changed result or another writer, and must be reconciled.
 
 The return value establishes local registration readback. Its

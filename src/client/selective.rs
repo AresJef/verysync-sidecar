@@ -343,15 +343,16 @@ impl crate::folders::FoldersClient<'_> {
     /// the native flags on the selected device. The mode must already be
     /// enabled. The optional existence goal refers to the engine's index,
     /// and actual files or effects on other devices require independent proof.
+    /// Pass `None` to check selection alone. `Some(true)` also asks for index
+    /// presence and `Some(false)` asks for absence.
     /// An explicit `RemoveFromAll` request is never skipped based on this
     /// device's selection flag. It can affect every participating device.
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
-    /// original result and subsequent evidence.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// Invalid folder, target path or operation setup fails directly. In `Ok(report)`,
+    /// inspect `outcome` and `original` for a skipped request, refusal or uncertain
+    /// write. Check `observation_error` before relying on the index observation.
     pub async fn set_selective_path_and_verify(
         self,
         folder: &FolderId,

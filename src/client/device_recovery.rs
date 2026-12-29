@@ -66,8 +66,9 @@ impl ControlOperationReceipt {
     ///
     /// # Errors
     ///
-    /// Returns an error if the observation cannot be initialized for the selected identity.
-    /// Inspect the report for incomplete reads or changed state.
+    /// Returns an error for a different receipt kind, a failed connection or
+    /// identity check, or an unreadable registration. A successful read can
+    /// still show the peer or remaining folder associations.
     pub async fn observe_device_removal(
         &self,
         options: ConnectOptions,
@@ -385,7 +386,8 @@ impl crate::devices::DevicesClient<'_> {
 
     /// Execute a prepared removal with an optional caller-owned durable checkpoint.
     ///
-    /// Save the intent and then a conservative checkpoint before each write.
+    /// With `Some(sink)`, save the intent and a checkpoint before each write.
+    /// With `None`, no callback saves progress if the caller is interrupted.
     /// An unsuccessful save prevents the next write. An earlier pause can
     /// still take effect. Save the returned receipt separately. The later
     /// saves hold the shared lock, so the callback must not start another

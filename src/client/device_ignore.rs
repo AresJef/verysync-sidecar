@@ -53,7 +53,8 @@ impl Client {
     }
 }
 impl crate::devices::DevicesClient<'_> {
-    /// Read persistent ignored-device records without inferring live rejection.
+    /// List identities on the persistent ignore list. To check whether a peer
+    /// is still registered, use `get` with its device ID.
     ///
     /// # Errors
     ///

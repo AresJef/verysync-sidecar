@@ -1,4 +1,8 @@
 //! Copy one synthetic file from a reviewed Local Sync preview.
+//!
+//! Use `copy` with a dedicated loopback engine and a private workspace.
+//! Keep the workspace and saved receipt. Use `observe` with the same device
+//! to check the recorded run without submitting another copy.
 
 use sha2::{Digest, Sha256};
 use std::{
@@ -154,6 +158,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .local_sync()
             .execute_preview(&job.job_id, preview_id, &selection, workflow()?)
             .await?;
+        // Save the run identity even if later checks report incomplete delivery.
         if let Some(receipt) = &report.receipt {
             save_receipt(&receipt_path, receipt)?;
             println!("Saved the original run as local-sync-receipt.json in the private workspace.");

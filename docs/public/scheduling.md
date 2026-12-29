@@ -1,5 +1,4 @@
-
-## File scheduling and explicit bandwidth settings
+# File scheduling and explicit bandwidth settings
 
 Choose pull order to decide which waiting files VerySync should handle first.
 A readback shows the configured order or speed limit. Observe a transfer under
@@ -37,20 +36,22 @@ network/storage bottlenecks remain independent. Invalid signed-32-bit ranges
 and empty patches are rejected before I/O. Unknown settings are preserved and
 hidden from Debug.
 
-```no_run
-# async fn example(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId, peer: &verysync_sidecar::DeviceId) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::{folders::BandwidthPatch, devices::DevicePatch, folders::FolderPullOrder};
-client.folders().set_pull_order(folder, &FolderPullOrder::Alphabetic).await?;
-let bandwidth = client.admin().change_preferences(verysync_sidecar::admin::PreferenceChange::Bandwidth(&BandwidthPatch::default()
-    .max_send_kib_per_second(verysync_sidecar::network::RateLimitKibPerSecond::Limited(
-        std::num::NonZeroU32::new(256).unwrap(),
-    )).limit_in_lan(true)), verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(30)?)).await?;
-println!("Bandwidth readback: {:?}", bandwidth.completion());
-client.devices().update(peer, &DevicePatch::default()
-    .max_receive_kib_per_second(verysync_sidecar::network::RateLimitKibPerSecond::Limited(
-        std::num::NonZeroU32::new(128).unwrap(),
-    ))).await?;
-# Ok(()) }
+For a global upload cap of 256 KiB/s including LAN peers, pass a nonzero
+`rate` of 256. This leaves the download cap and peer settings alone.
+
+```rust,no_run
+use std::num::NonZeroU32;
+use verysync_sidecar::{Client, OperationOptions, Result, admin::{PreferenceChange, PreferenceReport}};
+use verysync_sidecar::{folders::BandwidthPatch, network::RateLimitKibPerSecond};
+
+async fn cap_upload(
+    client: &Client, rate: NonZeroU32, options: OperationOptions,
+) -> Result<PreferenceReport> {
+    let patch = BandwidthPatch::default()
+        .max_send_kib_per_second(RateLimitKibPerSecond::Limited(rate))
+        .limit_in_lan(true);
+    client.admin().change_preferences(PreferenceChange::Bandwidth(&patch), options).await
+}
 ```
 
 For global bandwidth, inspect `PreferenceReport::original` and `current`.

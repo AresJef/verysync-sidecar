@@ -142,7 +142,8 @@ pub struct IgnoredFolderUpdate {
     pub pending_offer_absent: bool,
 }
 
-/// Readback after explicitly sharing or unsharing a local folder with a peer.
+/// Check `association_present` after sharing or unsharing. A configured
+/// association alone cannot establish a connection or prove file delivery.
 #[derive(Clone, Debug)]
 pub struct FolderPeerUpdate {
     /// Actual current local folder configuration.

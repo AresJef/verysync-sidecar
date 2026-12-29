@@ -1,5 +1,8 @@
+# Exact ignore patterns and default restoration
 
-## Exact ignore patterns and default restoration
+Read the current file before replacing it. To keep `keep.tmp` while excluding
+other temporary files, put the exception first. Reset only when you want
+VerySync's built-in rules back.
 
 `folders().ignore_patterns` reads the selected folder's actual file lines, expanded engine
 patterns and parser diagnostic. It preserves null file lines separately from an
@@ -14,16 +17,14 @@ path rules. SDK input bounds allow at most 4096 lines and 256 KiB of UTF-8 text,
 without embedded CR, LF or NUL. The engine interprets glob and include syntax;
 the SDK does not guess equivalent patterns or expand included files itself.
 
-```no_run
-# async fn example(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::folders::IgnorePatterns;
-let rules = IgnorePatterns::new(vec![
-    "// Keep one temporary file".into(), "!keep.tmp".into(), "*.tmp".into(),
-])?;
-let changed = client.folders().set_ignore_patterns(folder, &rules).await?;
-let defaults = client.folders().reset_ignore_patterns(folder).await?;
-# let _ = (changed, defaults);
-# Ok(()) }
+```rust,no_run
+use verysync_sidecar::{Client, FolderId, Result};
+use verysync_sidecar::folders::{IgnorePatterns, IgnoreUpdate};
+
+async fn replace_rules(client: &Client, folder: &FolderId) -> Result<IgnoreUpdate> {
+    let rules = IgnorePatterns::new(vec!["!keep.tmp".into(), "*.tmp".into()])?;
+    client.folders().set_ignore_patterns(folder, &rules).await
+}
 ```
 
 `folders().set_ignore_patterns` replaces the whole selected ignore file once, then reads
@@ -47,7 +48,8 @@ clone lock. Separate requests and external writers are not one transaction.
 Debug output omits file lines, expanded rules, parser text and unknown metadata.
 
 Use `folders().change_ignore_patterns_and_verify` to keep the first reply and the
-later rule read in one report. `IgnoreChange::Folder` replaces selected rules
+later rule read in one report. Check `original` for submission failures and
+`observation_error` if `current` or `scope_matches` is unavailable. `IgnoreChange::Folder` replaces selected rules
 and skips the write when the file already matches. `RestoreFolderDefaults`
 checks the engine's returned defaults against a later read. When its first
 reply is missing, the current rules are available for review and their origin
@@ -62,20 +64,20 @@ change independently of configuration acknowledgements; another folder's rules
 and index plus every synthetic file's bytes remain unchanged. Normal exit of
 the owned process tree is also required.
 
-Global default templates have their own native GET/PUT interface:
+## Save a template without changing existing folders
+
+Check `requested_fields_match` before using the stored template. To apply it
+later, read `default_ignore_patterns()`, validate its lines with
+`IgnorePatterns::new` and pass them to `set_ignore_patterns` for one folder.
 
 ```rust,no_run
-# async fn defaults(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::folders::IgnorePatterns;
-let rules = IgnorePatterns::new(vec!["*.temporary".into()])?;
-let stored = client.folders().set_default_ignore_patterns(&rules).await?;
-assert!(stored.requested_fields_match);
-let template = client.folders().default_ignore_patterns().await?;
-// Explicitly choose a folder and apply these rules to its actual ignore file.
-let selected = IgnorePatterns::new(template.lines)?;
-let applied = client.folders().set_ignore_patterns(folder, &selected).await?;
-assert!(applied.requested_patterns_match);
-# Ok(()) }
+use verysync_sidecar::{Client, Result, admin::ConfigurationSectionUpdate};
+use verysync_sidecar::folders::{IgnoreDefaults, IgnorePatterns};
+
+async fn save_template(client: &Client) -> Result<ConfigurationSectionUpdate<IgnoreDefaults>> {
+    let rules = IgnorePatterns::new(vec!["*.temporary".into()])?;
+    client.folders().set_default_ignore_patterns(&rules).await
+}
 ```
 
 `IgnoreDefaults` preserves ordered lines and unknown native fields. A replacement

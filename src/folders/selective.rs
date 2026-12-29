@@ -215,7 +215,8 @@ pub struct SelectiveSearchPage {
     pub items: Vec<SelectiveMatch>,
     /// Engine continuation flag, not an SDK count estimate.
     pub has_more: bool,
-    /// Exact continuation cursor; no native path interpretation.
+    /// Pass this opaque value to `after_cursor` when `has_more` is true.
+    /// If absent, do not invent a cursor from the final path.
     pub next_cursor: Option<String>,
     /// Unmodeled values, potentially private.
     #[serde(flatten)]
@@ -236,7 +237,7 @@ pub enum SelectiveAction {
     Select,
     /// Request deselection without the global-removal flag.
     Deselect,
-    /// Request deselection with the explicit removefromall flag.
+    /// Request removal across devices. Review the path on all peers before submitting.
     RemoveFromAll,
 }
 /// HTTP acknowledgement only; licensed success schema/effects remain unverified.

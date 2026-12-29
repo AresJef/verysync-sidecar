@@ -134,7 +134,8 @@ pub enum IgnoreChange<'a> {
     },
     /// Restore the engine's built-in rules in one registered folder.
     RestoreFolderDefaults(&'a crate::FolderId),
-    /// Replace the template used for later folder registrations.
+    /// Store a default template. On v2.33.2, check new folders separately.
+    /// Saving this template does not apply its lines to their ignore files.
     DefaultTemplate(&'a IgnorePatterns),
 }
 
@@ -144,7 +145,7 @@ pub enum IgnoreChange<'a> {
 pub enum IgnoreReadback {
     /// Actual folder file, expanded rules, and parser result.
     Folder(IgnoreSnapshot),
-    /// Actual future-folder template. Saving it does not parse its rules.
+    /// Stored template. Saving it neither parses the rules nor proves inheritance.
     DefaultTemplate(IgnoreDefaults),
 }
 

@@ -201,10 +201,10 @@ impl crate::devices::DevicesClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` for invalid operation setup. Check `Ok(report)` for `NotSubmitted`,
-    /// `Rejected`, `Unconfirmed` or `CurrentDiffers` before treating the change as verified.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// Returns an error for invalid operation setup or if the proposed registration
+    /// fails validation. In `Ok(report)`, check `original` for a failed preflight,
+    /// refusal or uncertain write. Compare `observed` with the request and check
+    /// `observation_error` before deciding whether another change is needed.
     pub async fn create_and_verify(
         self,
         input: &CreateDeviceOptions,
@@ -223,10 +223,10 @@ impl crate::devices::DevicesClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` for invalid operation setup. Check `Ok(report)` for `NotSubmitted`,
-    /// `Rejected`, `Unconfirmed` or `CurrentDiffers` before treating the change as verified.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// Returns an error for invalid operation setup or if the target or patch
+    /// fails validation. In `Ok(report)`, check `original` for a failed preflight,
+    /// refusal or uncertain write. Compare `observed` with the request and check
+    /// `observation_error` before deciding whether another change is needed.
     pub async fn update_and_verify(
         self,
         device: &DeviceId,
@@ -244,13 +244,15 @@ impl crate::devices::DevicesClient<'_> {
     /// Set the peer's pause flag and optionally wait for its live connected
     /// value. The two observations are reported independently. An absent
     /// connection entry is insufficient to confirm disconnection.
+    /// Use `None` to check only configuration. With `Some(true)` or `Some(false)`,
+    /// inspect `expected_connection_observed` after the pause setting matches.
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` for invalid operation setup. Check `Ok(report)` for `NotSubmitted`,
-    /// `Rejected`, `Unconfirmed` or `CurrentDiffers` before treating the change as verified.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// Returns an error for invalid operation setup or if the target
+    /// fails validation. In `Ok(report)`, check `original` for a failed preflight,
+    /// refusal or uncertain write. Compare `observed` with the request and check
+    /// `observation_error` before deciding whether another change is needed.
     pub async fn set_paused_and_verify(
         self,
         device: &DeviceId,

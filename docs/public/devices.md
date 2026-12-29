@@ -1,5 +1,9 @@
 # Device configuration
 
+Start with `client.devices().get(&peer)` for an existing registration.
+Use `create` for a new remote peer or `update` to change selected settings.
+Check connection state separately before assuming that a peer is reachable.
+
 Device removal changes the registration without requesting file deletion. Use
 `DeviceRemovalMode::DisconnectFirst { timeout }` to confirm disconnection before
 removing the registration. With `DeviceRemovalMode::Direct`, verify the returned
@@ -12,28 +16,24 @@ template. A template can have an empty identity; a configured `DeviceConfig`
 always contains a parsed `DeviceId`. Unmodeled configuration and defaults remain
 available through `extra` and are omitted from ordinary debug output.
 
-```no_run
-use verysync_sidecar::{Client, devices::CreateDeviceOptions, devices::DeviceCompression, DeviceId, devices::DevicePatch};
+```rust,no_run
+use verysync_sidecar::{Client, DeviceId, Result};
+use verysync_sidecar::devices::{CreateDeviceOptions, DeviceCompression, DevicePatch, DeviceUpdate};
 
-# async fn configure(client: &Client, peer: DeviceId) -> verysync_sidecar::Result<()> {
-let created = client.devices().create(
-    &CreateDeviceOptions::new(peer.clone()).settings(
-        DevicePatch::default()
-            .name("Dedicated peer")
-            .addresses(vec!["tcp://127.0.0.1:42391".into()])
-            .compression(DeviceCompression::Metadata)
-            .paused(true),
-    ),
-).await?;
-assert!(created.requested_fields_match);
-let resumed = client.devices().set_paused(&peer, false).await?;
-assert!(!resumed.configuration.paused);
-let removal = client.devices().remove(&peer, verysync_sidecar::devices::DeviceRemovalMode::Direct, verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(30)?)).await?;
-assert!(removal.configuration_absent);
-assert!(removal.remaining_folder_associations.is_empty());
-# Ok(())
-# }
+async fn register_paused(client: &Client, peer: DeviceId) -> Result<DeviceUpdate> {
+    let settings = DevicePatch::default()
+        .name("Dedicated peer")
+        .addresses(vec!["tcp://127.0.0.1:42391".into()])
+        .compression(DeviceCompression::Metadata)
+        .paused(true);
+    client.devices().create(&CreateDeviceOptions::new(peer).settings(settings)).await
+}
 ```
+
+Check both `requested_fields_match` and `configuration.paused` before
+choosing to resume with `client.devices().set_paused(&peer, false)`. Keep
+that second update separately. After an uncertain write, read the peer by
+ID before deciding whether any change is still needed.
 
 Addresses are engine protocol values, not filesystem paths. The library does
 not resolve them or infer that they can connect. Compression readback preserves
@@ -57,8 +57,28 @@ according to its separate name policy.
 `devices().create_and_verify`, `devices().update_and_verify`, and
 `devices().set_paused_and_verify` report the write and subsequent configuration
 separately. An update that already matches can return without writing. Read
-the report's connection observation to see whether that peer was connected
-when the core was queried.
+`original` for the preflight or submission result, `observed` for current
+settings and `observation_error` for a failed check. For the pause workflow,
+pass `None` to check configuration alone. Pass `Some(false)` to wait for
+disconnection or `Some(true)` for connection. Check
+`expected_connection_observed` before concluding the peer reached that state.
+
+## Pause a peer and check disconnection
+
+This requests a pause and waits for a disconnected entry within the operation
+deadline. A missing connection entry cannot confirm disconnection.
+
+```rust,no_run
+use verysync_sidecar::{Client, DeviceId, OperationOptions, Result, devices::DeviceWorkflowReport};
+
+async fn pause_peer(
+    client: &Client, peer: &DeviceId, options: OperationOptions,
+) -> Result<DeviceWorkflowReport> {
+    client.devices().set_paused_and_verify(peer, true, Some(false), options).await
+}
+```
+
+## Remove a registration
 
 `devices().remove(&peer, DeviceRemovalMode::Direct, options)` sends a single
 exact-ID DELETE with no deletion body or flag.
@@ -168,16 +188,14 @@ use verysync_sidecar::{Client, devices::DeviceAdvancedPatch, DeviceId, devices::
 async fn choose_peer_preferences(
     client: &Client,
     peer: &DeviceId,
-) -> verysync_sidecar::Result<()> {
+) -> verysync_sidecar::Result<verysync_sidecar::devices::DeviceUpdate> {
     let patch = DevicePatch::default().advanced_configuration(
         DeviceAdvancedPatch::default()
             .num_connections(2)
             .max_request_kib(4096)
             .auto_accept_folders(false),
     );
-    let actual = client.devices().update(peer, &patch).await?;
-    // Inspect actual.configuration and actual.requested_fields_match.
-    Ok(())
+    client.devices().update(peer, &patch).await
 }
 ```
 
@@ -217,6 +235,10 @@ disconnected, that call stops before deletion. An acknowledged DELETE and a
 failed readback can appear in the same result. If a deadline expires while a
 response body is incomplete, the receipt keeps any HTTP status already received.
 
+With `execute_removal`, pass `Some(sink)` to save checkpoints. Passing
+`None` skips those saves. If interrupted before you store a receipt, inspect
+the peer, connection and folder associations directly before any new write.
+
 To check the current registration, reopen the saved
 `ControlOperationReceipt`, supply fresh connection options for the original
 management device, and call `observe_device_removal()`. It reads the exact
@@ -227,9 +249,12 @@ state. Valid share keys can allow the peer to register again.
 The [recovery example](../../examples/gui_listener_recovery.rs) runs the
 write and readback in separate processes.
 
+These commands use the 0.3.0 source checkout and its lockfile. For a new
+consumer that accepts compatible 0.3.x updates, follow the [quick start](../../README.md#quick-start).
+
 ```sh
-cargo run --example gui_listener_recovery -- remove-device "$operation_dir" < "$remove_settings"
-cargo run --example gui_listener_recovery -- observe-device "$operation_dir" < "$observe_settings"
+cargo run --locked --example gui_listener_recovery -- remove-device "$operation_dir" < "$remove_settings"
+cargo run --locked --example gui_listener_recovery -- observe-device "$operation_dir" < "$observe_settings"
 ```
 
 Use an existing private directory and send both JSON inputs over standard

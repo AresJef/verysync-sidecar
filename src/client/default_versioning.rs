@@ -43,7 +43,7 @@ impl Client {
     }
 }
 impl crate::folders::FoldersClient<'_> {
-    /// Read the versioner inherited by future folders after checking identity.
+    /// Read the version policy and archive location in the folder creation template.
     /// Existing folders and archived bytes are not changed.
     ///
     /// # Errors
@@ -63,11 +63,13 @@ impl crate::folders::FoldersClient<'_> {
     /// cleanup, command, migration, restart, rollback or retry is run by the SDK.
     /// An external policy can execute its explicit command on future native archives.
     ///
+    /// Check `requested_fields_match` against the returned template.
+    ///
     /// # Errors
     ///
-    /// Preflight failures and explicit access refusals can return directly. If dispatch leaves the
-    /// outcome uncertain, keep [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
-    /// and check the affected state before retrying.
+    /// Validation and access failures can return directly. A failed readback
+    /// after PATCH returns [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown).
+    /// Read `default_versioning` before deciding whether another change is needed.
     pub async fn set_default_versioning(
         self,
         policy: FolderVersioningPolicy,
@@ -95,11 +97,13 @@ impl crate::folders::FoldersClient<'_> {
     /// Select a target archive location inherited by future folders. Existing
     /// archives are not moved or deleted. The SDK does not open target paths.
     ///
+    /// Check `requested_fields_match` against the returned template.
+    ///
     /// # Errors
     ///
-    /// Preflight failures and explicit access refusals can return directly. If dispatch leaves the
-    /// outcome uncertain, keep [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown)
-    /// and check the affected state before retrying.
+    /// Validation and access failures can return directly. A failed readback
+    /// after PATCH returns [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown).
+    /// Read `default_versioning` before deciding whether another change is needed.
     pub async fn set_default_archive_location(
         self,
         location: &VersionArchiveLocation,
