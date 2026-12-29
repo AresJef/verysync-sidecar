@@ -325,9 +325,12 @@ fn path_root() -> TestResult<tempfile::TempDir> {
     Ok(root)
 }
 
-fn close_path_root(root: tempfile::TempDir, exit: PathExit) -> TestResult {
+fn close_path_root(root: tempfile::TempDir, exit: PathExit) -> Result<(), &'static str> {
     if !exit.tree_stopped || !exit.state_released {
-        return Err("owned tree or state release unconfirmed, retaining path fixture".into());
+        return Err("owned tree or state release unconfirmed");
+    }
+    if !exit.graceful {
+        return Err("normal exit unconfirmed");
     }
     let state = root.path().join("core");
     let lease = state.join(".verysync-sidecar-lease");
@@ -341,21 +344,26 @@ fn close_path_root(root: tempfile::TempDir, exit: PathExit) -> TestResult {
         std::fs::OpenOptions::new()
             .access_mode(DELETE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(&state)?;
+            .open(&state)
+            .map_err(|_| "path fixture delete access unconfirmed")?;
         options.share_mode(0);
         let capture = state.join(".verysync-sidecar-core.log");
-        if capture.try_exists()? {
-            options.open(capture)?;
+        if capture
+            .try_exists()
+            .map_err(|_| "path fixture log presence unconfirmed")?
+        {
+            options
+                .open(capture)
+                .map_err(|_| "path fixture log release unconfirmed")?;
         }
     }
-    let file = options.open(lease)?;
-    file.try_lock()?;
+    let file = options
+        .open(lease)
+        .map_err(|_| "path fixture lease open failed")?;
+    file.try_lock()
+        .map_err(|_| "path fixture lease release unconfirmed")?;
     drop(file);
-    root.close()?;
-    if !exit.graceful {
-        return Err("path fixture did not exit normally".into());
-    }
-    Ok(())
+    root.close().map_err(|_| "path fixture removal failed")
 }
 
 fn run_path_case<Owner, T>(
@@ -386,14 +394,7 @@ fn run_path_case<Owner, T>(
         if identity(root.path()).ok() != Some(original) {
             return Err("path fixture identity unconfirmed");
         }
-        let graceful = exit.graceful;
-        close_path_root(root, exit).map_err(|_| {
-            if graceful {
-                "path fixture release or removal failed"
-            } else {
-                "normal exit unconfirmed"
-            }
-        })
+        close_path_root(root, exit)
     }))
     .unwrap_or(Err("path cleanup panicked"));
     match (outcome, cleanup) {
@@ -759,6 +760,111 @@ mod path_cleanup {
             state_released: true,
             graceful: true,
         })
+    }
+
+    fn abnormal_exit((): ()) -> TestResult<PathExit> {
+        Ok(PathExit {
+            graceful: false,
+            ..stopped(())?
+        })
+    }
+
+    fn check_retained(path: &Path) -> TestResult {
+        assert!(path.is_dir());
+        assert!(path.join("core/.verysync-sidecar-lease").is_file());
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn successful_work_requires_confirmed_exit_before_removal() -> TestResult {
+        for graceful in [true, false] {
+            let root = fixture()?;
+            let path = root.path().to_owned();
+            let result = run_path_case(
+                root,
+                |_| Ok(()),
+                |_, _| Ok(42),
+                |_| {
+                    Ok(PathExit {
+                        graceful,
+                        ..stopped(())?
+                    })
+                },
+                |_| unreachable!(),
+            );
+            if graceful {
+                assert_eq!(result?, 42);
+                assert!(!path.try_exists()?);
+            } else {
+                check_retained(&path)?;
+                assert_eq!(result.unwrap_err().to_string(), "normal exit unconfirmed");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn abnormal_exit_preserves_first_error_and_fixture() -> TestResult {
+        let root = fixture()?;
+        let path = root.path().to_owned();
+        let result: TestResult = run_path_case(
+            root,
+            |_| Ok(()),
+            |_, _| Err("first".into()),
+            abnormal_exit,
+            |_| unreachable!(),
+        );
+        check_retained(&path)?;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "first; cleanup error: normal exit unconfirmed"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn abnormal_exit_reports_cleanup_and_resumes_original_panic() -> TestResult {
+        let root = fixture()?;
+        let path = root.path().to_owned();
+        let mut reported = None;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_path_case(
+                root,
+                |_| Ok(()),
+                |_, _| -> TestResult { std::panic::panic_any(99_u32) },
+                abnormal_exit,
+                |reason| reported = Some(reason),
+            )
+        }));
+        check_retained(&path)?;
+        assert_eq!(reported, Some("normal exit unconfirmed"));
+        assert_eq!(result.unwrap_err().downcast_ref::<u32>(), Some(&99));
+        Ok(())
+    }
+
+    #[test]
+    fn unconfirmed_tree_takes_precedence_over_abnormal_exit() -> TestResult {
+        let root = fixture()?;
+        let path = root.path().to_owned();
+        let result = run_path_case(
+            root,
+            |_| Ok(()),
+            |_, _| Ok(()),
+            |_| {
+                Ok(PathExit {
+                    tree_stopped: false,
+                    ..abnormal_exit(())?
+                })
+            },
+            |_| unreachable!(),
+        );
+        check_retained(&path)?;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "owned tree or state release unconfirmed"
+        );
+        Ok(())
     }
 
     #[test]
