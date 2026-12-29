@@ -10,8 +10,26 @@
   changes and reconcile pending publication without replacing a destination.
   Existing single-call downloads retain their behavior.
 - Add host integration examples for diagnostics, desktop events and owned
-  services. Check the public guides and host examples against the published
-  0.2.0 API and the candidate package.
+  services. For the breaking 0.3.0 release, run host checks against the frozen
+  candidate (C) alone. From 0.3.1 through 0.3.x, run the same candidate examples
+  and inputs against both published 0.3.0 (B) and the candidate (C).
+- Bound inputs, buffers, caches and OS threads. Check lengths and arithmetic
+  before allocation and reject malformed payloads without amplifying memory
+  use through duplicate buffers.
+- Require explicitly constructed, validated values at public entry points.
+  Keep input fields private and expose read-only results. Reject implicit
+  conversions and reject `.`, `..` and `\0` in local absolute paths across
+  platforms. Check encapsulation with rustdoc JSON and exercise shared
+  validation rules across entry points.
+- Mark public error classifications `#[non_exhaustive]` and classify failures
+  by cause. Reconcile uncertain writes without blindly retrying them. Preserve
+  I/O and callback errors through `source()` and isolate callback panics.
+  Validation errors identify the entry point and parameter. Default `Display`
+  and `Debug` output redacts sensitive data. Bounded safe previews mask
+  sensitive values with `[REDACTED]` before truncation.
+
+See the [0.2 to 0.3 migration guide](docs/public/migration-0.2-to-0.3.md)
+for breaking changes and replacements.
 
 ## [0.2.0] - 2026-12-23
 

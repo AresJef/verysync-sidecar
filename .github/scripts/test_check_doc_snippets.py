@@ -118,7 +118,7 @@ class GuideTests(unittest.TestCase):
                                  ("common/host_connection.rs", "host_connection.rs")],
         }.items():
             path = CHECK["ROOT"] / "docs/public" / (name + ".md")
-            guide = path.read_text().replace("0.2.0", "0.3.0").replace("28384/", "28384")
+            guide = path.read_text()
             CHECK["check_guide"](path, guide)
             for old, new in changes:
                 with self.subTest(name=name, change=new):
@@ -167,6 +167,71 @@ class GuideTests(unittest.TestCase):
             with self.subTest(stale=stale), self.assertRaises(ValueError):
                 CHECK["check_guide"](path, stale)
 
+    def test_stale_consumer_sentences(self):
+        path = Path("events.md")
+        for stale in (
+            "The current crate is still compatible with\n`0.2.x`.",
+            "We maintain backward compatibility with verysync-sidecar 0.2.7.",
+            "New consumers should install `verysync-sidecar = \"0.2.0\"`.",
+            "Use version 0.2 for new projects.",
+            "For new users, pin verysync-sidecar to v0.2.1.",
+            "0.2.x is the recommended version for new users.",
+            "The latest release is **0.2.0**.",
+            "The crate is 0.2.x-compatible.",
+            "Run cargo update -p verysync-sidecar --precise 0.2.0.",
+            "Prerequisite: verysync-sidecar 0.2.x.",
+            "Requires 0.2.0 or later.",
+            "For 0.2.x, use the following configuration.",
+            "0.2.0: install this crate first.",
+            "The 0.2.x series remains supported.",
+            'Set `verysync-sidecar = "0.2.9"`.',
+            "Migrate from 0.2.0. Use 0.2.x for new apps.",
+        ):
+            with self.subTest(stale=stale), self.assertRaisesRegex(ValueError, "outdated consumer"):
+                CHECK["check_guide"](path, stale)
+        for valid in (
+            "Migrate from 0.2.0. Use 0.3.0 for new projects.",
+            "Use the 0.2 to 0.3 migration guide.",
+            "This release is not compatible with 0.2.x.",
+            "Do not use 0.2.0 for new projects.",
+            "Use libc 0.2.186. Use version 0.20.",
+            "Compare against the published 0.2.0 archive.",
+        ):
+            with self.subTest(valid=valid):
+                CHECK["check_guide"](path, valid)
+
+    def test_repository_guides_without_rewrites(self):
+        root = CHECK["ROOT"]
+        for path in [root / "README.md", *sorted((root / "docs/public").glob("*.md"))]:
+            with self.subTest(guide=path.name):
+                CHECK["check_guide"](path, path.read_text(encoding="utf-8"))
+
+    def test_current_migration_keeps_other_checks_and_rust_examples(self):
+        path = Path(CHECK["CURRENT_MIGRATION"] + ".md")
+        guide = "Use 0.2.0.\n```rust\nassert!(true);\n```"
+        self.assertEqual(CHECK["check_guide"](path, guide), [("other", "rust", 2, "assert!(true);")])
+        for invalid in ("unpublished 0.2.0", "python3 scripts/example.py",
+                        "`LocalApiClient::raw`", "```rust\n```"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                CHECK["check_guide"](path, guide + "\n" + invalid)
+
+    def test_frozen_after_example_compiles_with_missing_docs_denied(self):
+        target = CHECK["ROOT"] / "target"
+        target.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=target) as directory:
+            root = Path(directory)
+            (root / "Cargo.toml").write_text(
+                '[package]\nname = "history"\nversion = "0.1.0"\nedition = "2021"\n'
+                '[lints.rust]\nmissing_docs = "deny"\n')
+            (root / "Cargo.lock").write_text('version = 4\n\n[[package]]\nname = "history"\nversion = "0.1.0"\n')
+            guide = root / (CHECK["MIGRATION"] + ".md")
+            guide.write_text("```text,0.1.1\nold\n```\n```text,0.1.2-dev\nold\n```\n"
+                             "```rust\nconst _: u8 = 1;\n```\n```rust\nconst _: u8 = 2;\n```")
+            CHECK["verify_frozen_guide"](root, guide)
+            source = (root / "after.rs").read_text()
+            self.assertTrue(source.startswith("//! "))
+            self.assertNotIn("allow(missing_docs)", source)
+
     def test_command_arguments_and_example_pairing(self):
         cases = {
             "first-success": [
@@ -191,7 +256,7 @@ class GuideTests(unittest.TestCase):
         }
         for name, changes in cases.items():
             path = CHECK["ROOT"] / "docs/public" / (name + ".md")
-            guide = path.read_text().replace("0.2.0", "0.3.0").replace("28384/", "28384")
+            guide = path.read_text()
             blocks = CHECK["check_guide"](path, guide)
             commands = [line for _, tag, _, body in blocks if tag == "sh" for line in body.splitlines()]
             first, second = commands[:2]
@@ -205,7 +270,7 @@ class GuideTests(unittest.TestCase):
 
     def test_host_requires_one_shared_connection_line(self):
         path = CHECK["ROOT"] / "docs/public/host-integration.md"
-        guide = path.read_text().replace("0.2.0", "0.3.0").replace("28384/", "28384")
+        guide = path.read_text()
         blocks = CHECK["check_guide"](path, guide)
         line, = [body for _, tag, _, body in blocks if tag == "json"]
         connection = json.loads(line)

@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import tomllib
 
-from guide_fences import FORMER, HISTORY, MIGRATION, RUST, current_text, discover, discover_all
+from guide_fences import CURRENT_MIGRATION, FORMER, HISTORY, MIGRATION, RUST, current_text, discover, discover_all
 from release_domains import CLOSE, literal, tokens
 
 
@@ -147,6 +147,39 @@ STALE = re.compile(
 )
 
 
+OLD_VERSION = r"\bv?0\.2(?:\.(?:\d+|x))?(?!\w|\.\w)"
+CONSUMER_PREFIX = re.compile(
+    r"(?<!\w)(?:compatible with|compatibility (?:with|for)|supports?|works with|runs on|"
+    r"use|install|add|select|choose|pin|target|depends? on|start with|upgrade to|stick with|"
+    r"requires?|prerequisites?|minimum|current|latest|recommended|verysync-sidecar =|--precise):?"
+    r"(?: (?:the|published|crate|package|sdk|release|version|series|verysync-sidecar|is|to|of))*"
+    r"\s*[:=@^~]?\s*$"
+)
+CONSUMER_SUFFIX = re.compile(
+    r"^[ -](?:series |release |version |crate |sdk )?(?:is |remains |are )?(?:still )?(?:the )?"
+    r"(?:compatible|compatibility|supported|required|recommended|current|latest|for new (?:users|projects|consumers))\b"
+)
+
+
+def check_consumer_versions(path, text):
+    # Keep soft wraps within sentences and dots within versions. Link targets
+    # may name old guides even when their visible text describes the current SDK.
+    for sentence in re.finditer(r"[^\s.!?].*?(?=[.!?](?:\s|$)|\n\s*\n|$)", text, re.S):
+        prose = re.sub(r"\]\([^)]*\)", "]", sentence[0])
+        prose = " ".join(re.sub(r"[`*\"'\[\]]", "", prose).lower().split())
+        for version in re.finditer(OLD_VERSION, prose):
+            before, after = prose[:version.start()], prose[version.end():]
+            if re.search(r"\b(?:not|never|no longer) (?:[\w-]+ ){0,5}$", before):
+                continue
+            if after.startswith((" to 0.3", " migration")):
+                continue
+            version_first = before.strip() in {"", "for", "on", "with"} and re.match(
+                r"[:,] (?:use|install|add|pin|choose|start|run)\b", after)
+            if version_first or CONSUMER_PREFIX.search(before) or CONSUMER_SUFFIX.match(after):
+                line = text.count("\n", 0, sentence.start()) + 1
+                raise ValueError(f"{path}:{line} outdated consumer guidance")
+
+
 public = import_module("check-public-inputs")
 errors = import_module("check-error-contracts")
 OBSOLETE = re.compile(
@@ -243,6 +276,8 @@ def check_guide(path, text, methods=None):
     text = current_text(path, text)
     check_inline(path, text, methods or {})
     blocks = list(discover_all(path, text))
+    if path.stem != CURRENT_MIGRATION:
+        check_consumer_versions(path, text)
     for number, line in enumerate(text.splitlines(), 1):
         if STALE.search(line) or (path.stem == "getting-started" and "`folders().create`" in line):
             raise ValueError(f"{path}:{number} outdated consumer guidance")
@@ -367,7 +402,8 @@ def verify_frozen_guide(root, guide):
     with (root / "Cargo.toml").open("a", encoding="utf-8") as manifest:
         manifest.write('\n[[example]]\nname = "migration_after"\npath = "after.rs"\n')
     modules = [f"mod example{index} {{\n{body}\n}}" for index, body in enumerate(examples)]
-    (root / "after.rs").write_text("\n".join(["fn main() {}", *modules]), encoding="utf-8")
+    source = "\n".join(["//! Historical migration examples.", "fn main() {}", *modules])
+    (root / "after.rs").write_text(source, encoding="utf-8")
     subprocess.run(["cargo", "+1.99.1", "check", "--offline", "--locked", "--example", "migration_after"],
                    cwd=root, check=True)
 
