@@ -56,7 +56,14 @@ with frozen `--candidate` and `--identity` for minimal, default and all features
 - Keep the historical `0.1.1 -> 0.2.0` and development baseline reconciliation
   separate. Pass frozen metadata via `--identity` to `check-migration-reconciliation.py`.
 
-Run consumers outside the checkout against the frozen archive. Supply checkout
+Run [check-host-consumers.py](../../.github/scripts/check-host-consumers.py)
+with the frozen `--candidate` and `--identity`. For 0.3.0 require C alone and
+reject either host baseline flag. From 0.3.1 through 0.3.x, add
+`--ci-baseline <external-0.3.0.crate>` for the pinned B+C check. Both SDKs
+must pass the same five C example files, C preview input and cursor probe
+with their own locks. Require 47 passes per SDK, zero skips and sandbox removal.
+
+Run independent package consumers outside the checkout against the frozen archive. Supply checkout
 scripts explicitly to the unpacked upgrade receipt consumer.
 
 Inspect the manifest with `RUSTUP_TOOLCHAIN=1.89.0 cargo package --no-verify --locked --offline --list`.

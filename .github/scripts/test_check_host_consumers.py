@@ -1,10 +1,11 @@
 """Offline contract checks for the synthetic host driver."""
-from contextlib import chdir, closing, redirect_stderr
+from contextlib import chdir, closing, redirect_stderr, redirect_stdout
 import importlib
 import io
 import json
 from pathlib import Path
 import socket
+import tarfile
 import tempfile
 import threading
 import tomllib
@@ -88,19 +89,42 @@ class HostConsumers(unittest.TestCase):
         _, external = self.baseline_layout()
         archive = external / "baseline.crate"
         archive.touch()
-        self.assertEqual(driver.select_packages("0.2.0", archive), ["B", "C"])
-        self.assertEqual(driver.select_packages("0.2.1", None), ["C"])
-        self.assertEqual(driver.select_packages("0.2.0", None, True), ["C"])
-        for version, baseline in ((None, None), ("0.2.0", None), ("0.3.0", None), ("0.2.1", archive)):
-            with self.subTest(version=version), self.assertRaises(ValueError):
-                driver.select_packages(version, baseline)
+        plan = driver.compat.comparison_plan
+        for version in ("0.2.0", "0.2.1"):
+            self.assertEqual(driver.select_packages(plan(version), archive), ["B", "C"])
+            with self.assertRaises(driver.ContractError):
+                driver.select_packages(plan(version), None)
+        self.assertEqual(driver.select_packages(plan("0.2.0"), None, True), ["C"])
+        self.assertEqual(driver.select_packages(plan("0.3.0"), None), ["C"])
+        with self.assertRaises(driver.ContractError):
+            driver.select_packages(None, None)
+
+    def test_candidate_rejects_wrong_or_missing_baseline_before_unpack(self):
+        repository, _ = self.baseline_layout()
+        argv = ["hosts", "--candidate", "candidate", "--identity", "id"]
+        pin = ("a" * 40, "b" * 64, "c" * 64)
+        with chdir(repository), patch.dict(driver.compat.BASELINES, {"0.3.0": pin}), \
+                patch.object(driver.compat, "unpack_clean") as unpack, patch.object(driver, "build") as build:
+            for version, flags, reason in (
+                ("0.3.0", ["--baseline", "candidate"], "rejects a host baseline"),
+                ("0.3.0", ["--ci-baseline", "candidate"], "rejects a host baseline"),
+                ("0.3.1", [], "missing external baseline"),
+                ("0.3.1", ["--candidate-only"], "requires an external baseline"),
+            ):
+                with self.subTest(flags=flags), patch.object(driver.sys, "argv", argv + flags), \
+                        patch.object(driver.compat, "candidate_identity", return_value={"version": version}), \
+                        redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(driver.main(), 1)
+                    self.assertIn(reason, json.loads(errors.getvalue())["error"])
+            unpack.assert_not_called()
+            build.assert_not_called()
 
     def test_ci_baseline_follows_verified_candidate_version(self):
         repository, external = self.baseline_layout()
         baseline = external / "published.crate"
         baseline.touch()
         argv = ["hosts", "--ci-baseline", str(baseline), "--candidate", "candidate", "--identity", "id"]
-        for version, expected in (("0.2.0", ["B", "C"]), ("0.2.1", ["C"]), ("0.3.0", ["B", "C"])):
+        for version in ("0.2.0", "0.2.1"):
             with chdir(repository), self.subTest(version=version), patch.object(driver.sys, "argv", argv), \
                     patch.object(driver.compat, "candidate_identity", return_value={"version": version}), \
                     patch.object(driver, "checkout", return_value=("commit", "tree")), \
@@ -108,10 +132,9 @@ class HostConsumers(unittest.TestCase):
                     patch.object(driver.compat, "unpack_clean") as candidate, \
                     patch.object(driver, "build", side_effect=ValueError) as build, redirect_stderr(io.StringIO()):
                 self.assertEqual(driver.main(), 1)
-                self.assertEqual(published.call_count, int("B" in expected))
-                if published.called:
-                    self.assertEqual(published.call_args.args[0], baseline)
-                    self.assertEqual(published.call_args.args[2], "0.2.0")
+                published.assert_called_once()
+                self.assertEqual(published.call_args.args[0], baseline)
+                self.assertEqual(published.call_args.args[2], "0.2.0")
                 candidate.assert_called_once()
                 build.assert_called_once()
                 self.assertEqual(build.call_args.args[2], "1.89.0")
@@ -173,13 +196,14 @@ class HostConsumers(unittest.TestCase):
         self.assertEqual(errors.getvalue(), "")
 
     def test_consumer_uses_only_its_own_lock_and_minimal_features(self):
-        examples = self.root / "examples"
+        candidate = self.root / "candidate"
+        examples = candidate / "examples"
         (examples / "common").mkdir(parents=True)
         items = ("diagnose_instance.rs", "desktop_events.rs", "owned_service.rs",
                  "common/host_connection.rs", "preview_control.rs")
         for item in items:
-            (examples / item).touch()
-        packages = (("B", "0.2.0"), ("C", "0.2.0"), ("C", "0.3.0"))
+            (examples / item).write_text("candidate", encoding="utf8")
+        packages = (("B", "0.2.0"), ("C", "0.2.0"), ("C", "0.3.0"), ("B", "0.3.0"), ("C", "0.3.1"))
         for index, (label, version) in enumerate(packages, start=1):
             source = self.root / f"archive-{index}"
             (source / "examples/common").mkdir(parents=True)
@@ -209,21 +233,20 @@ class HostConsumers(unittest.TestCase):
                     self.assertIn("--frozen", command)
                 return driver.subprocess.CompletedProcess(command, 0)
 
-            with patch.object(driver, "REPOSITORY", self.root), patch.object(
-                    driver.subprocess, "run", side_effect=cargo):
-                driver.build(project, source, "1.99.1", label=label)
+            with patch.object(driver.subprocess, "run", side_effect=cargo):
+                driver.build(project, source, "1.99.1", examples_from=candidate)
+            self.assertEqual((project / "examples/event_cursor.rs").read_text(encoding="utf8"),
+                             driver.CURSOR_PROBE)
             for item in items:
-                archived = label == "C" or item == "preview_control.rs"
-                self.assertEqual((project / "examples" / item).read_text(encoding="utf8"),
-                                 "archive" if archived else "")
-                if archived:
-                    path = source / "examples" / item
-                    path.unlink()
-                    with self.subTest(label=label, missing=item), patch.object(driver, "REPOSITORY", self.root), \
-                            patch.object(driver.subprocess, "run") as command, self.assertRaises(driver.ContractError):
-                        driver.build(self.root / f"missing-{index}-{path.stem}", source, "1.99.1", label=label)
-                    command.assert_not_called()
-                    path.write_text("archive", encoding="utf8")
+                self.assertEqual((project / "examples" / item).read_text(encoding="utf8"), "candidate")
+                path = examples / item
+                path.unlink()
+                with self.subTest(label=label, missing=item), patch.object(driver.subprocess, "run") as command, \
+                        self.assertRaises(driver.ContractError):
+                    driver.build(self.root / f"missing-{index}-{path.stem}", source, "1.99.1",
+                                 examples_from=candidate)
+                command.assert_not_called()
+                path.write_text("candidate", encoding="utf8")
             manifest = tomllib.loads((project / "Cargo.toml").read_text(encoding="utf8"))
             deps = manifest["dependencies"]
             self.assertEqual(set(deps), {"verysync-sidecar", *dependencies})
@@ -234,6 +257,73 @@ class HostConsumers(unittest.TestCase):
             self.assertEqual(deps["tokio"]["version"], "=" + locked)
             self.assertEqual(set(deps["tokio"]["features"]), {"macros", "rt-multi-thread", "time", "sync"})
             self.assertEqual((source / "Cargo.lock").read_text(encoding="utf8"), original)
+
+    def test_frozen_candidate_inputs_drive_each_sdk(self):
+        repository, external = self.baseline_layout()
+        baseline = external / "0.3.0.crate"
+        published = self.root / "verysync-sidecar-0.3.0"
+        published.mkdir()
+        commit = "a" * 40
+        (published / ".cargo_vcs_info.json").write_text(json.dumps({"git": {"sha1": commit}}), encoding="utf8")
+        (published / "Cargo.toml").write_text(
+            '[package]\nname="verysync-sidecar"\nversion="0.3.0"\n', encoding="utf8")
+        (published / "Cargo.lock").write_text("version = 4\n", encoding="utf8")
+        with tarfile.open(baseline, "w:gz") as archive:
+            for member in published.iterdir():
+                archive.add(member, arcname=f"{published.name}/{member.name}")
+        pin = (commit, driver.sha256(baseline), driver.sha256(published / "Cargo.lock"))
+        candidate = self.root / "candidate"
+        (candidate / "docs/public").mkdir(parents=True)
+        (candidate / "docs/public/control-preview.md").write_text("candidate preview", encoding="utf8")
+        (candidate / "Cargo.lock").touch()
+
+        def build(project, source, toolchain, *, examples_from=None):
+            project.mkdir()
+            if examples_from is None:
+                probe = project / "probe"
+                probe.touch()
+                return probe
+            self.assertEqual(examples_from, candidate)
+            (project / "Cargo.lock").touch()
+            return source.name
+
+        unpack_clean = driver.compat.unpack_clean
+
+        def unpack_archive(archive, destination, identity):
+            if archive == baseline:
+                return unpack_clean(archive, destination, identity)
+            return candidate
+
+        argv = ["hosts", "--candidate", "candidate.crate", "--identity", "id"]
+        rows = [dict(id=case, result="passed") for case in sorted(driver.EXPECTED)]
+        for version, flags, expected in (
+            ("0.3.0", [], {"C": candidate.name}),
+            ("0.3.1", ["--ci-baseline", str(baseline)], {"B": published.name, "C": candidate.name}),
+            ("0.3.1", ["--baseline", str(baseline)], {"B": published.name, "C": candidate.name}),
+        ):
+            identity = dict(version=version, candidate_crate_sha256="d" * 64)
+            with self.subTest(version=version, flags=flags), chdir(repository), \
+                    patch.dict(driver.compat.BASELINES, {"0.3.0": pin}), patch.object(driver.sys, "argv", argv + flags), \
+                    patch.object(driver.compat, "candidate_identity", return_value=identity), \
+                    patch.object(driver, "checkout", return_value=("commit", "tree")), \
+                    patch.object(driver.compat, "unpack_baseline", wraps=driver.compat.unpack_baseline) as unpack, \
+                    patch.object(driver.compat, "unpack_clean", side_effect=unpack_archive), \
+                    patch.object(driver, "build", side_effect=build), patch.object(driver, "managed"), \
+                    patch.object(driver, "matrix", return_value=rows) as matrix, redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(driver.main(), 0)
+                if "B" in expected:
+                    unpack.assert_called_once()
+                    self.assertEqual(unpack.call_args.args[::2], (baseline, "0.3.0"))
+                else:
+                    unpack.assert_not_called()
+                self.assertEqual([(call.args[0].name, call.args[1], call.args[4]) for call in matrix.call_args_list],
+                                 [(label, source, "candidate preview") for label, source in expected.items()])
+                report = json.loads(output.getvalue())
+                self.assertEqual(report["compatibility_line"], "0.3")
+                self.assertEqual(report["pairing_policy"], "+".join(expected))
+                self.assertEqual(report["mode"], "+".join(expected))
+                self.assertEqual(set(report["packages"]), set(expected))
+                self.assertTrue(report["isolated_materials_removed"])
 
     def test_preview_fence_preserves_document_fields(self):
         line = '{"folder": {"id":"<folder-id>","paused":true},"folders":[]}'

@@ -120,7 +120,10 @@ def main():
     for mode in ("local", "hosts"):
         command = modes.add_parser(mode)
         command.add_argument("--toolchain", choices=VERSIONS)
-        command.add_argument("--baseline", type=Path, required=mode == "hosts")
+        archive = command.add_mutually_exclusive_group(required=mode == "hosts")
+        archive.add_argument("--baseline", type=Path)
+        archive.add_argument("--candidate", type=Path)
+        command.add_argument("--identity", type=Path)
     test = modes.add_parser("cargo")
     test.add_argument("--allow-ignored", action="append", default=[])
     test.add_argument("--expect-test", action="append", default=[])
@@ -132,12 +135,19 @@ def main():
     if args.mode == "guards":
         guards()
         return
+    if bool(args.candidate) != bool(args.identity):
+        parser.error("--candidate and --identity must be paired")
     if args.mode == "local":
         local([args.toolchain] if args.toolchain else VERSIONS)
-    if args.baseline is not None:
-        subprocess.run([sys.executable, "-B", "-S", SCRIPTS / "check-host-consumers.py",
-                        "--toolchain", args.toolchain or "1.89.0", "--baseline", args.baseline.absolute()],
-                       cwd=ROOT, check=True)
+    if args.candidate:
+        inputs = ["--candidate", args.candidate.absolute(), "--identity", args.identity.absolute()]
+    elif args.baseline:
+        inputs = ["--baseline", args.baseline.absolute()]
+    else:
+        return
+    subprocess.run([sys.executable, "-B", "-S", SCRIPTS / "check-host-consumers.py",
+                    "--toolchain", args.toolchain or "1.89.0", *inputs],
+                   cwd=ROOT, check=True)
 
 
 if __name__ == "__main__":

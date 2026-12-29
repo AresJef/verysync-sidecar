@@ -178,8 +178,13 @@ or a change in run identity or attempt during verification.
   zero breaks with `--release-type patch`. Check that `check-doc-snippets.py`
   reports the current manifest version and equal, positive expected and
   executed counts.
-
-
+- Check the offline host report from `check-host-consumers.py`. For 0.3.0 run
+  `python3 -B -S .github/scripts/run-fast-checks.py hosts --candidate <C.crate> --identity <package.json>`
+  from the clean checkout without a host baseline. For later 0.3.x patches,
+  pass the same candidate arguments directly to the host driver with
+  `--ci-baseline <external-0.3.0.crate>`. Require the frozen candidate inputs
+  to pass against both SDKs. Verify 47 passes per SDK, no skips and cleanup.
+  Synthetic loopback checks cannot establish official engine effects.
 - Inspect `cargo package --list --locked` and the actual `.crate` archive. Include
   owned source, English documentation, licenses and sanitized metadata only.
   Official program binaries, credentials, state, raw private logs and internal

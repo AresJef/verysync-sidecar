@@ -48,6 +48,28 @@ class FastChecks(unittest.TestCase):
                 else:
                     local.assert_not_called()
 
+    def test_candidate_dispatch_requires_an_exclusive_pair(self):
+        candidate = ["--candidate", "candidate.crate"]
+        identity = ["--identity", "package.json"]
+        baseline = ["--baseline", "published.crate"]
+        for mode in ("hosts", "local"):
+            argv = ["fast", mode]
+            with patch.object(fast.sys, "argv", argv + candidate + identity), \
+                    patch.object(fast, "local"), patch.object(fast.subprocess, "run") as run:
+                fast.main()
+                run.assert_called_once_with(
+                    [fast.sys.executable, "-B", "-S", fast.SCRIPTS / "check-host-consumers.py",
+                     "--toolchain", "1.89.0", "--candidate", Path(candidate[1]).absolute(),
+                     "--identity", Path(identity[1]).absolute()], cwd=fast.ROOT, check=True)
+            for flags in (candidate, identity, baseline + identity, baseline + candidate + identity):
+                with self.subTest(mode=mode, flags=flags), patch.object(fast.sys, "argv", argv + flags), \
+                        patch.object(fast.sys, "stderr", io.StringIO()), patch.object(fast, "local") as local, \
+                        patch.object(fast.subprocess, "run") as run, self.assertRaises(SystemExit) as error:
+                    fast.main()
+                self.assertEqual(error.exception.code, 2)
+                run.assert_not_called()
+                local.assert_not_called()
+
     def test_plain_local_never_dispatches_hosts(self):
         with patch.object(fast.sys, "argv", ["fast", "local"]), patch.object(fast, "guards"), \
                 patch.object(fast.subprocess, "run") as run:

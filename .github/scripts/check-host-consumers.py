@@ -74,23 +74,18 @@ def require_external_baseline(baseline):
         raise ContractError(reason) from error
 
 
-PAIRED_CANDIDATES = {"0.2.0", "0.3.0"}
-
-
-def select_packages(version, baseline, candidate_only=False):
-    if baseline is not None:
-        require_external_baseline(baseline)
+def select_packages(plan, baseline, candidate_only=False):
     if candidate_only:
-        require(version and baseline is None, "editing mode requires only a candidate")
+        require(plan and baseline is None, "editing mode requires only a candidate")
+        require(plan.host_mode == "C" or plan.compatibility_line == "0.2",
+                "patch candidate requires an external baseline")
         return ["C"]
-    if version is None:
-        require(baseline is not None, "missing archive")
-        return ["B"]
-    require(version not in PAIRED_CANDIDATES or baseline is not None, f"{version} requires both archives")
-    if baseline is not None:
-        require(version in PAIRED_CANDIDATES or version in compat.BASELINES, "no matching published baseline pin")
-        return ["B", "C"]
-    return ["C"]
+    if plan and plan.host_mode == "C":
+        require(baseline is None, "candidate-only host mode rejects a host baseline")
+        return ["C"]
+    require(baseline is not None, "missing external baseline archive")
+    require_external_baseline(baseline)
+    return ["B", "C"] if plan else ["B"]
 
 
 def package_pins(root):
@@ -173,11 +168,11 @@ async fn main() -> ExitCode {
 '''
 
 
-def build(project, source, toolchain, *, label):
+def build(project, source, toolchain, *, examples_from=None):
     versions = locked_versions(source)
     version = tomllib.loads((source / "Cargo.toml").read_text(encoding="utf8"))["package"]["version"]
     project.mkdir(mode=0o700)
-    probe = label == "probe"
+    probe = examples_from is None
     if probe:
         name = "managed_host"
         dependencies = f'rmpv = "={versions["rmpv"]}"'
@@ -194,8 +189,7 @@ tokio = {{ version = "={versions["tokio"]}", features = ["macros", "rt-multi-thr
         (examples / "event_cursor.rs").write_text(CURSOR_PROBE, encoding="utf8")
         for path in ("diagnose_instance.rs", "desktop_events.rs", "owned_service.rs",
                      "common/host_connection.rs", "preview_control.rs"):
-            origin = REPOSITORY if label == "B" and path != "preview_control.rs" else source
-            example = origin / "examples" / path
+            example = examples_from / "examples" / path
             require(example.is_file(), "missing consumer example")
             shutil.copyfile(example, examples / path)
     (project / "Cargo.toml").write_text(f'''[workspace]
@@ -420,7 +414,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 class Borrowed:
-    def __init__(self, bins, records, markers):
+    def __init__(self, bins, records, markers, document=None):
+        self.document = document
         self.case = ""
         self.bins = bins
         self.records = records
@@ -621,8 +616,7 @@ class Borrowed:
         self.run("H2-folder", desktop, folder, [], [], 2, "Invalid input.")
         bind = authority()
         self.markers.append(bind)
-        document = (REPOSITORY / "docs/public/control-preview.md").read_text(encoding="utf8")
-        good, bad = preview_inputs(document, {
+        good, bad = preview_inputs(self.document, {
             "endpoint": connection["endpoint"], "api-key": self.key, "device-id": self.identity,
             "folder-id": self.folder, "second-folder-id": self.second, "bind": bind,
             "readback-endpoint": "http://" + bind,
@@ -925,9 +919,9 @@ def sandbox(target):
             shutil.rmtree(scratch)
 
 
-def matrix(root, bins, probe, markers):
+def matrix(root, bins, probe, markers, document):
     records = []
-    borrowed = Borrowed(bins, records, markers)
+    borrowed = Borrowed(bins, records, markers, document)
     borrowed.execute()
     for case in ("H3-arity", "H3-extra", "H3-short", "H3-hex", "H3-mismatch", "H3", "H3-stop-exit", "F5", "F6"):
         with managed(root / case, probe, markers) as fixture:
@@ -942,17 +936,15 @@ def check(args):
         require(args.candidate and args.identity and not (args.baseline or args.smoke or args.candidate_only),
                 "CI baseline requires a candidate pair and no other mode")
     require(bool(args.candidate) == bool(args.identity), "candidate and identity must be paired")
+    baseline = args.ci_baseline or args.baseline
+    identity = compat.candidate_identity(args) if args.candidate and not args.smoke else None
+    plan = compat.comparison_plan(identity["version"]) if identity else None
     if args.smoke:
-        require(not (args.baseline or args.candidate or args.candidate_only), "smoke runs alone")
+        require(not (baseline or args.candidate or args.candidate_only), "smoke runs alone")
         labels = []
     else:
-        identity = compat.candidate_identity(args) if args.candidate else None
-        version = identity["version"] if identity else None
-        if args.ci_baseline is not None and version in PAIRED_CANDIDATES:
-            args.baseline = args.ci_baseline
-        labels = select_packages(version, args.baseline, args.candidate_only)
-        if "B" in labels:
-            baseline_version = compat.comparison_baseline(version) if version else "0.2.0"
+        labels = select_packages(plan, baseline, args.candidate_only)
+    baseline_version = plan.baseline if plan else "0.2.0"
     commit, tree = checkout()
     target = REPOSITORY / "target"
     target.mkdir(exist_ok=True)
@@ -961,7 +953,8 @@ def check(args):
     report = dict(source=commit, tree=tree, platform=sys.platform,
                   scope="Offline synthetic v2.33.2 protocol only. Official engine effects unverified.",
                   mode="smoke" if args.smoke else "editing" if args.candidate_only else "+".join(labels),
-                  packages={})
+                  compatibility_line=plan.compatibility_line if plan else None,
+                  pairing_policy=plan.host_mode if plan else None, packages={})
     with sandbox(target) as scratch:
         markers.append(str(scratch))
         sources = {}
@@ -969,22 +962,25 @@ def check(args):
             package = scratch / label
             package.mkdir(mode=0o700)
             if label == "B":
-                sources[label] = compat.unpack_baseline(args.baseline, package / "archive", baseline_version)
+                sources[label] = compat.unpack_baseline(baseline, package / "archive", baseline_version)
             else:
                 sources[label] = compat.unpack_clean(args.candidate, package / "archive", identity)
-        probe = build(scratch / "probe", REPOSITORY, args.toolchain, label="probe")
+        probe = build(scratch / "probe", REPOSITORY, args.toolchain)
         report["probe_sha256"] = sha256(probe)
         with managed(scratch / "smoke", probe, markers) as fixture:
             fixture.smoke()
         report["smoke"] = dict(commands=["version", "generate", "device-id", "serve"],
                                lock_held=True, lock_released=True, shutdown_posts=1, exit=0)
+        if sources:
+            examples_from = sources.get("C") or sources["B"]
+            document = (examples_from / "docs/public/control-preview.md").read_text(encoding="utf8")
         for label, source in sources.items():
             package = scratch / label
             project = package / "consumer"
-            bins = build(project, source, args.toolchain, label=label)
-            records = matrix(package, bins, probe, markers)
+            bins = build(project, source, args.toolchain, examples_from=examples_from)
+            records = matrix(package, bins, probe, markers, document)
             report["packages"][label] = dict(
-                version=baseline_version if label == "B" else version,
+                version=baseline_version if label == "B" else identity["version"],
                 crate_sha256=compat.BASELINES[baseline_version][1] if label == "B"
                 else identity["candidate_crate_sha256"],
                 source_lock_sha256=sha256(source / "Cargo.lock"),
@@ -1005,7 +1001,7 @@ def check(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--toolchain", choices=("1.89.0", "1.99.1"), default="1.89.0")
-    parser.add_argument("--ci-baseline", type=Path, help="published archive for series transitions")
+    parser.add_argument("--ci-baseline", type=Path, help="external published archive for paired host checks")
     parser.add_argument("--baseline", type=Path, help="external pinned published .crate")
     parser.add_argument("--candidate", type=Path, help="frozen candidate .crate")
     parser.add_argument("--identity", type=Path, help="candidate identity JSON")

@@ -111,15 +111,13 @@ verifiers used by [repository hygiene](../../.github/workflows/repo-hygiene.yml)
   `python3 -B -S .github/scripts/run-fast-checks.py local` for guards and both
   toolchains' offline Quality tests. Use `--toolchain 1.89.0` for an MSRV-only
   iteration. Complete Quality separately, including the networked audit.
-- Run `python3 -B -S .github/scripts/run-fast-checks.py hosts --baseline <external-0.2.0.crate>`
-  with the published archive outside the checkout and its locked dependencies cached.
-  This uses Rust 1.89.0 by default. Add the same `--baseline` to `local` to run it
-  once after the selected toolchains. Plain `local` needs no archive.
-  `check-host-consumers.py` verifies the pin and builds offline. The local baseline
-  command checks B alone. CI pairs the published baseline B with frozen candidate
-  C for `PAIRED_CANDIDATES = {"0.2.0", "0.3.0"}`. For 0.3.0, `--candidate-only`
-  checks only frozen C during editing. B still reuses newer examples and needs
-  a separate fix. Do not claim 0.2.0 consumer parity until B passes independently.
+- For 0.3.0 run `python3 -B -S .github/scripts/run-fast-checks.py hosts --candidate <C.crate> --identity <package.json>`.
+  Cache locked dependencies first. The offline driver defaults to Rust 1.89.0.
+  Use `--baseline <external-0.2.0.crate>` alone for a historical B-only check.
+  Either input form also runs once after the selected `local` toolchains.
+  Plain `local` needs no archive. For 0.3.1 and later 0.3.x patches, run
+  [the paired host check](release-and-packaging.md#source-and-package-boundaries).
+  Do not claim 0.2.0 consumer parity without an independent B pass.
   `host_consumer_probe/managed_host.rs` simulates the managed process on loopback.
   These checks provide no evidence of official engine effects.
 - Optional fixture tests under `.github/scripts/venv_tests/` use a dedicated
