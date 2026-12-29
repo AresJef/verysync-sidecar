@@ -137,8 +137,10 @@ while the remaining lifecycle and platform gates are under development.
 
 Management requests default to a separate 10-second deadline, configurable with
 `management_request_timeout`; the total startup deadline remains independent.
-A `CallerOwned` process writes core output into a pipe. The supervisor drains
-it into private capture and keeps a bounded tail. `ManagedInstance::log_health()`
+On macOS, a `CallerOwned` process writes core output to a separate raw PTY
+so a broken pipe cannot interrupt monitor shutdown. Only stdin uses the
+controlling PTY. Other platforms use a pipe for output. The supervisor
+drains the stream into private capture and keeps a bounded tail. `ManagedInstance::log_health()`
 reports successful tail replacements, failed writes or replacements and the
 latest system failure. The 64 KiB check threshold is independent of disk quota.
 Inspect `ManagedExit::diagnostic` and `diagnostic_error` separately. An inherited

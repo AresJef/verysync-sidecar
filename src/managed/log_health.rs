@@ -5,7 +5,7 @@ use crate::internal::{fs_safe, limits::MAX_PROCESS_DIAGNOSTIC_BYTES as CAPACITY}
 use std::{
     collections::VecDeque,
     fs::File,
-    io::{self, PipeReader, Read, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{mpsc, Arc, Mutex},
     thread,
@@ -200,7 +200,13 @@ impl DiskLog {
 }
 
 pub(super) struct Capture {
-    reader: PipeReader,
+    #[cfg(target_os = "macos")]
+    reader: File,
+    // Darwin discards unread PTY output on last slave close.
+    #[cfg(target_os = "macos")]
+    drain_guard: Option<File>,
+    #[cfg(not(target_os = "macos"))]
+    reader: io::PipeReader,
     tail: Arc<Mutex<Tail>>,
     health: Arc<Mutex<ManagedLogHealth>>,
     updates: mpsc::SyncSender<()>,
@@ -211,13 +217,18 @@ pub(super) struct Capture {
 
 impl Capture {
     pub(super) fn open(state: &Path) -> io::Result<(Self, ProcessIo)> {
+        #[cfg(target_os = "macos")]
+        let (reader, output) = native::output_pty()?;
+        #[cfg(not(target_os = "macos"))]
         let (reader, writer) = io::pipe()?;
         #[cfg(unix)]
         native::nonblocking(&reader)?;
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "macos")))]
         let output = File::from(std::os::fd::OwnedFd::from(writer));
         #[cfg(windows)]
         let output = File::from(std::os::windows::io::OwnedHandle::from(writer));
+        #[cfg(target_os = "macos")]
+        let drain_guard = Some(output.try_clone()?);
         let io = ProcessIo {
             stdin_pipe: false,
             stdout: Some(output.try_clone()?),
@@ -239,6 +250,8 @@ impl Capture {
         Ok((
             Self {
                 reader,
+                #[cfg(target_os = "macos")]
+                drain_guard,
                 tail,
                 health,
                 updates,
@@ -267,7 +280,19 @@ impl Capture {
             let count = available.min(buffer.len());
             &mut buffer[..count]
         };
-        self.reader.read(buffer)
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.reader.read(buffer)
+        }
+
+        // After the last slave closes, a drained PTY can report EIO instead of EOF.
+        #[cfg(target_os = "macos")]
+        match self.reader.read(buffer) {
+            Err(error) if self.drain_guard.is_none() && error.raw_os_error() == Some(libc::EIO) => {
+                Ok(0)
+            }
+            result => result,
+        }
     }
 
     // Return to cancellation and exact-child observation after at most 64 KiB.
@@ -314,6 +339,12 @@ impl Capture {
         let deadline = Instant::now() + Duration::from_millis(100);
         while !self.ended && Instant::now() < deadline {
             if !self.drain() && !self.ended {
+                // Release our slave only after the queued tail is drained.
+                // A surviving inherited writer still prevents definitive EOF.
+                #[cfg(target_os = "macos")]
+                if self.drain_guard.take().is_some() {
+                    continue;
+                }
                 thread::sleep(Duration::from_millis(1));
             }
         }
@@ -361,8 +392,27 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
-    fn pipe_tail_retains_crash_line_and_counts_the_whole_stream() -> io::Result<()> {
+    fn closed_output_preserves_binary_tail_even_when_disk_updates_fail() -> io::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = native::private_test_directory(fixture.path());
+        let (capture, mut io) = Capture::open(&root)?;
+        let health = capture.health();
+        std::fs::remove_file(root.join(LOG_NAME))?;
+        let bytes: Vec<u8> = (0..=255).chain(*b"\n\r\n").collect();
+        io.stdout.take().unwrap().write_all(&bytes[..256])?;
+        io.stderr.take().unwrap().write_all(&bytes[256..])?;
+        assert_eq!(capture.finish(), bytes);
+        let health = *health.lock().unwrap();
+        assert_eq!(health.original_len, Some(bytes.len() as u64));
+        assert!(health.failed_truncations > 0);
+        assert_eq!(health.last_failure.unwrap().kind, io::ErrorKind::NotFound);
+        Ok(())
+    }
+
+    #[test]
+    fn capture_tail_retains_crash_line_and_counts_the_whole_stream() -> io::Result<()> {
         let fixture = tempfile::tempdir()?;
         let root = native::private_test_directory(fixture.path());
         let (mut capture, mut io) = Capture::open(&root)?;
@@ -386,6 +436,7 @@ mod tests {
         assert_eq!(std::fs::read(root.join(LOG_NAME))?, bytes);
         let health = *health.lock().unwrap();
         assert!(health.successful_truncations > 0 && health.truncated);
+        assert_eq!(health.failed_truncations, 0);
         assert_eq!(health.original_len, Some(CHECK_THRESHOLD * 3 + 11));
         assert_eq!(health.original_len, Some(health.observed_bytes));
         Ok(())

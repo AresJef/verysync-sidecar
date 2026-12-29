@@ -60,6 +60,31 @@ fn private_pty() -> io::Result<(File, File)> {
     Ok((master, slave))
 }
 
+// A broken output pipe can kill the macOS monitor with SIGPIPE before it
+// stops its worker on hangup. Only stdin owns the controlling terminal.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub(in crate::managed) fn output_pty() -> io::Result<(File, File)> {
+    use std::os::fd::AsRawFd;
+
+    let (master, slave) = private_pty()?;
+    let fd = slave.as_raw_fd();
+    let mut settings = std::mem::MaybeUninit::uninit();
+    // SAFETY: The slave stays open and tcgetattr initializes the supplied
+    // termios on success. Only then do we modify and apply that local copy.
+    unsafe {
+        if libc::tcgetattr(fd, settings.as_mut_ptr()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut settings = settings.assume_init();
+        libc::cfmakeraw(&mut settings);
+        if libc::tcsetattr(fd, libc::TCSANOW, &settings) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok((master, slave))
+}
+
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 #[allow(unsafe_code)]
 fn descriptor_flags(file: &File) -> libc::c_int {
@@ -70,6 +95,34 @@ fn descriptor_flags(file: &File) -> libc::c_int {
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod pty_tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[allow(unsafe_code)]
+    fn output_has_no_foreground_group_or_echo() -> io::Result<()> {
+        use std::io::{IsTerminal, Read, Write};
+        use std::os::fd::AsRawFd;
+
+        let (mut master, mut slave) = output_pty()?;
+        assert!(slave.is_terminal());
+        // SAFETY: Query only the live slave, without changing its session.
+        let group = unsafe { libc::tcgetpgrp(slave.as_raw_fd()) };
+        assert_eq!(group, -1);
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ENOTTY)
+        );
+        nonblocking(&master)?;
+        master.write_all(b"probe\n")?;
+        let mut input = [0; 6];
+        slave.read_exact(&mut input)?;
+        assert_eq!(&input, b"probe\n");
+        assert_eq!(
+            master.read(&mut input).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        Ok(())
+    }
 
     #[test]
     fn private_pty_descriptors_are_close_on_exec() -> io::Result<()> {
@@ -908,8 +961,7 @@ pub(in crate::managed) fn link_download(
 }
 
 #[allow(unsafe_code)]
-pub(in crate::managed) fn nonblocking(reader: &std::io::PipeReader) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
+pub(in crate::managed) fn nonblocking(reader: &impl std::os::fd::AsRawFd) -> io::Result<()> {
     let mut enabled: libc::c_int = 1;
     // SAFETY: Only the private read end changes mode. The descriptor and the
     // native integer required by FIONBIO remain live throughout the call.
