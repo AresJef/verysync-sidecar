@@ -576,9 +576,9 @@ The revised independent-peer fixture retains the four 8 MiB payloads and
 checks to all three owned cores. Its current cross-platform results remain
 required; the earlier single-peer successes and failures retain their own scope.
 
-A paused folder can report an empty runtime state. The SDK preserves it as
-`FolderState::Unknown(String::new())`. Check the configuration's `paused` flag
-and event history separately.
+When a paused folder reports an empty runtime state, `FolderState::Unknown`
+holds an empty `String`. Check the configuration's `paused` flag and event
+history separately.
 
 ## Sleep prevention during native synchronization
 
