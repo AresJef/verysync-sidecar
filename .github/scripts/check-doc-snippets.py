@@ -151,6 +151,7 @@ OLD_VERSION = r"\bv?0\.2(?:\.(?:\d+|x))?(?!\w|\.\w)"
 CONSUMER_PREFIX = re.compile(
     r"(?<!\w)(?:compatible with|compatibility (?:with|for)|supports?|works with|runs on|"
     r"use|install|add|select|choose|pin|target|depends? on|start with|upgrade to|stick with|"
+    r"compatible|reproduce|lock|cargo\.lock (?:for|to)|"
     r"requires?|prerequisites?|minimum|current|latest|recommended|verysync-sidecar =|--precise):?"
     r"(?: (?:the|published|crate|package|sdk|release|version|series|verysync-sidecar|is|to|of))*"
     r"\s*[:=@^~]?\s*$"
@@ -161,21 +162,60 @@ CONSUMER_SUFFIX = re.compile(
 )
 
 
+SDK_DOWNLOAD = re.compile(
+    r"https://(?:crates\.io/api/v1/crates/verysync-sidecar/([^/]+)/download|"
+    r"static\.crates\.io/crates/verysync-sidecar/verysync-sidecar-([^/]+)\.crate)"
+)
+COMPATIBILITY_PROMISE = re.compile(
+    r"^ (?:series |patches |updates )?(?:will )?(?:maintain|preserve|guarantee|retain)s? "
+    r"(?:(?:semver|backward|api) )?compatibility\b"
+)
+EXAMPLE_SOURCE = re.compile(
+    r"\b(?:vss_source|examples?|sample code|source files|copy|download|unpack)\b"
+)
+BASELINE = re.compile(
+    r"^ (?:archive |release |package |crate )?(?:as|for) (?:the |a |an )?"
+    r"(?:(?:migration|historical|compatibility|external) )?baseline\b"
+)
+
+
+def consumer_link(match):
+    # An old SDK download overrides even a current archive label.
+    label, target = match.groups()
+    download = SDK_DOWNLOAD.fullmatch(target.partition("?")[0].partition("#")[0])
+    if download and re.fullmatch(OLD_VERSION, download[1] or download[2]):
+        return f"{download[1] or download[2]} archive"
+    return label
+
+
+def stale_consumer_version(before, after):
+    if re.search(r"\b(?:not|never|cannot|no longer) (?:[\w-]+ ){0,5}$", before):
+        return False
+    if after.startswith((" to 0.3", " migration")) or BASELINE.match(after):
+        return False
+    package = re.search(r"(?:-p |--package[ =])([\w-]+) --precise $", before)
+    if package and package[1] != "verysync-sidecar":
+        return False
+    if CONSUMER_PREFIX.search(before) or CONSUMER_SUFFIX.match(after):
+        return True
+    if re.search(r"\b(?:verify|check|confirm) (?:version )?$", before) and "cargo.lock" in after:
+        return True
+    if COMPATIBILITY_PROMISE.match(after):
+        return True
+    if re.match(r"^ (?:archive|crate|package|source)\b", after) and EXAMPLE_SOURCE.search(before + " " + after):
+        return True
+    if before.strip() in {"", "for", "on", "with"}:
+        return bool(re.match(r"[:,] (?:use|install|add|pin|choose|start|run)\b", after))
+    return False
+
+
 def check_consumer_versions(path, text):
-    # Keep soft wraps within sentences and dots within versions. Link targets
-    # may name old guides even when their visible text describes the current SDK.
+    # Keep soft wraps within sentences and dots within versions.
     for sentence in re.finditer(r"[^\s.!?].*?(?=[.!?](?:\s|$)|\n\s*\n|$)", text, re.S):
-        prose = re.sub(r"\]\([^)]*\)", "]", sentence[0])
-        prose = " ".join(re.sub(r"[`*\"'\[\]]", "", prose).lower().split())
+        prose = re.sub(r"\[([^\]]*)\]\(([^)]*)\)", consumer_link, sentence[0].lower())
+        prose = " ".join(re.sub(r"[`*\"'\[\]]", "", prose).split())
         for version in re.finditer(OLD_VERSION, prose):
-            before, after = prose[:version.start()], prose[version.end():]
-            if re.search(r"\b(?:not|never|no longer) (?:[\w-]+ ){0,5}$", before):
-                continue
-            if after.startswith((" to 0.3", " migration")):
-                continue
-            version_first = before.strip() in {"", "for", "on", "with"} and re.match(
-                r"[:,] (?:use|install|add|pin|choose|start|run)\b", after)
-            if version_first or CONSUMER_PREFIX.search(before) or CONSUMER_SUFFIX.match(after):
+            if stale_consumer_version(prose[:version.start()], prose[version.end():]):
                 line = text.count("\n", 0, sentence.start()) + 1
                 raise ValueError(f"{path}:{line} outdated consumer guidance")
 

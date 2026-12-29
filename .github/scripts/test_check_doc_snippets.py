@@ -200,6 +200,61 @@ class GuideTests(unittest.TestCase):
             with self.subTest(valid=valid):
                 CHECK["check_guide"](path, valid)
 
+    def test_consumer_guide_version_rollbacks(self):
+        public = CHECK["ROOT"] / "docs/public"
+        readme = CHECK["ROOT"] / "README.md"
+        started = public / "getting-started.md"
+        first = public / "first-success.md"
+        host = public / "host-integration.md"
+        archive = "[0.3.0 archive](https://crates.io/api/v1/crates/verysync-sidecar/0.3.0/download)"
+        cases = [
+            (first, archive, archive.replace("0.3.0", "0.2.0")),
+            (first, "[0.3.0 archive]", "[0.2.0 archive]"),
+            (first, "/0.3.0/download", "/0.2.0/download"),
+            (first, "verify 0.3.0", "verify 0.2.0"),
+            (started, "from the 0.3.0 archive", "from the 0.2.0 archive"),
+        ]
+        for path in (readme, started, first, host):
+            cases.append((path, "compatible 0.3.x", "compatible 0.2.x"))
+        for path in (readme, started, host):
+            cases.append((path, "reproduce 0.3.0", "reproduce 0.2.0"))
+        for path in (readme, public / "api-compatibility.md"):
+            for verb in ("maintain", "will maintain"):
+                cases.append((path, "within 0.3.x maintain", f"within 0.2.x {verb}"))
+        for path, current, stale in cases:
+            with self.subTest(guide=path.name, stale=stale):
+                guide = path.read_text(encoding="utf-8")
+                self.assertEqual(guide.count(current), 1)
+                with self.assertRaisesRegex(ValueError, "outdated consumer guidance"):
+                    CHECK["check_guide"](path, guide.replace(current, stale, 1))
+
+    def test_consumer_context_distinguishes_baselines_and_dependencies(self):
+        path = CHECK["ROOT"] / "docs/public/events.md"
+        guide = path.read_text(encoding="utf-8") + "\n\n"
+        link = "[archive](https://static.crates.io/crates/verysync-sidecar/verysync-sidecar-0.2.0.crate)"
+        for valid in (
+            "Run cargo update -p libc --precise 0.2.186.",
+            "Run cargo update --package other-sdk --precise 0.2.1.",
+            "Use the published 0.2.0 archive as the migration baseline.",
+            f"Use the {link} as a historical baseline.",
+            "Updates within 0.2.x will not maintain SemVer compatibility.",
+            "Cargo cannot select a compatible 0.2.x release.",
+            "Do not copy examples from the 0.2.0 archive.",
+            "Check libc 0.2.186 in Cargo.lock.",
+        ):
+            with self.subTest(valid=valid):
+                CHECK["check_guide"](path, guide + valid)
+        for stale in (
+            "Use the published 0.2.0 archive for new projects.",
+            f"Copy examples from the {link}.",
+            "Cargo resolves a compatible\n0.2.x release.",
+            "Patches in 0.2.x will preserve SemVer compatibility.",
+            "Check Cargo.lock for version 0.2.0.",
+            "Lock verysync-sidecar to 0.2.0.",
+        ):
+            with self.subTest(stale=stale), self.assertRaisesRegex(ValueError, "outdated consumer"):
+                CHECK["check_guide"](path, guide + stale)
+
     def test_repository_guides_without_rewrites(self):
         root = CHECK["ROOT"]
         for path in [root / "README.md", *sorted((root / "docs/public").glob("*.md"))]:
