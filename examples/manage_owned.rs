@@ -1,4 +1,6 @@
-//! Explicit owned startup or read-only private-state reconnection; no discovery.
+//! Choose an owned run or reconnect to persistent state using the same program,
+//! state directory and management address. Inspect the reported shutdown outcome.
+//! A borrowed shutdown acknowledgement alone cannot confirm process exit.
 #[path = "common/owned_shutdown.rs"]
 mod owned_shutdown;
 

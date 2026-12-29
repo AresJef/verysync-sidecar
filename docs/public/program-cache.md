@@ -8,24 +8,59 @@ private cache marker. A nonempty unmarked caller directory is refused without
 adoption or cleanup of its contents. Concurrent initializers create the same
 marker atomically rather than relying on a guessed startup delay.
 
-```rust,no_run
-# #[cfg(feature = "download")]
-# async fn resolve(root: std::path::PathBuf) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::{releases::BuildVariant, managed::CachePolicy, ProgramCache, OfficialProgram,
-    PinnedVersion, releases::ProgramArchitecture, releases::ProgramOs, ProgramTarget};
+In a new binary project, use these dependencies in `Cargo.toml`.
 
-let asset = OfficialProgram::select(&PinnedVersion::new("v2.33.2")?,
-    ProgramTarget::new(ProgramOs::Linux, ProgramArchitecture::Amd64,
-        BuildVariant::Standard))?;
-let cache = ProgramCache::new(verysync_sidecar::LocalAbsolutePath::new(root)?)?;
-let ready = cache.resolve(asset.clone(), CachePolicy::DownloadMissing).await?;
-let program = ready.program().clone();
-// A separate explicit ManagedInstance::start can use this pinned LocalProgram.
-let offline = cache.resolve(asset, CachePolicy::Offline).await?;
-assert_eq!(offline.program().path(), program.path());
-# Ok(())
-# }
+```toml
+[dependencies]
+verysync-sidecar = { version = "0.3.0", features = ["download"] }
+tokio = { version = "1.54", features = ["macros", "rt"] }
 ```
+
+Set `PRIVATE_PATH` to a private absolute path under an existing parent.
+Copy this into `src/main.rs`. Pass the absolute root as the only argument.
+For a compatible 0.3.x first run use `cargo run -- "$PRIVATE_PATH"`.
+To reproduce 0.3.0, generate a lockfile, run
+`cargo update -p verysync-sidecar --precise 0.3.0`, then use
+`cargo run --locked -- "$PRIVATE_PATH"`. Both runs can download the Linux
+AMD64 standard build. Neither starts it.
+
+```rust,no_run
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let root = std::path::PathBuf::from(
+        std::env::args_os()
+            .nth(1)
+            .ok_or("Supply an absolute path")?,
+    );
+    use verysync_sidecar::{
+        managed::CachePolicy, releases::BuildVariant, releases::ProgramArchitecture,
+        releases::ProgramOs, OfficialProgram, PinnedVersion, ProgramCache, ProgramTarget,
+    };
+
+    let asset = OfficialProgram::select(
+        &PinnedVersion::new("v2.33.2")?,
+        ProgramTarget::new(
+            ProgramOs::Linux,
+            ProgramArchitecture::Amd64,
+            BuildVariant::Standard,
+        ),
+    )?;
+    let cache = ProgramCache::new(verysync_sidecar::LocalAbsolutePath::new(root)?)?;
+    let ready = cache
+        .resolve(asset.clone(), CachePolicy::DownloadMissing)
+        .await?;
+    let program = ready.program().clone();
+    // A separate explicit ManagedInstance::start can use this pinned LocalProgram.
+    let offline = cache.resolve(asset, CachePolicy::Offline).await?;
+    println!(
+        "Same offline path: {}",
+        offline.program().path() == program.path()
+    );
+    Ok(())
+}
+```
+
+With an unchanged cache, expect `Same offline path: true`. The second lookup cannot download a missing entry.
 
 `Offline` never downloads or initializes a missing cache. A valid hit is read
 again and checked against its exact version, target, archive identity, recorded
@@ -76,7 +111,7 @@ program and verifies the actual fixed runtime version and instance identity.
 
 The cache never runs an engine, installs a service, changes global logging or
 signals, or touches a caller-provided local executable. Local paths remain
-independently available through `LocalProgram`. The `cache_program` example
+independently available through `LocalProgram`. From the SDK source root, the `cache_program` example
 demonstrates an explicit fixed-target cache request:
 
 ```sh

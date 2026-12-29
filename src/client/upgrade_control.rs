@@ -387,8 +387,8 @@ impl crate::managed::UpgradesClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the upgrade attempt cannot be prepared or identified. Inspect the
-    /// returned receipt and inner result for dispatch and response failures.
+    /// If attempt setup fails, no receipt is available. A failed provider read
+    /// stays in the returned attempt alongside its receipt.
     pub async fn query_provider_once(
         self,
         timeout: crate::NonZeroTimeout,
@@ -412,8 +412,7 @@ impl crate::managed::UpgradesClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the upgrade attempt cannot be prepared or identified. Inspect the
-    /// returned receipt and inner result for dispatch and response failures.
+    /// If the SDK cannot start recording the provider request, no receipt is returned.
     /// Distinguish preflight failures and explicit refusals in the inner result from
     /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after possible submission.
     pub async fn request_provider_upgrade(
@@ -438,8 +437,7 @@ impl crate::managed::UpgradesClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the upgrade attempt cannot be prepared or identified. Inspect the
-    /// returned receipt and inner result for dispatch and response failures.
+    /// If the SDK cannot start recording the archive upload, no receipt is returned.
     /// Distinguish preflight failures and explicit refusals in the inner result from
     /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after possible submission.
     pub async fn upload_archive(

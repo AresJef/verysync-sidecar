@@ -1,4 +1,7 @@
-//! Connect only to an explicitly supplied dedicated instance; never discover one.
+//! Read a running instance through an explicit management URL or Unix socket.
+//! Supply the key privately through VERYSYNC_EXAMPLE_API_KEY. Pass the expected
+//! device ID to check identity. Output includes uptime when reported and optional
+//! folder activity. The process stays under its existing owner’s control.
 
 use std::path::PathBuf;
 use verysync_sidecar::{ApiKey, Client, ConnectOptions, DeviceId, FolderId, ManagementEndpoint};

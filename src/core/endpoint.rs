@@ -136,7 +136,7 @@ impl NonZeroPort {
         })?;
         Ok(Self(port))
     }
-    /// Return the validated value.
+    /// Return the numeric port in the range 1 through 65535.
     pub fn get(self) -> u16 {
         self.0
     }

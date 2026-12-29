@@ -1,4 +1,15 @@
-//! Fixed official artifact identities, distinct from controller/runtime support.
+//! Select a fixed program archive for the machine that will run it.
+//!
+//! Parse a [`PinnedVersion`] and choose the OS, architecture and build with
+//! [`ProgramTarget`]. Use [`OfficialProgram::select`] to look up that exact
+//! combination or [`official_programs`] to list the catalog offline.
+//! A valid version string alone does not guarantee a catalog entry.
+//!
+//! Keep the archive digest separate from the extracted executable digest.
+//! Selection neither downloads the archive nor certifies runtime compatibility.
+//!
+//! See [program sources](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/program-sources.md) for an offline example.
+//! For an explicit download, follow [program preparation](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/program-preparation.md).
 use crate::{Error, Result, BASELINE_ENGINE_VERSION};
 use serde::Deserialize;
 use url::Url;

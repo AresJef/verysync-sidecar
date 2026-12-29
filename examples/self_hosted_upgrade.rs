@@ -1,6 +1,7 @@
-//! Upgrade an isolated, host-owned installation from a trusted local archive.
-//! Supply a dedicated loopback port, private state and a small host sentinel.
-//! Keep the backup outside the state tree. Never reuse a running service.
+//! Run without arguments for a synthetic plan that leaves files unchanged.
+//! For an actual upgrade, supply a dedicated installation, trusted archive and
+//! executable pins, a private backup outside state and a sentinel to check after
+//! restart. Never point this example at a running service.
 use sha2::{Digest, Sha256};
 use std::{
     ffi::OsStr,

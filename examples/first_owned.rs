@@ -1,4 +1,6 @@
-//! Start one private VerySync instance and verify its normal exit.
+//! Start a verified local program with private state and a loopback URL.
+//! Read the exit report before reusing the directory. Success confirms normal
+//! exit and state release and leaves the private state on disk.
 
 use std::{path::PathBuf, process::ExitCode, time::Duration};
 use verysync_sidecar::{

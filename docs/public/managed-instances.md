@@ -1,28 +1,18 @@
-# Managed instances
+# Start and stop a dedicated VerySync instance
 
-See [the owned service example](host-integration.md#h3-owned-service) for startup, recovery and shutdown.
+| Who controls the process? | Start here |
+| --- | --- |
+| Another application or operator | Use `Client::connect`. Dropping the client leaves the process running. |
+| Your application for its own lifetime | Start a `ManagedInstance` and [confirm exit](#explicit-shutdown-and-termination) before reusing state. |
+| Your service across controller runs | Choose [explicit persistence](#explicit-persistence-and-reconnection) and keep an external monitor. |
 
-Use `ManagedInstance` when your application should start and stop a dedicated
-VerySync program. Choose a private state directory and matching official binary.
-A normal shutdown confirms the owned program has exited. Inspect the state and
-files before explicitly clearing anything. Use `Client::connect` when another
-application or operator controls the running instance.
-
-Fresh library-owned instances also select an independent loopback auxiliary
-tunnel address. This avoids using the upstream shared loopback port alongside
-another local instance. Existing marked instances retain their configured
-auxiliary address when restarted. These local address choices do not constitute
-an OS-wide network isolation policy; explicit network scenarios have separate
-configuration and validation requirements.
-
-`ManagedInstance` owns a selected local official **v2.33.2** program and a
-dedicated persistent state directory. `Client` remains borrowed management
-access: cloning or dropping a Client does not acquire or release process
-ownership. Construction and compilation never download or start VerySync.
+For the default lifetime, pass a verified local v2.33.2 executable, private
+state and a bind target to the function below. Keep the returned owner.
+See the [service example](host-integration.md#h3-owned-service) for recovery.
 
 ```rust
 use std::path::PathBuf;
-use verysync_sidecar::{LocalProgram, ManagedInstance, ManagedOptions, managed::ManagedBindTarget};
+use verysync_sidecar::{managed::ManagedBindTarget, LocalProgram, ManagedInstance, ManagedOptions};
 
 async fn open_dedicated(
     executable: PathBuf,
@@ -31,10 +21,21 @@ async fn open_dedicated(
 ) -> verysync_sidecar::Result<ManagedInstance> {
     let program = LocalProgram::new(verysync_sidecar::LocalAbsolutePath::new(executable)?);
     // Use program.expected_sha256(digest) when a trusted executable digest is available.
-    let options = ManagedOptions::new(program, verysync_sidecar::LocalAbsolutePath::new(new_or_owned_state)?, explicit_address)?;
-    ManagedInstance::start(options).await.map_err(verysync_sidecar::Error::from)
+    let options = ManagedOptions::new(
+        program,
+        verysync_sidecar::LocalAbsolutePath::new(new_or_owned_state)?,
+        explicit_address,
+    )?;
+    ManagedInstance::start(options)
+        .await
+        .map_err(verysync_sidecar::Error::from)
 }
 ```
+
+## Choose paths and a management address
+
+Fresh instances use a separate loopback tunnel address. Existing marked state
+keeps its auxiliary address. Configure network isolation separately.
 
 The caller supplies a Tokio runtime with I/O/timers, an absolute executable path,
 an absolute state path whose parent already exists, and an explicit endpoint.
@@ -224,11 +225,13 @@ the SDK does not promise independence from them. See the official
 [Windows nested Job rules](https://learn.microsoft.com/en-us/windows/win32/procthread/nested-jobs).
 
 ```rust
-use verysync_sidecar::{ManagedInstance, managed::ManagedLifetime, ManagedOptions, Result};
+use verysync_sidecar::{managed::ManagedLifetime, ManagedInstance, ManagedOptions, Result};
 
 async fn explicitly_persistent(settings: ManagedOptions) -> Result<()> {
     let settings = settings.lifetime(ManagedLifetime::Persistent);
-    let instance = ManagedInstance::start(settings.clone()).await.map_err(verysync_sidecar::Error::from)?;
+    let instance = ManagedInstance::start(settings.clone())
+        .await
+        .map_err(verysync_sidecar::Error::from)?;
     drop(instance); // The explicitly persistent core keeps running.
     let client = settings.connect_existing().await?;
     let _status = client.system_status().await?;
@@ -281,11 +284,12 @@ A borrowed client cannot observe OS-tree exit by itself. For an externally
 monitored instance, compare authenticated identity/start-time observations
 separately; successful command acknowledgement alone is insufficient.
 
-```no_run
-# async fn request(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
-client.admin().request_restart().await?;
-// Observe the caller's external monitor or owned lifecycle explicitly.
-# Ok(()) }
+```rust,no_run
+async fn request(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
+    client.admin().request_restart().await?;
+    // Observe the caller's external monitor or owned lifecycle explicitly.
+    Ok(())
+}
 ```
 
 The compiled `manage_owned` example accepts:
@@ -351,7 +355,12 @@ returned without a second request.
 use verysync_sidecar::{managed::ManagedExit, ManagedInstance};
 
 async fn close_dedicated(instance: &mut ManagedInstance) -> verysync_sidecar::Result<ManagedExit> {
-    instance.shutdown(verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(10)?)).await.and_then(|report| report.original)
+    instance
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::from_secs(10)?,
+        ))
+        .await
+        .and_then(|report| report.original)
 }
 ```
 
@@ -394,13 +403,22 @@ and any expected SHA-256 before execution.
 ```rust
 use verysync_sidecar::ManagedInstance;
 
-async fn restart_dedicated(instance: &mut ManagedInstance) -> Result<(), Box<dyn std::error::Error>> {
-    let report = instance.restart(None, verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(30)?)).await?;
+async fn restart_dedicated(
+    instance: &mut ManagedInstance,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let report = instance
+        .restart(
+            None,
+            verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(
+                30,
+            )?),
+        )
+        .await?;
     if report.transition.is_none() {
         return Err(report.to_string().into());
     }
-    let fresh = instance.client().system_status().await?;
-    println!("Restarted device: {}", fresh.device_id.as_str());
+    let _fresh = instance.client().system_status().await?;
+    println!("Restarted and read system status.");
     Ok(())
 }
 ```

@@ -15,11 +15,13 @@ pub enum PathStyle {
 
 /// A native local path or an explicitly described remote target path.
 ///
-/// This value performs no filesystem access, canonicalization, separator
-/// substitution, or relative-path expansion. In particular, `..` is preserved:
-/// resolving it lexically could change the meaning of a path with symlinks.
-/// Whether an operation permits a relative path is part of that operation's
-/// contract. A remote path is never passed through the caller's `Path` rules.
+/// Use [`Self::local`] with a [`LocalAbsolutePath`]. It rejects dot components
+/// (`.` and `..`) and NUL before construction. Conversion to protocol text can
+/// still fail if the native path cannot be represented as UTF-8.
+///
+/// Use [`Self::remote`] with the target’s [`PathStyle`]. It preserves separators
+/// and `..` without applying local filesystem rules. Check whether the selected
+/// operation accepts a relative path. Neither constructor resolves symlinks.
 #[derive(Clone, Eq, PartialEq)]
 pub struct TargetPath(PathValue);
 crate::internal::redact::private_debug!(TargetPath);

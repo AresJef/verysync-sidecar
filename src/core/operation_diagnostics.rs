@@ -279,7 +279,8 @@ impl OperationDiagnostics {
         Self::default()
     }
 
-    /// Read the currently retained state without performing I/O.
+    /// Read the retained events without I/O. Before a call claims the capture,
+    /// the snapshot has no operation ID. Later snapshots keep the same ID.
     pub fn snapshot(&self) -> OperationDiagnosticSnapshot {
         let state = self.lock();
         OperationDiagnosticSnapshot {

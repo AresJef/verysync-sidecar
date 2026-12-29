@@ -1,4 +1,6 @@
-//! Private host input and fixed diagnostics.
+//! Share private input parsing and fixed status messages across the host examples.
+//! Borrowed hosts read one JSON line and check the expected device. Keep the input
+//! out of logs. The service uses the loopback and stop helpers independently.
 use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use std::future::Future;

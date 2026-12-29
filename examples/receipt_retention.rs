@@ -1,4 +1,6 @@
-//! Application-owned receipt retention. This tool never connects to an engine.
+//! Preview expired terminal receipts in an application-owned private directory.
+//! Supply a Unix-seconds cutoff and review eligible IDs before applying deletion
+//! to one ID. This example works entirely offline.
 
 use serde::{Deserialize, Serialize};
 use std::fs::TryLockError;

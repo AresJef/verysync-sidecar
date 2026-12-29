@@ -1,4 +1,6 @@
-//! Inspect one control operation on an explicitly selected device.
+//! Check prerequisites for one operation using private JSON on stdin.
+//! Inspect the reported evidence before choosing a write. With `--read`, a
+//! provider check can contact the configured feed. No upgrade is submitted.
 
 use serde::Deserialize;
 use std::io::Read;

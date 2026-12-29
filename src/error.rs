@@ -24,303 +24,303 @@ use crate::{
     OperationDiagnosticCause, OperationDispatch, OperationReply, PayloadState, SafeTextPreview,
 };
 use std::io;
-/// Classification of the error category.
+/// Choose a recovery path before inspecting private evidence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ErrorCategory {
-    /// Input.
+    /// Correct the supplied argument or combination of fields.
     Input,
-    /// Limit.
+    /// Reduce the resource named by the error or review its configured ceiling.
     Limit,
-    /// Security.
+    /// A trust, integrity or ownership check refused the operation.
     Security,
-    /// Authentication.
+    /// Check the credential and its access to this endpoint.
     Authentication,
-    /// License.
+    /// Verify entitlement for this operation on the selected instance.
     License,
-    /// Conflict.
+    /// Refresh the resource before proposing another change.
     Conflict,
-    /// Not found.
+    /// Check the identifier against the current inventory.
     NotFound,
-    /// Precondition.
+    /// Establish the required state before continuing.
     Precondition,
-    /// Compatibility.
+    /// Check engine version, target platform and enabled features.
     Compatibility,
-    /// Transport.
+    /// Inspect connection and reply evidence before considering a read retry.
     Transport,
-    /// Timeout.
+    /// The operation ran out of time. Check submission separately.
     Timeout,
-    /// Cancelled.
+    /// The caller stopped waiting. Work may continue on the device.
     Cancelled,
-    /// Outcome unknown.
+    /// A write may have taken effect. Reconcile it with a fresh read.
     OutcomeUnknown,
-    /// Local system.
+    /// Inspect local runtime, process and filesystem diagnostics.
     LocalSystem,
-    /// Callback.
+    /// Check the host persistence hook and its last durable record.
     Callback,
 }
-/// Classification of the error stage.
+/// Locate the phase that failed independently of whether a request was sent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ErrorStage {
-    /// Validate.
+    /// Checking supplied values and combinations.
     Validate,
-    /// Preflight.
+    /// Checking target state or prerequisites for the requested operation.
     Preflight,
-    /// Dispatch.
+    /// Handing work to the transport or local execution mechanism.
     Dispatch,
-    /// Receive.
+    /// Reading a reply or its body.
     Receive,
-    /// Verify.
+    /// Comparing observed results with the requested identity or effect.
     Verify,
-    /// Persist.
+    /// Saving state, a receipt or another durable record.
     Persist,
-    /// Cleanup.
+    /// Releasing resources or removing temporary state.
     Cleanup,
-    /// Observe.
+    /// Watching for a transition or collecting evidence of progress.
     Observe,
 }
-/// Classification of the input issue.
+/// How to correct the argument identified by the error location.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum InputIssue {
-    /// Missing.
+    /// Supply the required value.
     Missing,
-    /// Format.
+    /// Use the syntax accepted by this entry point.
     Format,
-    /// Out of range.
+    /// Choose a value within the documented bounds.
     OutOfRange,
-    /// Forbidden.
+    /// Remove a disallowed value or component.
     Forbidden,
-    /// Incompatible.
+    /// Change one of the mutually incompatible choices.
     Incompatible,
-    /// Overflow.
+    /// Use a value that fits the destination representation.
     Overflow,
-    /// Encoding.
+    /// Choose data that the target encoding can represent losslessly.
     Encoding,
 }
-/// Classification of the limit resource.
+/// Unit and resource to compare with the reported limit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum LimitResource {
-    /// Response header bytes.
+    /// Bytes occupied by response headers.
     ResponseHeaderBytes,
-    /// Response header count.
+    /// Number of response header fields.
     ResponseHeaderCount,
-    /// Response body bytes.
+    /// Bytes buffered from a response body.
     ResponseBodyBytes,
-    /// Transfer bytes.
+    /// Bytes allowed for the file transfer.
     TransferBytes,
-    /// Event bytes.
+    /// Bytes allowed for event data.
     EventBytes,
-    /// Process output bytes.
+    /// Bytes captured from a child program.
     ProcessOutputBytes,
-    /// Archive bytes.
+    /// Bytes allowed for the program archive.
     ArchiveBytes,
-    /// Archive entries.
+    /// Number of members inspected in the archive.
     ArchiveEntries,
-    /// Program bytes.
+    /// Bytes allowed for the executable.
     ProgramBytes,
-    /// Message pack depth.
+    /// Maximum nesting level while reading MessagePack.
     MessagePackDepth,
-    /// Message pack elements.
+    /// Number of values allowed while reading MessagePack.
     MessagePackElements,
-    /// State bytes.
+    /// Bytes allowed for private state data.
     StateBytes,
-    /// Cache bytes.
+    /// Bytes allowed for cached content.
     CacheBytes,
-    /// Staging bytes.
+    /// Bytes allowed for temporary staging data.
     StagingBytes,
-    /// Inventory entries.
+    /// Number of entries inspected during inventory.
     InventoryEntries,
-    /// Worker concurrency.
+    /// Number of concurrent workers admitted.
     WorkerConcurrency,
-    /// Path bytes.
+    /// Encoded bytes allowed for a path.
     PathBytes,
-    /// Url bytes.
+    /// Encoded bytes allowed for a URL.
     UrlBytes,
-    /// Credential bytes.
+    /// Bytes allowed for credential material.
     CredentialBytes,
-    /// Identifier bytes.
+    /// Bytes allowed for an identifier.
     IdentifierBytes,
-    /// Input bytes.
+    /// Bytes allowed for the supplied input.
     InputBytes,
-    /// Input items.
+    /// Number of items allowed in an input collection.
     InputItems,
-    /// Receipt bytes.
+    /// Bytes allowed for a serialized receipt.
     ReceiptBytes,
-    /// Raw components.
+    /// Number of components in a raw request.
     RawComponents,
-    /// Raw query bytes.
+    /// Bytes allowed for raw query data.
     RawQueryBytes,
-    /// Raw header bytes.
+    /// Bytes allowed for raw request headers.
     RawHeaderBytes,
-    /// Raw body bytes.
+    /// Bytes allowed for a raw request body.
     RawBodyBytes,
-    /// Diagnostic events.
+    /// Number of events retained for diagnosis.
     DiagnosticEvents,
-    /// Diagnostic bytes.
+    /// Bytes available for diagnostic data.
     DiagnosticBytes,
-    /// Detached reaper slots.
+    /// Number of detached process cleanup tasks admitted.
     DetachedReaperSlots,
 }
-/// Classification of the safety rule.
+/// Protection that blocked access or publication.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum SafetyRule {
-    /// Transparent decoding.
+    /// Automatic decoding would change the bytes being verified.
     TransparentDecoding,
-    /// Unsafe path.
+    /// Choose a path whose components can be traversed safely.
     UnsafePath,
-    /// File identity.
+    /// The opened file could not be tied to the expected object.
     FileIdentity,
-    /// Permissions.
+    /// Restrict access to the private object and its parent directories.
     Permissions,
-    /// Archive member.
+    /// An archive entry failed extraction safety checks.
     ArchiveMember,
-    /// Ownership.
+    /// The caller could not establish control of the selected resource.
     Ownership,
-    /// Unverified state.
+    /// Verify the state before allowing the operation to proceed.
     UnverifiedState,
 }
-/// Classification of the precondition.
+/// Condition to establish before requesting the operation again.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Precondition {
-    /// Archive restore.
+    /// Check the backup and the destination selected for restoration.
     ArchiveRestore,
-    /// Target resource kind.
+    /// Verify whether the target must be a file or a directory.
     TargetResourceKind,
-    /// Transfer contract.
+    /// Check the source, destination and transfer requirements together.
     TransferContract,
-    /// Cache state.
+    /// Inspect the cache marker and existing entries.
     CacheState,
-    /// Peer pause unobserved.
+    /// Confirm that the peer is paused before proceeding.
     PeerPauseUnobserved,
-    /// Account state.
+    /// Check the current account session on the selected device.
     AccountState,
-    /// Observation state.
+    /// Establish the required observation before continuing.
     ObservationState,
-    /// Binding mismatch.
+    /// Use the resource or device to which the evidence belongs.
     BindingMismatch,
-    /// Incompatible state.
+    /// Refresh the target and check its current state against this operation.
     IncompatibleState,
 }
-/// Classification of the response issue.
+/// Why the reply could not establish the requested result.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ResponseIssue {
-    /// Decode.
+    /// The response could not be decoded in the expected format.
     Decode,
-    /// Shape.
+    /// Decoded fields or types did not match the expected response.
     Shape,
-    /// Missing generation.
+    /// The reply omitted a generation needed to identify the state.
     MissingGeneration,
-    /// Ordering.
+    /// The returned sequence violated the expected order.
     Ordering,
-    /// Acknowledgement.
+    /// The reply did not confirm the expected action.
     Acknowledgement,
-    /// Length.
+    /// The amount of data did not match the required length.
     Length,
 }
-/// Classification of the change kind.
+/// What changed between checks and needs a fresh read.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ChangeKind {
-    /// Configuration.
+    /// Reload settings before applying a patch.
     Configuration,
-    /// Generation.
+    /// Check which generation now owns the observed state.
     Generation,
-    /// Introduction.
+    /// Inspect the read stage and changed facts before introducing the folder again.
     Introduction {
         /// Observation in progress.
         stage: crate::FolderIntroductionReadStage,
         /// Facts that changed.
         changes: Vec<crate::FolderIntroductionChange>,
     },
-    /// Resource.
+    /// Refresh the selected resource before continuing.
     Resource,
 }
-/// Classification of the observation issue.
+/// Why the observer can no longer confirm a continuous result.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ObservationIssue {
-    /// Scan continuity.
+    /// A gap prevents pairing scan entry with its exit.
     ScanContinuity,
-    /// Connection.
+    /// The observer lost its connection to the target.
     Connection,
-    /// Verification.
+    /// The observed result could not be confirmed.
     Verification,
 }
-/// Classification of the artifact kind.
+/// Which stored object needs verification or replacement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ArtifactKind {
-    /// Cache.
+    /// A cached program or its supporting metadata.
     Cache,
-    /// Archive.
+    /// The package containing the selected program.
     Archive,
-    /// Executable.
+    /// The program file itself, with its own digest.
     Executable,
-    /// Backup.
+    /// A private state snapshot or its manifest.
     Backup,
-    /// Managed state.
+    /// The directory and records used by an owned instance.
     ManagedState,
-    /// Receipt.
+    /// A saved operation record supplied for recovery.
     Receipt,
 }
-/// Classification of the unsupported transport kind.
+/// Which transport choice the current build or platform cannot use.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum UnsupportedTransportKind {
-    /// Unix socket on platform.
+    /// Choose a supported management address on this platform.
     UnixSocketOnPlatform,
-    /// Tls feature disabled.
+    /// Enable `tls` for an HTTPS management connection.
     TlsFeatureDisabled,
-    /// Https proxy requires tls.
+    /// Enable `tls` before constructing an HTTPS proxy.
     HttpsProxyRequiresTls,
-    /// Trusted certificates require tls.
+    /// Enable `tls` before adding private trust roots.
     TrustedCertificatesRequireTls,
-    /// Browser requires http url.
+    /// Choose an HTTP or HTTPS endpoint to open in a browser.
     BrowserRequiresHttpUrl,
 }
-/// Classification of the runtime unavailable kind.
+/// Local service that must be available to run the operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum RuntimeUnavailableKind {
-    /// Tokio runtime.
+    /// Run the operation on the caller’s Tokio runtime.
     TokioRuntime,
-    /// Entropy.
+    /// The system could not supply randomness for this operation.
     Entropy,
-    /// Worker interrupted.
+    /// The worker stopped before it could return a result.
     WorkerInterrupted,
 }
-/// Classification of the transport kind.
+/// Where the underlying transport reported a failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum TransportKind {
-    /// Connect.
+    /// The connection could not be established.
     Connect,
-    /// Timeout.
+    /// The transport reported a timeout. Check the outer operation separately.
     Timeout,
-    /// Body.
+    /// Reading or writing the message body failed.
     Body,
-    /// Request.
+    /// The transport could not process the request.
     Request,
-    /// Tls.
+    /// Check the TLS handshake and the configured trust policy.
     Tls,
-    /// Other.
+    /// The transport supplied no more specific classification.
     Other,
 }
-/// Classification of the callback kind.
+/// Which host callback needs its durable record checked.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum CallbackKind {
-    /// Control checkpoint.
+    /// Saving progress for a control operation.
     ControlCheckpoint,
-    /// Upgrade checkpoint.
+    /// Saving upgrade progress at the enclosed stage.
     UpgradeCheckpoint(crate::UpgradeCheckpointStage),
-    /// Local sync receipt.
+    /// Recording the result of a Local Sync operation.
     LocalSyncReceipt,
 }
 
@@ -808,10 +808,19 @@ private_debug!(
     OpaqueError,
     CallbackError
 );
-/// A control operation failure. Formatting excludes private evidence.
+/// Decide what to do after a failed call without exposing private evidence.
+///
+/// Check [`Self::is_outcome_unknown`] first. Keep the outer error for recovery
+/// and use [`Self::operation_cause`] for diagnosis. A write can time out
+/// after dispatch, so [`Self::is_timeout`] and [`Self::is_outcome_unknown`] can both be true.
+///
+/// Use [`Self::location`] and [`Self::stage`] to find the failing input or phase.
+/// Keep raw diagnostics and the standard error source chain private.
+/// See [error handling](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/error-handling.md).
 #[non_exhaustive]
 pub enum Error {
-    /// The supplied value cannot be used.
+    /// Correct the argument named by the location. Use the issue to distinguish missing input
+    /// from a malformed or incompatible value.
     InvalidInput {
         /// Static validation detail.
         reason: &'static str,
@@ -820,7 +829,8 @@ pub enum Error {
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The operation exceeded its configured limit.
+    /// Compare the named resource with its limit. Reduce the request or choose a supported
+    /// bound before trying again.
     LimitExceeded {
         /// Bounded resource.
         resource: LimitResource,
@@ -829,31 +839,34 @@ pub enum Error {
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The operation failed a safety check.
+    /// Inspect the failed safety rule. Restore trust or ownership before continuing.
     SafetyRejected {
         /// Safety check that failed.
         rule: SafetyRule,
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The selected endpoint's HTTPS certificate could not be verified. Check the address and trust settings before trying again.
+    /// Check the server name and trust chain for this endpoint. Keep certificate verification
+    /// enabled.
     TlsCertificateRejected {
         /// The original URL-redacted management transport error.
         source: Box<Error>,
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The selected state directory is not recognized as belonging to this library. Use the original managed directory or a separate directory for a new instance.
+    /// The directory lacks the expected ownership evidence. Use the original private state or a
+    /// fresh directory.
     UnmanagedState {
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// This operation changes a remote device. The selected ID belongs to the local device.
+    /// The requested peer ID identifies this device. Select a remote device.
     LocalDeviceProtected {
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// A required condition was not met.
+    /// Inspect the condition and refresh the target. A repeated request cannot establish a
+    /// missing prerequisite.
     PreconditionFailed {
         /// Static validation detail.
         reason: &'static str,
@@ -862,41 +875,44 @@ pub enum Error {
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The folder is not ready for a new scan. Check its status on the selected device. If it is paused, resume it only when you want scanning to continue. If it is busy, wait for the current activity to finish.
+    /// Wait for the current activity to finish. If the folder is paused, decide whether to
+    /// resume it before requesting a scan.
     ScanNotIdle {
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// This operation needs a running folder. The selected folder is paused.
+    /// The folder is paused. Resume it only if the requested activity should run.
     FolderPaused {
         /// Exact requested folder, omitted from ordinary formatting.
         id: FolderId,
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The selected folder is not shared with this device. Check the folder's sharing settings.
+    /// Check the folder’s current shares before selecting this peer.
     FolderPeerNotAssociated {
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// This folder is not on the ignore list for the selected device.
+    /// Refresh ignored folders for this device. The selected folder is absent.
     FolderNotIgnored {
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// This device is not on the ignore list.
+    /// Refresh ignored devices before trying to remove this entry.
     DeviceNotIgnored {
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The device is already registered. Review its shares and existing registration before deciding whether to remove it and ignore future offers.
+    /// Review the device’s existing shares before removing its registration to ignore future
+    /// offers.
     ConfiguredDeviceCannotBeIgnored {
         /// Existing configured identity, omitted from ordinary formatting.
         id: DeviceId,
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The download checkpoint was rejected.
+    /// Check the checkpoint issue and its binding to the output. Preserve the partial download
+    /// until you choose to resume or discard it.
     DownloadCheckpointRejected {
         /// Specific failure.
         issue: crate::managed::CheckpointIssue,
@@ -905,7 +921,7 @@ pub enum Error {
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// A required runtime service is unavailable.
+    /// Restore the named runtime service before starting more work.
     RuntimeUnavailable {
         /// Failure classification.
         kind: RuntimeUnavailableKind,
@@ -914,14 +930,16 @@ pub enum Error {
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The background task stopped before returning its result.
+    /// The worker stopped without a result. Check any effects already recorded before
+    /// resubmitting work.
     TaskFailed {
         /// Underlying failure.
         source: Option<OpaqueError>,
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// A local file or system operation failed.
+    /// Inspect the operation and underlying I/O kind privately. Check permissions and available
+    /// storage.
     LocalIo {
         /// The credential-free operation name.
         operation: &'static str,
@@ -930,19 +948,21 @@ pub enum Error {
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The operation data could not be encoded.
+    /// The request or stored record could not be encoded. Check the input at the reported
+    /// stage.
     EncodingFailed {
         /// Underlying failure.
         source: OpaqueError,
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The operation reached an inconsistent internal state.
+    /// Preserve the operation evidence and report the unexpected internal state before
+    /// continuing.
     InternalInvariant {
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The selected artifact failed verification.
+    /// Check the artifact kind and trusted digest. Keep the rejected object out of use.
     InvalidArtifact {
         /// Static validation detail.
         reason: &'static str,
@@ -953,7 +973,8 @@ pub enum Error {
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The managed VerySync program exited.
+    /// Inspect the exit code and private process diagnostic. Confirm tree exit and state
+    /// release before reusing the directory.
     ManagedProcessExited {
         /// The credential-free stage that could not complete.
         operation: &'static str,
@@ -964,14 +985,16 @@ pub enum Error {
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The managed VerySync operation could not be completed.
+    /// Inspect the managed operation’s stage and reason. Confirm ownership before attempting
+    /// cleanup.
     ManagedFailure {
         /// A description excluding credentials and captured output.
         reason: &'static str,
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The persistence callback failed.
+    /// Check the host store for a partial checkpoint and retain the original operation
+    /// evidence.
     CallbackFailed {
         /// Failure classification.
         kind: CallbackKind,
@@ -980,40 +1003,43 @@ pub enum Error {
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The persistence callback panicked.
+    /// The persistence hook unwound. Inspect its last durable record before resuming.
     CallbackPanicked {
         /// Failure classification.
         kind: CallbackKind,
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// This build cannot use the selected transport.
+    /// Check the transport kind against the platform and enabled features before connecting.
     UnsupportedTransport {
         /// Failure classification.
         kind: UnsupportedTransportKind,
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The selected VerySync version is outside the verified range.
+    /// Compare the reported version with the verified v2.33.2 baseline before choosing a
+    /// program.
     IncompatibleVersion {
         /// Private bounded version evidence. Use the sanitized preview for display.
         actual: VersionDiagnostic,
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The selected program version has no verified download in the catalog. Select a listed version or verify a local program explicitly.
+    /// The catalog has no entry for that version. Choose a listed release or verify a local
+    /// executable.
     UnlistedProgramVersion {
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The catalog has no verified download for the selected system, processor and build. Review the supported targets.
+    /// Choose a listed OS, architecture and build combination. Selection makes no fallback
+    /// guess.
     UnsupportedProgramTarget {
         /// Explicit requested tuple; no host-based fallback was applied.
         target: crate::ProgramTarget,
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The connection did not complete the request.
+    /// Inspect dispatch and reply evidence. Only consider retrying an eligible idempotent read.
     Transport {
         /// The operation that failed.
         operation: &'static str,
@@ -1022,14 +1048,15 @@ pub enum Error {
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The HTTP request failed.
+    /// Inspect the HTTP status and body completeness before acting on the reply.
     Http {
         /// Status and body, with the body excluded from debug output.
         response: ResponseDiagnostic,
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// VerySync reported a problem with the request.
+    /// VerySync reported an application failure. Inspect the operation and response even if
+    /// HTTP succeeded.
     Api {
         /// The operation whose response contained the failure envelope.
         operation: &'static str,
@@ -1038,7 +1065,8 @@ pub enum Error {
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The reply could not be read.
+    /// Check the response issue and retained evidence. A malformed reply cannot rule out a
+    /// completed write.
     InvalidResponse {
         /// The operation whose response could not be decoded.
         operation: &'static str,
@@ -1051,21 +1079,22 @@ pub enum Error {
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The operation can no longer be tracked. Read the current state.
+    /// Read current state. A new observation cannot recover a missing transition.
     ObservationLost {
         /// Specific failure.
         issue: ObservationIssue,
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// VerySync rejected one or more ignore rules. Some rules may already be stored. Read the current rules before editing or restoring them.
+    /// Read the stored ignore rules before editing again. Some submitted rules may already be
+    /// present.
     IgnorePatternsRejected {
         /// Actual returned state and private parser diagnostic, hidden in Debug.
         snapshot: Box<crate::IgnoreSnapshot>,
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// VerySync declined the account request.
+    /// Inspect the account service code separately from the HTTP status.
     OfficialAccountRejected {
         /// Exact native signed error code, including future codes.
         code: i64,
@@ -1074,7 +1103,7 @@ pub enum Error {
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The operation exceeded its time limit.
+    /// The deadline elapsed. Check for an uncertain write before starting another request.
     Timeout {
         /// The operation that timed out.
         operation: &'static str,
@@ -1083,35 +1112,36 @@ pub enum Error {
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// You stopped waiting for VerySync. Check the last confirmed state.
+    /// Waiting stopped at the caller’s request. Verify any dispatched work independently.
     Cancelled {
         /// Operation in progress.
         operation: &'static str,
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// VerySync declined authentication.
+    /// Check the credentials for the selected endpoint and inspect the returned status.
     Authentication {
         /// The HTTP authentication status.
         status: u16,
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// VerySync declined access.
+    /// Verify that the authenticated caller may perform this action on the target.
     AccessDenied {
         /// Exact status and bounded body, omitted from ordinary Debug/Display.
         response: ResponseDiagnostic,
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// VerySync declined the sharing key. Check the key and the permissions it grants on the selected instance.
+    /// Check the sharing key and its permissions on this instance.
     ShareKeyRejected {
         /// Bounded original rejection payload, omitted from ordinary formatting.
         response: ResponseDiagnostic,
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The operation requires a license.
+    /// Check entitlement for this operation. The native license code is separate from the HTTP
+    /// status.
     LicenseRequired {
         /// Actual engine rejection code: 3000 for Pro or 3001 for Local-API.
         code: i64,
@@ -1120,10 +1150,8 @@ pub enum Error {
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The operation may have taken effect. Keep this outer error even when
-    /// [`operation_cause()`](Self::operation_cause) identifies a transport failure,
-    /// an HTTP or API error, or an invalid reply. Check the affected state
-    /// before deciding whether another attempt is safe. Never retry blindly.
+    /// Preserve this outer error and the receipt. Read the affected state before deciding what
+    /// to do, even when the underlying cause is a timeout. Never replay the write blindly.
     MutationOutcomeUnknown {
         /// The attempted operation, without arguments or credentials.
         operation: &'static str,
@@ -1132,7 +1160,7 @@ pub enum Error {
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The connected device did not match the expected device. Verify the endpoint and device ID before making changes.
+    /// Stop writes and compare the actual device ID with a trusted record for the endpoint.
     IdentityMismatch {
         /// The identity supplied by the caller.
         expected: DeviceId,
@@ -1141,7 +1169,7 @@ pub enum Error {
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// VerySync returned a different folder from the one requested. Verify the selected folder and device.
+    /// Verify the folder ID and device. The reply identified a different folder.
     FolderIdentityMismatch {
         /// Requested opaque identifier, omitted from ordinary formatting.
         expected: FolderId,
@@ -1150,47 +1178,49 @@ pub enum Error {
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The state changed during the operation. Read it again before continuing.
+    /// Read the changed state again and rebuild the proposed operation against it.
     StateChanged {
         /// Failure classification.
         kind: ChangeKind,
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The destination already exists. VerySync received no request to replace it. Choose another destination or review the existing file.
+    /// Inspect the existing destination or choose another one. No replacement was requested.
     ResourceAlreadyExists {
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// This folder ID is already registered. No new registration was requested.
+    /// Inspect the existing folder registration before selecting a new ID. No registration was
+    /// submitted.
     FolderAlreadyExists {
         /// The existing opaque identifier.
         id: FolderId,
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The selected path is already registered. No new registration was requested.
+    /// Review the folder already using this path. No registration was submitted.
     FolderPathAlreadyConfigured {
         /// The existing configuration using that path string.
         id: FolderId,
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// This device is already registered. No new registration was requested.
+    /// Review the existing peer before adding it again. No registration was submitted.
     DeviceAlreadyExists {
         /// Existing identity, omitted from ordinary formatting.
         id: DeviceId,
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// This share is already registered on the selected device. No new registration was requested.
+    /// Check the existing share on the selected device. No duplicate share was requested.
     ShareAlreadyConfigured {
         /// Actual existing local registration ID.
         id: FolderId,
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The source file changed. Check the selected version before preparing another download.
+    /// Verify the current source version before starting a new download. Keep the staging ID
+    /// for diagnosis.
     DownloadSourceChanged {
         /// Identifier of the retained private download.
         staging_id: crate::managed::DownloadStagingId,
@@ -1199,43 +1229,45 @@ pub enum Error {
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The selected state directory is in use.
+    /// Inspect which lock is held. Wait for its owner to release the state or choose a separate
+    /// directory.
     ManagedStateInUse {
         /// Which independently checked lock refused admission.
         lock: ManagedStateLock,
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// VerySync could not find the selected file or folder. Check the selected device, storage location and path.
+    /// Check the device, storage location and path for the missing file or folder.
     ResourceNotFound {
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The selected folder is not registered on this device. Check the device and folder ID.
+    /// Check the folder ID against registrations on the selected device.
     FolderNotFound {
         /// The requested opaque identifier.
         id: FolderId,
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The selected device is not registered on this instance. Check the device ID.
+    /// Check the peer ID against devices registered on this instance.
     DeviceNotFound {
         /// Explicit requested identity, omitted from ordinary formatting.
         id: DeviceId,
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The selected offer is no longer available. Refresh the list of pending offers.
+    /// Refresh pending offers before deciding whether to accept or ignore one.
     PendingOfferNotFound {
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The selected VerySync version is missing from the offline cache. Prepare that version before running offline.
+    /// Prepare the selected asset in this cache before resolving it offline.
     CacheMiss {
         /// Evidence at the point of failure.
         context: ErrorContext,
     },
-    /// The upgrade source has no program that matches the requested version and target. Check the version and platform in the upgrade source.
+    /// Check the requested version and platform against the releases offered by this upgrade
+    /// source.
     UpgradeReleaseUnavailable {
         /// Actual bounded provider refusal; private bytes require explicit inspection.
         response: ResponseDiagnostic,
@@ -1411,7 +1443,7 @@ impl Error {
             | Self::UpgradeReleaseUnavailable { context, .. } => context,
         }
     }
-    /// Broad failure classification.
+    /// Choose a recovery path from the outer error, preserving uncertain writes.
     pub fn category(&self) -> ErrorCategory {
         match self {
             Self::InvalidInput { .. } => ErrorCategory::Input,
@@ -1620,7 +1652,7 @@ impl Error {
             _ => None,
         }
     }
-    /// Public API boundary.
+    /// Find the public entry and, when known, the offending argument, field or item.
     pub fn location(&self) -> &ErrorLocation {
         self.context()
             .evidence()
@@ -1642,7 +1674,7 @@ impl Error {
         .map(|error| error.context().evidence())
     }
 
-    /// Dispatch evidence, if known.
+    /// Check whether work was handed off. Missing evidence does not prove non-submission.
     pub fn dispatch(&self) -> Option<OperationDispatch> {
         self.observations().find_map(|e| e.dispatch).or_else(|| {
             if self.http_status().is_some() {
@@ -1654,7 +1686,7 @@ impl Error {
             }
         })
     }
-    /// Response evidence independent of diagnostic truncation.
+    /// Check status and reply completion independently of how much diagnostic text was kept.
     pub fn reply(&self) -> Option<OperationReply> {
         self.observations().find_map(|e| e.reply).or_else(|| {
             let status = self.http_status()?;
@@ -1667,11 +1699,11 @@ impl Error {
             ))
         })
     }
-    /// Whether a write might already have taken effect.
+    /// True for an outer `MutationOutcomeUnknown`. Reconcile the write before considering another.
     pub fn is_outcome_unknown(&self) -> bool {
         matches!(self, Self::MutationOutcomeUnknown { .. })
     }
-    /// Underlying operation failure after removing uncertain-write wrappers.
+    /// Borrow the cause beneath uncertain-write wrappers, or this error when unwrapped.
     pub fn operation_cause(&self) -> &Self {
         crate::operation_summary::operation_cause(self)
     }
@@ -1683,19 +1715,19 @@ impl Error {
     pub fn is_access_refused(&self) -> bool {
         crate::operation_summary::access_refused(self)
     }
-    /// Whether the operation reached its deadline.
+    /// True when the underlying cause is `Timeout`, including inside an uncertain write.
     pub fn is_timeout(&self) -> bool {
         matches!(self.operation_cause(), Self::Timeout { .. })
     }
-    /// Whether the caller cancelled the wait.
+    /// True for an underlying `Cancelled`. The device may still be working.
     pub fn is_cancelled(&self) -> bool {
         matches!(self.operation_cause(), Self::Cancelled { .. })
     }
-    /// Whether a persistence callback unwound.
+    /// True when the underlying persistence callback panicked, even inside an uncertain write.
     pub fn is_callback_panic(&self) -> bool {
         matches!(self.operation_cause(), Self::CallbackPanicked { .. })
     }
-    /// Actual observed status even when the body was interrupted.
+    /// Return the observed HTTP status, if any. Headers can arrive before a body fails.
     pub fn http_status(&self) -> Option<u16> {
         let cause = self.operation_cause();
         self.observations()

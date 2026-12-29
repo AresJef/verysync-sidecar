@@ -1,10 +1,13 @@
-# Management TLS and explicit proxies
+# Choose trust roots and a management proxy
 
-Choose how your application will connect to the selected VerySync instance.
-For HTTPS, supply a trusted certificate chain and the expected host name.
-If a connection fails, check these and any explicit proxy settings before
-sending sensitive requests. A successful connection uses the selected policy
-for that connection.
+Use the default transport for direct HTTPS with a publicly trusted server.
+For a private CA, add its PEM bundle with `ManagementTransport::trusted_certificates_pem`
+or one DER certificate with `ManagementTransport::trusted_certificate_der`.
+Keep the hostname in the endpoint consistent with the certificate.
+
+Without `tls`, you can still parse an HTTPS management URL. Connecting to it
+fails with `UnsupportedTransport`. An HTTPS proxy, HTTPS managed bind or added
+trust roots fail earlier with that error when you construct the options.
 
 `ManagementTransport` selects trust and proxy policy for one management
 connection. Pass it to `ConnectOptions::transport` or
@@ -12,26 +15,35 @@ connection. Pass it to `ConnectOptions::transport` or
 hostname verification and uses no proxy. Ambient proxy variables and PAC are
 not consulted. No operating-system trust store or global environment is changed.
 
-```no_run
+Use this function when you need both a private CA and an authenticated proxy.
+Pass credentials from private storage. Success returns the identity-checked client.
+
+```rust,no_run
 use verysync_sidecar::{
-    ApiKey, Client, ConnectOptions, DeviceId, ManagementEndpoint,
-    ManagementProxy, ManagementTransport,
+    ApiKey, Client, ConnectOptions, DeviceId, ManagementEndpoint, ManagementProxy,
+    ManagementTransport,
 };
 
-# async fn connect(
-#   endpoint: ManagementEndpoint, expected: DeviceId, key: ApiKey,
-#   ca_pem: &[u8], proxy_url: &str, proxy_user: &str, proxy_password: &str
-# ) -> verysync_sidecar::Result<Client> {
-let transport = ManagementTransport::default()
-    .trusted_certificates_pem(ca_pem)?
-    .proxy(ManagementProxy::new(proxy_url)?.basic_auth(proxy_user, proxy_password)?);
-let client = Client::connect(
-    ConnectOptions::new(endpoint, key)
-        .expected_device_id(expected)
-        .transport(transport),
-).await?;
-# Ok(client)
-# }
+async fn connect(
+    endpoint: ManagementEndpoint,
+    expected: DeviceId,
+    key: ApiKey,
+    ca_pem: &[u8],
+    proxy_url: &str,
+    proxy_user: &str,
+    proxy_password: &str,
+) -> verysync_sidecar::Result<Client> {
+    let transport = ManagementTransport::default()
+        .trusted_certificates_pem(ca_pem)?
+        .proxy(ManagementProxy::new(proxy_url)?.basic_auth(proxy_user, proxy_password)?);
+    let client = Client::connect(
+        ConnectOptions::new(endpoint, key)
+            .expected_device_id(expected)
+            .transport(transport),
+    )
+    .await?;
+    Ok(client)
+}
 ```
 
 `trusted_certificates_pem()` adds the certificates in a PEM bundle to the normal

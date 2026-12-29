@@ -1,4 +1,6 @@
-//! Read system status and, optionally, one folder on a borrowed instance.
+//! Check a borrowed instance and optionally one folder without writing settings.
+//! Send the endpoint, key, expected device ID and optional folder ID as one private
+//! JSON line, then close stdin. Success prints `Diagnosis complete.` without the payload.
 #[path = "common/host_connection.rs"]
 pub mod host_connection;
 

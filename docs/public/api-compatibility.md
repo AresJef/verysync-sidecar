@@ -1,17 +1,14 @@
-# API compatibility
+# Choose a compatible SDK release
 
-The first stable series, 0.1.x, began with 0.1.0. Within each stable minor
-series, compatible updates keep existing public Rust APIs usable. Intentional
-breaking changes require a SemVer-incompatible version and a complete migration
-guide. See the [0.1 to 0.2 migration guide](migration-0.1-to-0.2.md).
-For 0.3.0 follow the [0.2 to 0.3 migration guide](migration-0.2-to-0.3.md)
-and [error handling guide](error-handling.md). Updates within 0.3.x maintain
-SemVer compatibility.
+Updates within 0.3.x maintain SemVer compatibility. Use the public Rust types
+and documented machine output to make decisions. For example, check
+`Error::is_outcome_unknown` before acting on a timeout. Log and dialog wording
+can change even when the outcome stays the same.
 
-In application code, match public error variants and inspect typed status and
-outcome fields. Log messages and dialog text can change to explain the same
-result more clearly. Keep documented machine output and explicit protocol
-values stable.
+Crossing a minor version can require code changes. Start with the
+[0.1 to 0.2 migration guide](migration-0.1-to-0.2.md) if needed, then follow
+[0.2 to 0.3](migration-0.2-to-0.3.md) and review [error handling](error-handling.md).
+SDK compatibility does not expand engine support beyond VerySync v2.33.2.
 
 ## Verify the checker
 

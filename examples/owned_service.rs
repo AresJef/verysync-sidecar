@@ -1,4 +1,6 @@
-//! Own one private engine and allow one verified restart before shutdown.
+//! Supervise one private engine with a pinned executable and loopback URL.
+//! Wait for `Ready.` before sending `stop` or closing stdin. The service allows
+//! one verified restart. Check for `Stopped.` before reusing the private state.
 #[path = "common/host_connection.rs"]
 pub mod host_connection;
 

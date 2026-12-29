@@ -39,8 +39,8 @@ impl ManagedInstance {
     ///
     /// # Errors
     ///
-    /// Returns an error if the managed identity or generation cannot be verified. Inspect the
-    /// observation separately before assuming the process has stopped.
+    /// Returns `ManagedFailure` for a replacement or another device. Exit observation
+    /// errors propagate. An elapsed wait returns a report with `TimedOut`.
     pub async fn observe_control_exit(
         &self,
         generation: &ManagedControlGeneration,

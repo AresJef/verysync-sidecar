@@ -1,10 +1,8 @@
-# Observing long operations
+# Watch a folder scan from start to finish
 
-After requesting a scan, wait for an observed scan to start and finish if you
-need a completion result. A request acknowledgment only confirms receipt.
-Check peer transfer separately. Closing the observer stops your observation.
-
-The scan API observes actual folder state transitions on fixed VerySync v2.33.2.
+Open the observer **before** requesting a scan. Otherwise you can miss a
+short scan entirely. Coordinate other initiators because the next observed
+scan has no request ID. Check peer transfer separately.
 
 `client.sync().observe_next_scan` first establishes a bounded event subscription at
 the current position, then admits only an idle folder. It submits no scan
@@ -13,8 +11,11 @@ checking the connected identity and configured, unpaused target. It returns an
 acknowledgement, not a completion receipt; modifying requests are never retried
 automatically. Reconcile an unknown mutation outcome before choosing a retry.
 
-```rust
-use verysync_sidecar::{Client, FolderId, Result, operation::ScanCompletion};
+Add `tokio` 1.54 with `macros` and `rt` alongside `verysync-sidecar = "0.3.0"`.
+Call this function on your runtime with an idle folder.
+
+```rust,no_run
+use verysync_sidecar::{operation::ScanCompletion, Client, FolderId, Result};
 
 async fn request_and_observe(client: &Client, id: &FolderId) -> Result<ScanCompletion> {
     // Coordinate other scan initiators for this folder before admission.

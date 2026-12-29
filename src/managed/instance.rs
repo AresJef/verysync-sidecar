@@ -409,7 +409,8 @@ impl ManagedInstance {
         .await
     }
 
-    /// Borrow management access; cloning the Client never takes ownership.
+    /// Borrow management access to the current instance. Cloning the client shares
+    /// its connection and write lock. Keep the owner to observe process exit.
     pub fn client(&self) -> &Client {
         &self.client
     }

@@ -91,11 +91,13 @@ pub(super) fn fallback_sources(
 pub struct LocalArchiveOptions(DownloadOptions);
 crate::internal::redact::private_debug!(LocalArchiveOptions);
 impl LocalArchiveOptions {
-    /// Copy an existing local archive into private staging.
+    /// Select a local archive and a new destination without opening either path.
+    /// [`Self::prepare`] copies the archive into private staging and verifies it
+    /// against the selected asset before extraction.
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if the archive or destination fails native path checks.
+    /// Returns `InvalidInput` if either path lacks a final file or directory name.
     pub fn new(
         asset: OfficialProgram,
         archive_path: crate::LocalAbsolutePath,
@@ -124,7 +126,7 @@ impl LocalArchiveOptions {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if the archive or destination fails native path checks.
+    /// Returns `InvalidInput` if the retention directory lacks a final name.
     pub fn retain_archive_in(mut self, directory: crate::LocalAbsolutePath) -> Result<Self> {
         self.0 = self.0.retain_archive_in(directory).map_err(|error| {
             crate::core::validation_at(
@@ -177,7 +179,7 @@ impl DownloadOptions {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if the destination or retention directory fails native path checks.
+    /// Returns `InvalidInput` if the retention directory lacks a final name.
     pub fn retain_archive_in(mut self, directory: crate::LocalAbsolutePath) -> Result<Self> {
         let path = directory.into_path_buf();
         validate_path(
@@ -291,12 +293,13 @@ impl DownloadOptions {
         Ok(())
     }
 
-    /// Prepare one fixed official asset in a new directory below an existing parent.
-    /// Existing destinations are refused; this operation is not an implicit cache lookup.
+    /// Choose a fixed asset and destination without making a request or creating files.
+    /// [`Self::prepare`] requires an existing parent and refuses an existing destination.
+    /// Its default five-minute timeout covers transfer, verification and extraction.
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if the destination or retention directory fails native path checks.
+    /// Returns `InvalidInput` if the destination lacks a final directory name.
     pub fn new(asset: OfficialProgram, destination: crate::LocalAbsolutePath) -> Result<Self> {
         let destination = destination.into_path_buf();
         validate_path(

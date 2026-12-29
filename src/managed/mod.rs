@@ -1,4 +1,18 @@
-//! Explicit ownership of a program and a library-owned private state directory.
+//! Start, monitor and stop a dedicated VerySync process.
+//!
+//! Choose a verified [`LocalProgram`], a private state
+//! directory and a [`ManagedBindTarget`]. Build [`ManagedOptions`] and call
+//! [`ManagedInstance::start`] on your Tokio runtime. Keep the returned owner
+//! to confirm process exit and state release before changing files.
+//!
+//! Use [`ManagedOptions::connect_existing`] for access to persistent state
+//! without taking ownership. For an independently managed instance, start
+//! with [`Client::connect`](crate::Client::connect).
+//!
+//! Read [lifetime choices](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/managed-instances.md)
+//! and [upgrade recovery](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/program-upgrades.md).
+//! To obtain a program first, see [program preparation](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/program-preparation.md)
+//! with the optional `download` feature.
 
 pub(crate) mod upgrade_receipt;
 pub(crate) mod upgrades;
@@ -161,6 +175,8 @@ impl ManagedOptions {
     ///
     /// # Errors
     ///
+    /// Returns `UnsupportedTransport` here for an HTTPS bind without `tls` or a
+    /// Unix socket on an unsupported platform. No process has started.
     /// Returns `InvalidInput` if the state path or bind target is invalid. Returns
     /// `LimitExceeded` when input exceeds its size budget.
     pub fn new(
@@ -380,7 +396,8 @@ pub use crate::upgrades::UpgradeQueryReport;
 
 crate::internal::redact::private_debug!(UpgradesClient<'_>);
 
-/// Borrowed upgrades operations sharing the connection and mutation lock.
+/// Query or change the running engine through [`Client::upgrades`](crate::Client::upgrades).
+/// This handle borrows the connection and shares its write lock with client clones.
 #[derive(Clone, Copy)]
 pub struct UpgradesClient<'a>(pub(crate) &'a crate::Client);
 

@@ -161,8 +161,8 @@ impl StateBackup {
     ///
     /// # Errors
     ///
-    /// Returns `LocalIo` for filesystem failures or `Timeout` if the snapshot worker exceeds its
-    /// deadline. Ownership and integrity checks must succeed.
+    /// Check the private directory and trusted manifest digest if verification fails.
+    /// Filesystem failures return `LocalIo`. The worker deadline can return `Timeout`.
     pub async fn open(
         directory: crate::LocalAbsolutePath,
         expected: [u8; 32],
@@ -188,8 +188,8 @@ impl StateBackup {
     ///
     /// # Errors
     ///
-    /// Returns `LocalIo` for filesystem failures or `Timeout` if the snapshot worker exceeds its
-    /// deadline. Ownership and integrity checks must succeed.
+    /// Use a fresh destination and verify the backup before restoring. Check for
+    /// partial output after `LocalIo` or `Timeout` before selecting another destination.
     pub async fn restore_to(
         &self,
         destination: crate::LocalAbsolutePath,
@@ -217,8 +217,8 @@ impl ManagedInstance {
     ///
     /// # Errors
     ///
-    /// Returns `LocalIo` for filesystem failures or `Timeout` if the snapshot worker exceeds its
-    /// deadline. Ownership and integrity checks must succeed.
+    /// A newer generation or an unconfirmed normal exit can prevent a snapshot.
+    /// Check the state lease and destination after `LocalIo` or `Timeout`.
     pub async fn backup_state(&self, options: StateBackupOptions) -> Result<StateBackup> {
         if !self.state_ready_for_backup
             || !self.exit_snapshot().is_some_and(|e| {

@@ -156,15 +156,15 @@ impl ManagedInstance {
     /// start and normally stop again before taking a fresh snapshot.
     ///
     /// ```rust,no_run
-    /// # async fn inspect(core: &mut verysync_sidecar::ManagedInstance, folder: verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-    /// use verysync_sidecar::NonZeroTimeout;
-    /// use verysync_sidecar::managed::DatabaseCommand;
-    /// // Explicitly confirm the owned generation is stopped before this call.
-    /// let result = core.run_database_command(
-    ///     DatabaseCommand::Counts(folder), NonZeroTimeout::from_secs(10)?,
-    /// ).await?;
-    /// assert!(result.tree_stopped);
-    /// # Ok(()) }
+    /// use verysync_sidecar::{FolderId, ManagedInstance, NonZeroTimeout, managed::DatabaseCommand};
+    ///
+    /// async fn inspect(core: &mut ManagedInstance, folder: FolderId) -> verysync_sidecar::Result<()> {
+    ///     let result = core.run_database_command(
+    ///         DatabaseCommand::Counts(folder), NonZeroTimeout::from_secs(10)?,
+    ///     ).await?;
+    ///     println!("Database helper tree stopped: {}", result.tree_stopped);
+    ///     Ok(())
+    /// }
     /// ```
     ///
     /// # Errors

@@ -97,8 +97,8 @@ impl ManagedInstance {
     ///
     /// # Errors
     ///
-    /// Returns an error if the managed identity or generation cannot be verified. Inspect the
-    /// observation separately before assuming the process has stopped.
+    /// Returns `ManagedFailure` for a different device, a replacement, or an owner
+    /// that is retiring or has exited. Inspect the current owner before acting.
     pub fn require_control_generation(&self, expected: &ManagedControlGeneration) -> Result<()> {
         let reason = match self.check_control_generation(expected) {
             ManagedGenerationStatus::Current => return Ok(()),
@@ -131,8 +131,8 @@ impl ManagedInstance {
     ///
     /// # Errors
     ///
-    /// Returns an error if the managed identity or generation cannot be verified. Inspect the
-    /// observation separately before assuming the process has stopped.
+    /// Propagates identity read failures and returns `ManagedFailure` if the owner
+    /// is no longer current before or after the reads.
     pub async fn observe_owned_control_identity(&self) -> Result<ControlIdentityObservation> {
         crate::error::at_entry!(
             "ManagedInstance::observe_owned_control_identity",
@@ -155,8 +155,8 @@ impl ManagedInstance {
     ///
     /// # Errors
     ///
-    /// Returns an error if the managed identity or generation cannot be verified. Inspect the
-    /// observation separately before assuming the process has stopped.
+    /// Returns `ManagedFailure` if the saved generation is no longer current. If
+    /// shutdown fails after dispatch, observe exit before requesting another stop.
     pub async fn shutdown_control_generation(
         &mut self,
         expected: &ManagedControlGeneration,

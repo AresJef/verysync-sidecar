@@ -512,7 +512,8 @@ impl NonZeroTimeout {
     }
 }
 
-/// A positive byte quota.
+/// A positive byte quota for an operation such as a file transfer. Use
+/// [`ResponseLimit`] to cap a buffered reply instead.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ByteLimit(u64);
 
@@ -531,13 +532,14 @@ impl ByteLimit {
         })?;
         Ok(Self(bytes))
     }
-    /// Return the validated value.
+    /// Return the quota in bytes, without converting to blocks or rounding.
     pub fn get(self) -> u64 {
         self.0
     }
 }
 
-/// A bounded buffered response size.
+/// Maximum bytes to buffer for one response, from 1 byte through 32 MiB.
+/// The default is 1 MiB. This setting does not reserve a buffer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ResponseLimit(usize);
 
@@ -560,7 +562,7 @@ impl ResponseLimit {
         })?;
         Ok(Self(bytes))
     }
-    /// Return the validated value.
+    /// Return the response ceiling in bytes.
     pub fn get(self) -> usize {
         self.0
     }

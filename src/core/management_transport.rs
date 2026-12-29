@@ -19,6 +19,8 @@ impl ManagementProxy {
     /// # Errors
     ///
     /// Returns `InvalidInput` if the proxy URL is malformed or uses an unsupported scheme.
+    /// Without `tls`, a valid HTTPS proxy returns `UnsupportedTransport` here,
+    /// before any connection attempt.
     pub fn new(address: &str) -> Result<Self> {
         let endpoint = ManagementEndpoint::http(address).map_err(|error| {
             crate::core::validation_at(
@@ -135,7 +137,7 @@ impl ManagementTransport {
     /// # Errors
     ///
     /// Returns `InvalidInput` for invalid PEM, `LimitExceeded` for excess trust material or
-    /// `UnsupportedTransport` without TLS support.
+    /// `UnsupportedTransport` at configuration time for a PEM bundle without `tls`.
     pub fn trusted_certificates_pem(self, bytes: &[u8]) -> Result<Self> {
         let context = || {
             crate::error::context!(
@@ -189,7 +191,7 @@ impl ManagementTransport {
     /// # Errors
     ///
     /// Returns `InvalidInput` for an invalid certificate, `LimitExceeded` for excess trust
-    /// material or `UnsupportedTransport` without TLS support.
+    /// material or `UnsupportedTransport` here for a DER certificate without `tls`.
     pub fn trusted_certificate_der(self, bytes: &[u8]) -> Result<Self> {
         let context = || {
             crate::error::context!(

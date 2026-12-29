@@ -1,22 +1,33 @@
-# Fixed program sources
+# Select a program without downloading it
 
-`EngineSource` separates an explicitly supplied `LocalProgram` from a selected
-`OfficialProgram`. Both are values: constructing them does not inspect a file,
-download an archive, start an engine or require a Tokio runtime. Managed startup
-continues to accept a caller-selected local program. Downloading and preparing
-an official selection is a separate explicitly requested operation.
+Already have a verified executable? Wrap its absolute path in `LocalProgram`.
+For a vendor archive, choose the target machine explicitly. This offline
+example checks the catalog for the Windows AMD64 legacy build, even when
+the controller runs on another platform.
+
+Add `verysync-sidecar = "0.3.0"` under `[dependencies]` and copy this into `src/main.rs`.
 
 ```rust
-use verysync_sidecar::{releases::BuildVariant, managed::EngineSource, OfficialProgram, PinnedVersion,
-    releases::ProgramArchitecture, releases::ProgramOs, ProgramTarget, Result};
+use verysync_sidecar::{
+    managed::EngineSource, releases::BuildVariant, releases::ProgramArchitecture,
+    releases::ProgramOs, OfficialProgram, PinnedVersion, ProgramTarget, Result,
+};
 
-fn choose() -> Result<EngineSource> {
+fn main() -> Result<()> {
     let version = PinnedVersion::new("v2.33.2")?;
-    let target = ProgramTarget::new(ProgramOs::Windows,
-        ProgramArchitecture::Amd64, BuildVariant::Legacy);
-    Ok(EngineSource::from(OfficialProgram::select(&version, target)?))
+    let target = ProgramTarget::new(
+        ProgramOs::Windows,
+        ProgramArchitecture::Amd64,
+        BuildVariant::Legacy,
+    );
+    let _source = EngineSource::from(OfficialProgram::select(&version, target)?);
+    println!("Selected {}", version.as_str());
+    Ok(())
 }
 ```
+
+This prints `Selected v2.33.2`. Selection does no file or network I/O. For the
+next step choose [one installation](program-preparation.md) or a [reusable cache](program-cache.md).
 
 The initial fixed catalog is v2.33.2. It contains 21 in-scope macOS, Windows and
 Linux artifacts from the recorded official index and SHA-256 list. Two FreeBSD

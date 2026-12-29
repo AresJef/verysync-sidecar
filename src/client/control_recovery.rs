@@ -23,8 +23,9 @@ impl ControlOperationReceipt {
     ///
     /// # Errors
     ///
-    /// Returns an error if the observation cannot be initialized for the selected identity.
-    /// Inspect the report for incomplete reads or changed state.
+    /// A receipt for another action, a failed identity check or a failed listener
+    /// read prevents observation. A successful read with different settings returns
+    /// `requested_fields_match == false`. It does not repeat the change.
     pub async fn observe_gui_listener(
         &self,
         options: ConnectOptions,

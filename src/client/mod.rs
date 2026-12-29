@@ -232,6 +232,11 @@ struct Connection<Authorization = ApiKey> {
 
 /// An authenticated connection that does not own the engine process.
 ///
+/// Borrow the operation family you need from this handle. Clones and borrowed
+/// accessors share the authenticated connection and serialize writes through
+/// the same lock. Separately connected clients and the native GUI can still
+/// change the target between a check and a write.
+///
 /// Dropping or cloning this value never stops an engine. HTTP redirects and
 /// transport-level retries are disabled. Credentials stay on the explicit endpoint.
 /// GUI changes can repeat a read-only verification once during listener reload.
@@ -1829,42 +1834,50 @@ fn device_identity<'de, D: Deserializer<'de>>(
     DeviceId::parse(&value).map_err(|_| serde::de::Error::custom("invalid engine identity layout"))
 }
 impl Client {
-    /// Borrow the folders operations on this connection.
+    /// Borrow this connection to manage folder registrations and shares.
+    /// Writes use the same lock as this client and its clones.
     pub fn folders(&self) -> crate::folders::FoldersClient<'_> {
         crate::folders::FoldersClient(self)
     }
 
-    /// Borrow the devices operations on this connection.
+    /// Borrow this connection to inspect peers and change device registrations.
+    /// Writes use the same lock as this client and its clones.
     pub fn devices(&self) -> crate::devices::DevicesClient<'_> {
         crate::devices::DevicesClient(self)
     }
 
-    /// Borrow the files operations on this connection.
+    /// Borrow this connection to inspect or transfer files.
+    /// Writes use the same lock as this client and its clones.
     pub fn files(&self) -> crate::files::FilesClient<'_> {
         crate::files::FilesClient(self)
     }
 
-    /// Borrow the sync operations on this connection.
+    /// Borrow this connection to observe scans and synchronization.
+    /// Writes use the same lock as this client and its clones.
     pub fn sync(&self) -> crate::sync::SyncClient<'_> {
         crate::sync::SyncClient(self)
     }
 
-    /// Borrow the local sync operations on this connection.
+    /// Borrow this connection to manage Local Sync jobs.
+    /// Writes use the same lock as this client and its clones.
     pub fn local_sync(&self) -> crate::sync::LocalSyncClient<'_> {
         crate::sync::LocalSyncClient(self)
     }
 
-    /// Borrow the network operations on this connection.
+    /// Borrow this connection to inspect network settings and connectivity.
+    /// Writes use the same lock as this client and its clones.
     pub fn network(&self) -> crate::network::NetworkClient<'_> {
         crate::network::NetworkClient(self)
     }
 
-    /// Borrow the admin operations on this connection.
+    /// Borrow this connection to manage the instance and its listener.
+    /// Writes use the same lock as this client and its clones.
     pub fn admin(&self) -> crate::admin::AdminClient<'_> {
         crate::admin::AdminClient(self)
     }
 
-    /// Borrow the upgrades operations on this connection.
+    /// Borrow this connection to query the provider or submit an upgrade.
+    /// Writes use the same lock as this client and its clones.
     pub fn upgrades(&self) -> crate::managed::UpgradesClient<'_> {
         crate::managed::UpgradesClient(self)
     }

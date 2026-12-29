@@ -1,4 +1,6 @@
-//! Shut down once, then observe the same owned generation within the caller's deadline.
+//! Request shutdown once using the caller’s owner and deadline.
+//! Keep the original result separate from a later exit observation. An elapsed
+//! wait leaves shutdown uncertain and does not authorize another request.
 
 use std::time::{Duration, Instant};
 use verysync_sidecar::{

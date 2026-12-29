@@ -20,8 +20,9 @@ serde_json = "1"
 tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "time", "sync"] }
 ```
 
-Cargo can select a compatible 0.3.x version. To reproduce 0.3.0, verify that
-version in your application's `Cargo.lock` and keep the lock for later builds.
+For a compatible 0.3.x first build, copy the files below and run
+`cargo build --examples` without a lock requirement. To reproduce 0.3.0, run
+the full block. Keep the resulting `Cargo.lock` for subsequent locked runs.
 Set `VSS_SOURCE` to the source root at **the same revision as this guide**.
 It supplies only example files. Keep the shared connection module alongside the examples as shown.
 

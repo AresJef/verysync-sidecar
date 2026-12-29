@@ -19,23 +19,35 @@ again before each subsequent write and leaves other settings alone. If another
 writer already changed a selected value, inspect the conflict and create a new
 preview before asking for approval again.
 
-```no_run
-use verysync_sidecar::{Client, FolderId, folders::FolderPatch, operation::SettingsChange, operation::SettingsFieldState};
+Use this function with an authenticated client and an existing folder ID.
+The review callback receives the exact preview that will be submitted.
+Return false to leave the folder unchanged.
 
-# async fn apply_reviewed_preview(client: &Client, id: &FolderId, approved: bool) -> verysync_sidecar::Result<()> {
-let patch = FolderPatch::default().label("Shared reports").paused(true);
-let preview = client.preview_settings(&[SettingsChange::Folder { id, patch: &patch }]).await?;
-// Show preview.steps() in your application's trusted review interface here.
-if approved {
-    let result = client.commit_settings_preview(preview).await;
-    for field in &result.steps[0].fields {
-        if field.state == SettingsFieldState::Confirmed {
-            // The current stored value matches this request.
+```rust,no_run
+use verysync_sidecar::{
+    folders::FolderPatch, operation::SettingsChange, operation::SettingsFieldState, Client,
+    FolderId,
+};
+
+async fn apply_reviewed_preview(
+    client: &Client,
+    id: &FolderId,
+    approve: impl FnOnce(&verysync_sidecar::operation::SettingsPreview) -> bool,
+) -> verysync_sidecar::Result<()> {
+    let patch = FolderPatch::default().label("Shared reports").paused(true);
+    let preview = client
+        .preview_settings(&[SettingsChange::Folder { id, patch: &patch }])
+        .await?;
+    if approve(&preview) {
+        let result = client.commit_settings_preview(preview).await;
+        for field in result.steps.iter().flat_map(|step| &step.fields) {
+            if field.state == SettingsFieldState::Confirmed {
+                println!("Confirmed a selected field.");
+            }
         }
     }
+    Ok(())
 }
-# Ok(())
-# }
 ```
 
 Each step keeps the original submission evidence alongside the field results.

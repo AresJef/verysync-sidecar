@@ -66,8 +66,8 @@ impl ManagedInstance {
     ///
     /// # Errors
     ///
-    /// Returns an error if the upgrade attempt cannot be prepared or identified. Inspect the
-    /// returned receipt and inner result for dispatch and response failures.
+    /// If attempt setup fails, no receipt is returned. Otherwise check the inner
+    /// result and receipt for helper launch, exit and cleanup evidence.
     pub async fn run_cli_upgrade(
         &mut self,
         command: KernelUpgradeCommand,
@@ -95,8 +95,8 @@ impl ManagedInstance {
     ///
     /// # Errors
     ///
-    /// Returns an error if the upgrade attempt cannot be prepared or identified. Inspect the
-    /// returned receipt and inner result for dispatch and response failures.
+    /// Setup can fail before the SDK creates an attempt. Once recorded, inspect
+    /// the receipt and inner result before considering any further upload.
     pub async fn upload_kernel_upgrade(
         &self,
         archive: crate::LocalAbsolutePath,

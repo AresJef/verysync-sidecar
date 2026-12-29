@@ -1,10 +1,10 @@
 # Check an operation before making changes
 
-Use the operation's preflight on an existing connection to inspect known
-requirements. The report contains the connection-time target information and
-recorded evidence. Select `PreflightReads::SelectedOperation` when you also
-want to make the documented reads. The report records when those reads finished
-and whether the target's reported identity and version still match.
+Choose `PreflightReads::None` to inspect the existing connection without
+sending another request. Choose `PreflightReads::SelectedOperation` to check
+the target again and make the reads below. Look at the completion time and
+identity match before relying on a read. Neither choice reserves permission
+to write.
 
 | Operation | Static evidence | Optional reads |
 | --- | --- | --- |
@@ -37,8 +37,9 @@ remains unconfirmed. A successful GUI or official account login
 leaves this specialized entitlement unknown. The preflight returns no folder
 entries and makes no request to acquire or change a license.
 
-## Example
+## Check one device from the SDK source tree
 
+Run these commands at the 0.3.0 source root with its supplied manifest.
 The `preflight_control` example reads one JSON object from standard input. The
 example connects to the explicit endpoint you provide and reports the selected
 prerequisites. Run its `--help` for the fields and access choices.

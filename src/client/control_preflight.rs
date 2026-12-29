@@ -7,7 +7,9 @@ use crate::{
 };
 
 impl Client {
-    /// Report known risks. Selected reads check only engine identity and platform.
+    /// Inspect connection risks without submitting a change. Selected reads compare
+    /// the device, version and platform with the connection. Check the report’s
+    /// observation for read failures. With no reads the identity stays unverified.
     pub async fn preflight(&self, reads: PreflightReads) -> OperationPreflightReport {
         crate::error::at_entry!("Client::preflight", async move {
             self.identity_preflight(Capability::Connection, reads).await

@@ -291,7 +291,7 @@ impl PageSize {
         })?;
         Ok(Self(size))
     }
-    /// Return the validated value.
+    /// Return the requested items per page. A reply may contain fewer.
     pub fn get(self) -> u16 {
         self.0
     }

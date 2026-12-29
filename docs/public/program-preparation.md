@@ -5,22 +5,56 @@ Selecting a source, adding the crate or compiling it never downloads or executes
 the vendor program. `DownloadOptions::prepare` is the explicit runtime action;
 it requires a Tokio runtime with I/O and timers.
 
-```rust,no_run
-# #[cfg(feature = "download")]
-# async fn prepare(destination: std::path::PathBuf) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::{releases::BuildVariant, DownloadOptions, OfficialProgram, PinnedVersion,
-    releases::ProgramArchitecture, releases::ProgramOs, ProgramTarget};
+In a new binary project, use these dependencies in `Cargo.toml`.
 
-let asset = OfficialProgram::select(&PinnedVersion::new("v2.33.2")?,
-    ProgramTarget::new(ProgramOs::Linux, ProgramArchitecture::Amd64,
-        BuildVariant::Standard))?;
-let prepared = DownloadOptions::new(asset, verysync_sidecar::LocalAbsolutePath::new(destination)?)?.prepare().await?;
-let local_program = prepared.program().clone();
-// Pass local_program to ManagedOptions for a separate explicit owned start.
-# let _ = local_program;
-# Ok(())
-# }
+```toml
+[dependencies]
+verysync-sidecar = { version = "0.3.0", features = ["download"] }
+tokio = { version = "1.54", features = ["macros", "rt"] }
 ```
+
+Set `PRIVATE_PATH` to a private absolute path under an existing parent.
+Copy this into `src/main.rs`. Pass the absolute destination as the only argument.
+For a compatible 0.3.x first run use `cargo run -- "$PRIVATE_PATH"`.
+To reproduce 0.3.0, generate a lockfile, run
+`cargo update -p verysync-sidecar --precise 0.3.0`, then use
+`cargo run --locked -- "$PRIVATE_PATH"`. Both runs can download the Linux
+AMD64 standard build. Neither starts it.
+
+```rust,no_run
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let destination = std::path::PathBuf::from(
+        std::env::args_os()
+            .nth(1)
+            .ok_or("Supply an absolute path")?,
+    );
+    use verysync_sidecar::{
+        releases::BuildVariant, releases::ProgramArchitecture, releases::ProgramOs,
+        DownloadOptions, OfficialProgram, PinnedVersion, ProgramTarget,
+    };
+
+    let asset = OfficialProgram::select(
+        &PinnedVersion::new("v2.33.2")?,
+        ProgramTarget::new(
+            ProgramOs::Linux,
+            ProgramArchitecture::Amd64,
+            BuildVariant::Standard,
+        ),
+    )?;
+    let prepared = DownloadOptions::new(
+        asset,
+        verysync_sidecar::LocalAbsolutePath::new(destination)?,
+    )?
+    .prepare()
+    .await?;
+    let _local_program = prepared.program().clone();
+    println!("Verified program ready.");
+    Ok(())
+}
+```
+
+Expect `Verified program ready.` after verification. Keep the returned local program for a separate managed start.
 
 The destination must be a new absolute native directory under an existing,
 caller-controlled parent. Existing files, directories and symlinks are refused

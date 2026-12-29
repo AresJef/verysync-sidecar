@@ -1,4 +1,6 @@
-//! Preview configuration in one process, then commit only after explicit approval.
+//! Review folder or listener changes from a private JSON line.
+//! Inspect each proposed difference before entering `apply`. Keep the terminal
+//! private and check field results separately from submission acknowledgements.
 
 use serde::Deserialize;
 use std::io::{self, BufRead, Read, Write};

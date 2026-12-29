@@ -1,4 +1,15 @@
-//! Explicit raw requests bound to an authenticated management connection.
+//! Send a management request when no typed operation covers the route.
+//!
+//! Build a [`RawRequest`] from individual path components and query values.
+//! Select [`RequestEffect::MayModify`] for any route that can change state,
+//! including a GET with side effects. Use [`RequestEffect::ReadOnly`] only
+//! when you know the operation has no such effects.
+//!
+//! Submit it through [`Client::raw_request`](crate::Client::raw_request).
+//! Inspect the status and body privately. If a write loses its reply, check
+//! current state before deciding whether another submission is safe.
+//!
+//! See [operation results](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/operation-results.md).
 
 use crate::{internal::limits::*, Error, LimitResource, Result};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};

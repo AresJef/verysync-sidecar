@@ -1,4 +1,6 @@
-//! Recover an operation through separately chosen trust, using read-only APIs.
+//! Check a saved receipt without repeating its write. Supply trust and device
+//! identity independently, or select the original installation for a local
+//! program comparison. Treat the observation separately from the saved outcome.
 
 use std::{ffi::OsStr, fs::File, io::Read, path::Path, process::ExitCode, time::Duration};
 use verysync_sidecar::{

@@ -92,8 +92,8 @@ pub(crate) struct UpgradeObservationScope {
 ///
 /// # Errors
 ///
-/// Returns an error if the managed identity or generation cannot be verified. Inspect the
-/// observation separately before assuming the process has stopped.
+/// A deadline setup failure prevents observation. Check the returned comparison
+/// for an unconfirmed result, including a receipt without a distinct trusted target.
 pub async fn observe_current_upgrade_program(
     options: &ManagedOptions,
     receipt: &UpgradeReceipt,
@@ -222,8 +222,8 @@ impl ManagedInstance {
     ///
     /// # Errors
     ///
-    /// Returns an error if the managed identity or generation cannot be verified. Inspect the
-    /// observation separately before assuming the process has stopped.
+    /// A deadline setup failure prevents observation. Inspect the returned comparison
+    /// before treating the program on disk as the target of this receipt.
     pub async fn observe_upgrade_program(
         &self,
         receipt: &UpgradeReceipt,

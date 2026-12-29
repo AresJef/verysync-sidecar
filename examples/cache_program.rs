@@ -1,4 +1,6 @@
-//! Explicit fixed cache preparation; never starts a vendor program.
+//! Prepare a catalog target in a private absolute cache root with the `download` feature.
+//! An optional source URL changes where the archive comes from. The pins still apply.
+//! Check stderr for a verified cache hit or download. No vendor program starts.
 use std::path::PathBuf;
 use verysync_sidecar::{
     managed::CachePolicy, managed::CacheStatus, releases::official_programs, ProgramCache,

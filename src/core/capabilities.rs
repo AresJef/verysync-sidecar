@@ -1,4 +1,15 @@
-//! Library implementation, recorded validation and unprobed instance conditions.
+//! Check what the SDK implements and what the selected device has shown.
+//!
+//! Start with [`library_capabilities`] for the SDK inventory. Use
+//! [`Client::capabilities`](crate::Client::capabilities) for the connected target.
+//! Recorded validation applies only to the listed conditions.
+//!
+//! Before a specific operation, choose [`PreflightReads::None`] for existing
+//! evidence or [`PreflightReads::SelectedOperation`] for fresh checks.
+//! Inspect [`OperationPreflightReport`] for unknown access or license conditions.
+//! Even a successful read leaves write permission unproven.
+//!
+//! See [preflight choices](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/control-preflight.md).
 
 use crate::{
     DeviceId, EndpointKind, Error, InstanceInfo, KernelUpgradeCheck, OfficialProgram,

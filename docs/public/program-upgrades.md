@@ -1,15 +1,15 @@
-# Program upgrades and offline state restoration
+# Upgrade a program and preserve a recovery path
 
-To replace the executable or restore saved state, stop the managed instance
-normally and save its private state first. The built-in upgrade receives a
-request from a running instance. When VerySync is available again, check the
-reported version, device identity, and the files or settings you need. If the
-result is uncertain, preserve the saved state and check the running program
-before requesting another upgrade.
+| Starting point | Action |
+| --- | --- |
+| Running owner and a catalog archive | [Install and verify](#install-and-verify-a-fixed-kernel) the executable. Keep a backup from a previous normal stop. |
+| Replacement executable already on disk | [Stop and snapshot](#stop-snapshot-and-select-a-program) before starting it. |
+| Interrupted request | Preserve the receipt and compare the executable digest and device identity before another write. |
 
-Executable selection, the kernel's built-in upgrader and private-state snapshots
-are separate explicit operations. Adding or compiling this crate performs none
-of them. The default accepted version remains **v2.33.2**. An older/newer program
+The functions below run on your Tokio runtime. Use a dedicated installation.
+A provider check can contact the configured feed.
+
+The default accepted version remains **v2.33.2**. An older/newer program
 requires `VersionPolicy::AllowUnverified`; this opt-in does not waive identity,
 authentication, configuration-schema or platform checks. Startup compares actual
 CLI and authenticated management versions. A successful version change does not
@@ -44,17 +44,23 @@ same instance was ready, the SDK skips both the upload and startup. Verify
 application-specific files or migrations separately.
 
 ```rust,no_run
-# async fn install(core: &verysync_sidecar::ManagedInstance,
-#     archive: std::path::PathBuf, target: &verysync_sidecar::OfficialProgram)
-#     -> verysync_sidecar::Result<()> {
-use verysync_sidecar::OperationOptions;
+async fn install(
+    core: &verysync_sidecar::ManagedInstance,
+    archive: std::path::PathBuf,
+    target: &verysync_sidecar::OfficialProgram,
+) -> verysync_sidecar::Result<()> {
+    use verysync_sidecar::OperationOptions;
 
-let report = core
-    .install_kernel_upgrade(verysync_sidecar::LocalAbsolutePath::new(archive)?, target, OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(45)?))
-    .await?;
-println!("{report}");
-# Ok(())
-# }
+    let report = core
+        .install_kernel_upgrade(
+            verysync_sidecar::LocalAbsolutePath::new(archive)?,
+            target,
+            OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(45)?),
+        )
+        .await?;
+    println!("{report}");
+    Ok(())
+}
 ```
 
 Set one total timeout with `OperationOptions`. Add
@@ -101,26 +107,46 @@ retries the new selection instead of silently opening a possibly migrated
 database with the old executable. Cleanup may still be ending when an immediate
 retry reports the state busy.
 
+Supply a `save_pin` callback that durably stores the manifest digest separately
+from the backup. If it fails, the function leaves the owner stopped. Check the
+restart report for a transition before using the new generation.
+
 ```rust,no_run
-# async fn change(core: &mut verysync_sidecar::ManagedInstance,
-#     destination: std::path::PathBuf, next: verysync_sidecar::LocalProgram)
-#     -> verysync_sidecar::Result<()> {
-use verysync_sidecar::managed::StateBackupOptions;
-let stopped = core.shutdown(verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(10)?)).await?.original?;
-assert!(stopped.tree_stopped && stopped.state_released && !stopped.forced && stopped.code == Some(0));
-let saved = core.backup_state(StateBackupOptions::new(verysync_sidecar::LocalAbsolutePath::new(destination)?)?).await?;
-let pin = saved.info().manifest_sha256; // Retain separately in trusted storage.
-let report = core.restart(
-    Some(next), verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(45)?),
-).await?;
-let Some(transition) = &report.transition else {
-    eprintln!("{report}");
-    return Ok(());
-};
-assert!(transition.previous_exit.tree_stopped);
-# let _ = pin;
-# Ok(())
-# }
+async fn change(
+    core: &mut verysync_sidecar::ManagedInstance,
+    destination: std::path::PathBuf,
+    next: verysync_sidecar::LocalProgram,
+    save_pin: impl FnOnce([u8; 32]) -> verysync_sidecar::Result<()>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use verysync_sidecar::managed::StateBackupOptions;
+    let stopped = core
+        .shutdown(verysync_sidecar::OperationOptions::new(
+            verysync_sidecar::NonZeroTimeout::from_secs(10)?,
+        ))
+        .await?
+        .original?;
+    if !stopped.tree_stopped || !stopped.state_released || stopped.forced || stopped.code != Some(0) {
+        return Err("Check the exit report before taking a backup".into());
+    }
+    let saved = core
+        .backup_state(StateBackupOptions::new(
+            verysync_sidecar::LocalAbsolutePath::new(destination)?,
+        )?)
+        .await?;
+    save_pin(saved.info().manifest_sha256)?;
+    let report = core
+        .restart(
+            Some(next),
+            verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(
+                45,
+            )?),
+        )
+        .await?;
+    if report.transition.is_none() {
+        return Err(report.to_string().into());
+    }
+    Ok(())
+}
 ```
 
 Take the snapshot from the latest owner after its normal exit. The SDK checks
@@ -317,16 +343,16 @@ Pass a total time allowance. Each HTTP request also keeps the deadline
 configured on the connection.
 
 ```rust,no_run
-# async fn check(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
-
-let attempt = client
-    .upgrades().query_provider_once(verysync_sidecar::NonZeroTimeout::from_secs(12)?)
-    .await?;
-eprintln!("Upgrade check: {:?}", attempt.receipt.outcome());
-let check = attempt.result?;
-println!("Provider reports a newer release: {}", check.newer);
-# Ok(())
-# }
+async fn check(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
+    let attempt = client
+        .upgrades()
+        .query_provider_once(verysync_sidecar::NonZeroTimeout::from_secs(12)?)
+        .await?;
+    eprintln!("Upgrade check: {:?}", attempt.receipt.outcome());
+    let check = attempt.result?;
+    println!("Provider reports a newer release: {}", check.newer);
+    Ok(())
+}
 ```
 
 The outer result reports whether the SDK could start recording the attempt.

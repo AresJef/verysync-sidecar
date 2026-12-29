@@ -114,7 +114,15 @@ pub(crate) fn escape_control_and_bidi(text: &str) -> String {
     output
 }
 
-/// Escaped, bounded text prepared while credentials were available.
+/// Inspect up to 512 bytes of escaped diagnostic text with known secrets masked.
+///
+/// The SDK checks the full input before shortening the escaped text at a UTF-8
+/// boundary. It can replace the entire preview with `[REDACTED]`, for example
+/// when a partial stream might split a credential. Unknown private values can
+/// remain. Review the text before sharing it or writing it to a log.
+///
+/// Display appends ` [truncated]` when [`Self::is_truncated`] is true.
+/// Debug shows lengths and truncation without the text.
 #[derive(Clone, Eq, PartialEq)]
 pub struct SafeTextPreview {
     pub(crate) text: String,
@@ -149,15 +157,17 @@ impl SafeTextPreview {
     pub fn as_str(&self) -> &str {
         &self.text
     }
-    /// Whether any original content was omitted.
+    /// True for a shortened or fully suppressed preview. Replacing individual
+    /// secrets alone need not set this flag.
     pub fn is_truncated(&self) -> bool {
         self.is_truncated
     }
-    /// Number of bytes of preview text retained.
+    /// Bytes retained after escaping, excluding the display suffix. A fully
+    /// masked preview reports zero even though the marker is visible.
     pub fn captured_bytes(&self) -> usize {
         self.captured_bytes
     }
-    /// Size before escaping and redaction, when known.
+    /// Source length in bytes before escaping and masking, or `None` if unknown.
     pub fn original_bytes(&self) -> Option<u64> {
         self.original_bytes
     }
@@ -205,18 +215,21 @@ impl SafeTextPreview {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-/// Completeness of the retained evidence.
+/// Check how much of the original diagnostic payload is available.
+///
+/// This describes the evidence, independently of the shorter [`SafeTextPreview`].
+/// Even a complete payload can contain private data or an error response.
 #[non_exhaustive]
 pub enum PayloadState {
-    /// All bytes were captured.
+    /// All payload bytes were retained. Check the operation result separately.
     Complete,
-    /// Only a bounded portion was retained.
+    /// The capture limit cut off the retained bytes. Do not parse them as a full reply.
     Truncated,
-    /// The stream ended before the reply was complete.
+    /// The stream stopped before completion. A prefix may still be available.
     Incomplete,
-    /// No bytes were available.
+    /// No payload was available. This does not establish an empty reply.
     Unavailable,
-    /// Private content was suppressed.
+    /// The capture withheld private content. Use status and length evidence instead.
     Redacted,
 }
 

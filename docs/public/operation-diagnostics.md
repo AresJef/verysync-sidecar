@@ -4,18 +4,25 @@ Attach `OperationDiagnostics` to one call when you need to know where it
 stopped. The capture stays in memory. It does not add requests, start a
 program or write a log file.
 
+Add `verysync-sidecar = "0.3.0"` under `[dependencies]` and copy this into `src/main.rs`.
+
 ```rust
 use verysync_sidecar::{operation::OperationDiagnostics, OperationOptions};
 
-let trace = OperationDiagnostics::new();
-let options = OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(15)?)
-    .with_diagnostics(trace.clone());
-// Pass options to the operation that needs diagnosis.
-let snapshot = trace.snapshot();
-assert_eq!(snapshot.operation_id, None); // The example has not started a call.
-let json = snapshot.encode()?;
-# Ok::<(), verysync_sidecar::Error>(())
+fn main() -> verysync_sidecar::Result<()> {
+    let trace = OperationDiagnostics::new();
+    let _options = OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(15)?)
+        .with_diagnostics(trace.clone());
+    // Pass options to the operation that needs diagnosis.
+    let snapshot = trace.snapshot();
+    println!("Operation started: {}", snapshot.operation_id.is_some());
+    Ok(())
+}
 ```
+
+This prints `Operation started: false`. Building options alone does not claim
+the capture. Pass the options to a call, then use `trace.snapshot().encode()?`
+to export the evidence.
 
 Allocate one capture per call. The first call to claim it gets a nonzero
 `operation_id`, unique within this process. That ID stays the same across
