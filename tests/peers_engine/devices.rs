@@ -850,3 +850,128 @@ async fn device_control_effects(case: RemovalCase) -> TestResult {
     }
     Ok(())
 }
+
+#[path = "../common/setting_dat.rs"]
+mod setting_dat;
+
+#[tokio::test]
+async fn remote_zero_port_native_reply_and_connection_effect() -> TestResult {
+    use verysync_sidecar::network::{DeviceTransport, PeerConnectionType};
+
+    let root = tempfile::Builder::new().prefix("vz-").tempdir()?.keep();
+    let mut listener = ManagedInstance::start(options(&root.join("l"))?).await?;
+    let receiver = listener.client().instance().device_id.clone();
+    let endpoint = address(listener.client()).await?;
+    let config = setting_dat::read(listener.state_directory())?;
+    let devices = config["3"].as_array().ok_or("listener devices missing")?;
+    assert!(devices.len() == 1);
+    let binary = devices[0]["1"]
+        .as_slice()
+        .ok_or("listener identity missing")?;
+    assert!(binary.len() == 32);
+    // Use a new identity for each write. The listener has no concrete dial address.
+    for (settings, zero) in [
+        (options(&root.join("a"))?, false),
+        (options(&root.join("b"))?, true),
+    ] {
+        let mut dialer = ManagedInstance::start(settings).await?;
+        let sender = dialer.client().instance().device_id.clone();
+        private_redial::configure(dialer.client()).await?;
+        for (client, peer, paused) in [
+            (listener.client(), &sender, false),
+            (dialer.client(), &receiver, true),
+        ] {
+            let network = client.network().network_configuration().await?;
+            let transport = client.network().transport_configuration().await?;
+            assert!(!network.global_announce_enabled && !network.local_announce_enabled);
+            assert!(
+                !transport.tracker_enabled
+                    && !transport.udp_enabled
+                    && !transport.nat_enabled
+                    && !transport.relays_enabled
+                    && !transport.tcp_punch_enabled
+            );
+            let patch = DevicePatch::default()
+                .addresses(vec!["dynamic".into()])
+                .allowed_transports(vec![DeviceTransport::Tcp])
+                .paused(paused);
+            assert!(
+                client
+                    .devices()
+                    .create(&CreateDeviceOptions::new(peer.clone()).settings(patch))
+                    .await?
+                    .requested_fields_match
+            );
+            connected(client, peer, false).await?;
+        }
+        let destination = if zero { "tcp://127.0.0.1:0" } else { &endpoint };
+        let request = RawRequest::new(
+            RawMethod::Patch,
+            ["rest", "config", "devices", receiver.as_str()],
+            RequestEffect::MayModify,
+        )?
+        .json_body(&json!({"addresses":[destination],"paused":false}))?;
+        let response = dialer.client().raw_request(request).await?;
+        let preview = if response.body_bytes().is_empty() {
+            "empty"
+        } else {
+            "[REDACTED]"
+        };
+        println!("zero={zero} status={} preview={preview}", response.status());
+        let current = dialer.client().devices().get(&receiver).await?;
+        assert!(current.addresses == [destination] && !current.paused);
+        let disk = setting_dat::read(dialer.state_directory())?;
+        assert!(!setting_dat::credential(&disk)?.is_empty());
+        let entry = disk["3"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["1"].as_slice() == Some(binary)))
+            .ok_or("missing persisted listener")?;
+        let addresses = entry["3"].as_array().ok_or("missing persisted addresses")?;
+        assert!(addresses.len() == 1 && addresses[0].as_str() == Some(destination));
+        println!("selected address persisted for listener=true");
+        assert_eq!(response.status(), 200);
+        assert!(response.body_bytes().is_empty());
+        if zero {
+            // Observe both ends across the configured five-second redial interval.
+            // A disconnected snapshot cannot establish an attempted dial.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+            let mut samples = 0;
+            loop {
+                for (client, peer) in [(dialer.client(), &receiver), (listener.client(), &sender)] {
+                    let snapshot = client.network().connections().await?;
+                    assert!(!snapshot.connections.get(peer).is_some_and(|c| c.connected));
+                }
+                samples += 1;
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(samples > 1);
+            println!("zero port disconnected samples={samples} dial_attempt=unknown");
+        } else {
+            connected(dialer.client(), &receiver, true).await?;
+            connected(listener.client(), &sender, true).await?;
+            let snapshot = dialer.client().network().connections().await?;
+            let connection = snapshot
+                .connections
+                .get(&receiver)
+                .ok_or("missing direct connection")?;
+            assert!(
+                connection.connected
+                    && matches!(
+                        connection.connection_type,
+                        Some(PeerConnectionType::TcpClient)
+                    )
+            );
+            assert!(connection.address.as_deref() == endpoint.strip_prefix("tcp://"));
+            println!("real port connected on selected TCP endpoint=true");
+        }
+        let exit = crate::lifecycle::shutdown(&mut dialer).await?;
+        assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
+    }
+    let exit = crate::lifecycle::shutdown(&mut listener).await?;
+    assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}

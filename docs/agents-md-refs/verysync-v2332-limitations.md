@@ -176,18 +176,26 @@ separately. Source inspection alone establishes none of those four levels.
 - Reject remote dial port `:0` at write boundaries. Local
   `BindPort::Ephemeral` remains available.
 
-## Risk leads awaiting per-platform native evidence
+## Archive defaults, peer passwords and remote port zero
 
-The repository lacks per-platform native logs for these leads. None qualifies
-as a six-profile finding. Test each with isolated controls and keep unobserved
-effects unknown.
+**Verified on macOS arm64 only** using isolated native processes on macOS 27.3.1
+(26C91), official v2.33.2 `macos-arm64-standard`, executable SHA-256
+`f8e9bd67be3fb1b45eafea794008c4dfae24aec4e177617578b268598bf12274`.
+**Pending pre-release engine-tests.yml** for macOS AMD64, Linux AMD64 and ARM64,
+and Windows AMD64 and ARM64. Keep these observations separate from six-profile findings.
 
-- Check whether FTP/SFTP archive defaults survive restart and apply to new
-  folders. Inspect stored settings and actual archive contents independently.
-- Check whether sparse or reordered PATCH arrays shift `encryptionPassword`
-  between devices. Compare synthetic values by peer identity without logging them.
-- Check the reported HTTP 500 when the engine dials a remote `:0` endpoint.
-  Separate pre-dispatch SDK rejection from any recorded native reply and effect.
+| Case | Target and exact test | Independently checked effect (level 4) |
+| --- | --- | --- |
+| 0-1 | `file_history_engine` / `ftp_defaults_survive_restart_and_apply_to_new_folders` | The template survived restart and a new folder inherited it. The first overwrite reproduced the full [FTP refusal](#first-ftp-archive). No upload occurred in the observation window. |
+| 0-1 | `file_history_engine` / `sftp_defaults_survive_restart_and_apply_to_new_folders` | The template survived restart and a new folder inherited it. The peer stored the original bytes. Listing and restoring the version recovered those bytes. |
+| 0-2 | `configuration_engine` / `encrypted_folder_cases::peer_passwords_follow_device_identity_after_patch` | Native `PATCH /rest/config/folders/{id}` removed the missing peer in a sparse array. Reordering with explicit passwords preserved ownership. Omitting them during reordering swapped both passwords by index in `setting.dat`. After baseline restoration the typed SDK wrote the complete ordered array with explicit values and preserved both identities. |
+| 0-3 | `peers_engine` / `devices::remote_zero_port_native_reply_and_connection_effect` | A native `MayModify` PATCH returned HTTP 200 with an empty body and persisted the remote `:0` address. Both ends remained disconnected during sampling. The real-port control connected over TCP. |
+
+For 0-3, `input_validation_contract` /
+`remote_zero_port_is_rejected_before_device_reads_or_writes` confirms that
+`DevicePatch::addresses` with port zero fails validation before any device request.
+The native reply (level 3) did not reproduce the reported HTTP 500. No active dial
+was observed. Whether the engine attempted one remains `unknown`.
 
 ## Measured minimum systems
 

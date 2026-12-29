@@ -1131,6 +1131,27 @@ fn invalid_proxy_authority_is_attributed_to_the_proxy_address() {
 }
 
 #[tokio::test]
+async fn remote_zero_port_is_rejected_before_device_reads_or_writes() -> TestResult {
+    let server = ScriptedServer::start(vec![linux_version(), identity()]).await?;
+    let client = Client::connect(server.options()?).await?;
+    let peer = DeviceId::parse(&ID.replace('A', "B"))?;
+    let patch = DevicePatch::default().addresses(vec!["tcp://127.0.0.1:0".into()]);
+    let error = client
+        .devices()
+        .update(&peer, &patch)
+        .await
+        .expect_err("invalid remote port");
+    assert_eq!(server.finish().await?.len(), 2);
+    invalid(
+        error,
+        InputIssue::Format,
+        "DevicesClient::update",
+        Some("patch"),
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn direct_patch_submissions_reject_before_identity_or_configuration_reads() -> TestResult {
     let server = ScriptedServer::start(vec![linux_version(), identity()]).await?;
     let client = Client::connect(server.options()?).await?;

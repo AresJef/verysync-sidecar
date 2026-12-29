@@ -557,3 +557,228 @@ async fn native_receive_encrypted_group_keeps_registration_and_peer_setting() ->
     );
     Ok(())
 }
+
+#[path = "../common/setting_dat.rs"]
+mod setting_dat;
+
+#[tokio::test]
+async fn peer_passwords_follow_device_identity_after_patch() -> TestResult {
+    let root = tempfile::Builder::new().prefix("vp-").tempdir()?.keep();
+    let mut core = ManagedInstance::start(options(&root.join("a"))?).await?;
+    let folder = FolderId::parse("903369745331104675")?;
+    let path = root.join("f");
+    fs::create_dir(&path)?;
+    core.client()
+        .folders()
+        .create(
+            &CreateFolderOptions::new(
+                folder.clone(),
+                TargetPath::local(LocalAbsolutePath::parse(path)?),
+            )
+            .paused(true),
+        )
+        .await?;
+    let mut peers = Vec::new();
+    for settings in [options(&root.join("b"))?, options(&root.join("c"))?] {
+        let mut peer = ManagedInstance::start(settings).await?;
+        let id = peer.client().instance().device_id.clone();
+        let exit = crate::lifecycle::shutdown(&mut peer).await?;
+        assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
+        assert!(
+            core.client()
+                .devices()
+                .create(
+                    &CreateDeviceOptions::new(id.clone())
+                        .settings(DevicePatch::default().paused(true))
+                )
+                .await?
+                .requested_fields_match
+        );
+        assert!(
+            core.client()
+                .folders()
+                .share_with(&folder, &id)
+                .await?
+                .association_present
+        );
+        let password = set_fresh_password(core.client(), &folder, &id).await?;
+        // Each fresh peer has just its own binary device ID in setting.dat.
+        let settings = setting_dat::read(peer.state_directory())?;
+        let devices = settings["3"].as_array().ok_or("missing device records")?;
+        assert!(devices.len() == 1);
+        let binary = devices[0]["1"]
+            .as_slice()
+            .ok_or("missing native identity")?;
+        assert!(binary.len() == 32);
+        peers.push((id, binary.to_vec(), password));
+    }
+    assert!(peers[0].1 != peers[1].1 && peers[0].2 != peers[1].2);
+    let client = core.client();
+    // The second typed write must retain the first peer's password as well.
+    assert!(password_classes(&core, &folder, &peers)? == ["own", "own"]);
+    println!("ordered typed SDK writes retained both passwords by identity=true");
+    let baseline = password_rows(client, &folder).await?;
+    assert_eq!(baseline.len(), 3);
+    let mut positions = Vec::new();
+    for (id, _, password) in &peers {
+        let index = baseline
+            .iter()
+            .position(|row| row["deviceID"] == id.as_str())
+            .ok_or("missing baseline peer")?;
+        assert!(baseline[index]["encryptionPassword"] == *password);
+        positions.push(index);
+    }
+    let mut reordered = baseline.clone();
+    reordered.swap(positions[0], positions[1]);
+    let mut omitted = reordered.clone();
+    for &index in &positions {
+        let removed = omitted[index]
+            .as_object_mut()
+            .ok_or("invalid peer")?
+            .remove("encryptionPassword");
+        assert!(removed.is_some() && omitted[index].get("encryptionPassword").is_none());
+    }
+    let mut sparse = baseline.clone();
+    sparse.remove(positions[1]);
+    assert_eq!(sparse.len(), baseline.len() - 1);
+    // v2.33.2 inherits omitted fields by array position, even across identities.
+    assert_eq!(core.program_info().version, "v2.33.2");
+    for (variant, rows, expected) in [
+        ("sparse", sparse, ["own", "absent"]),
+        ("explicit", reordered, ["own", "own"]),
+        ("omitted", omitted, ["other", "other"]),
+    ] {
+        if variant != "sparse" {
+            patch_password_rows(client, &folder, &baseline, &peers).await?;
+        }
+        assert!(password_rows(client, &folder).await? == baseline);
+        assert!(password_classes(&core, &folder, &peers)? == ["own", "own"]);
+        patch_password_rows(client, &folder, &rows, &peers).await?;
+        let after = password_rows(client, &folder).await?;
+        let classes = password_classes(&core, &folder, &peers)?;
+        assert_eq!(after.len(), rows.len());
+        for row in &rows {
+            assert_eq!(
+                after
+                    .iter()
+                    .filter(|item| item["deviceID"] == row["deviceID"])
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(classes, expected, "{variant}");
+        println!(
+            "variant={variant} members={} first={} second={}",
+            after.len(),
+            classes[0],
+            classes[1]
+        );
+    }
+
+    patch_password_rows(client, &folder, &baseline, &peers).await?;
+    assert!(password_rows(client, &folder).await? == baseline);
+    assert!(password_classes(&core, &folder, &peers)? == ["own", "own"]);
+    let replacement = set_fresh_password(client, &folder, &peers[0].0).await?;
+    assert!(peers.iter().all(|peer| peer.2 != replacement));
+    peers[0].2 = replacement;
+    assert!(password_classes(&core, &folder, &peers)? == ["own", "own"]);
+    println!("typed SDK replacement after baseline restore preserved both peer identities=true");
+
+    let exit = crate::lifecycle::shutdown(&mut core).await?;
+    assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+async fn set_fresh_password(
+    client: &Client,
+    folder: &FolderId,
+    id: &DeviceId,
+) -> TestResult<String> {
+    use verysync_sidecar::folders::{EncryptionPassword, FolderPeerEncryption};
+
+    let mut random = [0; 16];
+    getrandom::fill(&mut random).map_err(|_| "random generation failed")?;
+    let password = format!("fixture-{:032x}", u128::from_be_bytes(random));
+    let secret = EncryptionPassword::parse(&password)?;
+    assert!(!format!("{secret:?}").contains(&password));
+    let change = FolderPeerEncryption::Set(secret);
+    let report = client
+        .folders()
+        .set_peer_encryption_password(folder, id, &change)
+        .await?;
+    assert!(report.requested_password_matches && report.password_is_set == Some(true));
+    Ok(password)
+}
+
+type PasswordPeer = (DeviceId, Vec<u8>, String);
+
+async fn password_rows(client: &Client, folder: &FolderId) -> TestResult<Vec<serde_json::Value>> {
+    let config = client.admin().configuration().await?;
+    let rows = config.native_document()["folders"]
+        .as_array()
+        .and_then(|folders| folders.iter().find(|row| row["id"] == folder.as_str()))
+        .and_then(|row| row["devices"].as_array())
+        .ok_or("missing folder peers")?;
+    Ok(rows.clone())
+}
+
+async fn patch_password_rows(
+    client: &Client,
+    folder: &FolderId,
+    rows: &[serde_json::Value],
+    peers: &[PasswordPeer],
+) -> TestResult {
+    use verysync_sidecar::raw::{RawMethod, RawRequest, RequestEffect};
+    let request = RawRequest::new(
+        RawMethod::Patch,
+        ["rest", "config", "folders", folder.as_str()],
+        RequestEffect::MayModify,
+    )?
+    .json_body(&serde_json::json!({"devices":rows}))?;
+    let debug = format!("{request:?}");
+    assert!(peers
+        .iter()
+        .all(|(_, _, password)| !debug.contains(password)));
+    let response = client.raw_request(request).await?;
+    assert_eq!(response.status(), 200);
+    assert!(response.body_bytes().is_empty());
+    Ok(())
+}
+
+fn password_classes(
+    core: &ManagedInstance,
+    folder: &FolderId,
+    peers: &[PasswordPeer],
+) -> TestResult<Vec<&'static str>> {
+    let config = setting_dat::read(core.state_directory())?;
+    assert!(!setting_dat::credential(&config)?.is_empty());
+    let rows = config["2"]
+        .as_array()
+        .and_then(|folders| {
+            folders
+                .iter()
+                .find(|row| row["1"].as_str() == Some(folder.as_str()))
+        })
+        .and_then(|row| row["6"].as_array())
+        .ok_or("missing persisted peers")?;
+    let mut classes = Vec::new();
+    for (_, binary, password) in peers {
+        let mut matches = rows
+            .iter()
+            .filter(|row| row["1"].as_slice() == Some(binary.as_slice()));
+        let class = match matches.next() {
+            None => "absent",
+            Some(row) => match row["3"].as_str() {
+                None if row["3"].is_nil() => "missing",
+                Some("") => "empty",
+                Some(value) if value == password => "own",
+                Some(value) if peers.iter().any(|p| value == p.2) => "other",
+                _ => "unknown",
+            },
+        };
+        assert!(matches.next().is_none());
+        classes.push(class);
+    }
+    Ok(classes)
+}

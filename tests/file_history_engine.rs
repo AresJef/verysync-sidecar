@@ -211,17 +211,55 @@ impl Drop for HistoryFixture {
 
 #[tokio::test]
 async fn public_remote_sftp_archive_location_retains_and_restores_versions() -> TestResult {
-    remote_archive_case(verysync_sidecar::sync::StorageProtocol::Sftp, false).await
+    remote_archive_case(
+        verysync_sidecar::sync::StorageProtocol::Sftp,
+        ArchiveSetup::Folder,
+    )
+    .await
 }
 #[tokio::test]
 async fn public_remote_sftp_key_file_archive_authenticates_without_password_fallback() -> TestResult
 {
-    remote_archive_case(verysync_sidecar::sync::StorageProtocol::Sftp, true).await
+    remote_archive_case(
+        verysync_sidecar::sync::StorageProtocol::Sftp,
+        ArchiveSetup::Key,
+    )
+    .await
 }
 #[tokio::test]
 async fn public_remote_ftp_archive_location_checks_first_generation_boundary() -> TestResult {
-    remote_archive_case(verysync_sidecar::sync::StorageProtocol::Ftp, false).await
+    remote_archive_case(
+        verysync_sidecar::sync::StorageProtocol::Ftp,
+        ArchiveSetup::Folder,
+    )
+    .await
 }
+
+#[tokio::test]
+async fn ftp_defaults_survive_restart_and_apply_to_new_folders() -> TestResult {
+    remote_archive_case(
+        verysync_sidecar::sync::StorageProtocol::Ftp,
+        ArchiveSetup::Defaults,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn sftp_defaults_survive_restart_and_apply_to_new_folders() -> TestResult {
+    remote_archive_case(
+        verysync_sidecar::sync::StorageProtocol::Sftp,
+        ArchiveSetup::Defaults,
+    )
+    .await
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ArchiveSetup {
+    Folder,
+    Key,
+    Defaults,
+}
+
 fn ftp_peer_events(peer: &archive_storage_service::Service) -> TestResult<(bool, Vec<String>)> {
     use std::io::Read;
     let mut bytes = Vec::new();
@@ -299,7 +337,7 @@ fn sftp_peer_auth(
 
 async fn remote_archive_case(
     protocol: verysync_sidecar::sync::StorageProtocol,
-    key_auth: bool,
+    setup: ArchiveSetup,
 ) -> TestResult {
     let mut fixture = HistoryFixture::default();
     let root_dir = fixture
@@ -307,7 +345,7 @@ async fn remote_archive_case(
         .insert(tempfile::Builder::new().prefix("varc-").tempdir()?);
     let root = root_dir.path();
     let result = async {
-        let peer = fixture.peer.insert(if key_auth {
+        let peer = fixture.peer.insert(if setup == ArchiveSetup::Key {
             archive_storage_service::Service::start_key_only_sftp(&root.join("peer"))?
         } else if protocol == verysync_sidecar::sync::StorageProtocol::Ftp {
             archive_storage_service::Service::start_observed_ftp(&root.join("peer"))?
@@ -316,7 +354,7 @@ async fn remote_archive_case(
         });
         let a = fixture.first.start(options(&root.join("a"))?).await?;
         let b = fixture.second.start(options(&root.join("b"))?).await?;
-        remote_versions(a, b, peer, protocol, key_auth, root).await
+        remote_versions(a, b, peer, protocol, setup, root).await
     }
     .await;
     fixture.finish(result).await
@@ -327,11 +365,12 @@ async fn remote_versions(
     b: &mut ManagedInstance,
     peer: &mut archive_storage_service::Service,
     protocol: verysync_sidecar::sync::StorageProtocol,
-    key_auth: bool,
+    setup: ArchiveSetup,
     root: &Path,
 ) -> TestResult {
     use verysync_sidecar::files::VersionArchiveLocation;
 
+    let key_auth = setup == ArchiveSetup::Key;
     let archive = peer.share.join("archive");
     let key_file = root.join("peer").join("key 路径 %.pem");
     let mut key_bytes = None;
@@ -380,18 +419,47 @@ async fn remote_versions(
     let old = b"retained original archive bytes";
     let new = b"new remote content with a different length";
     std::fs::write(source.join(name), old)?;
+    let policy = FolderVersioningPolicy::Simple {
+        keep: 3,
+        cleanout_days: 0,
+        cleanup_interval_seconds: 3600,
+    };
+    let location = VersionArchiveLocation::remote_uri(uri.as_str())?;
+    assert!(!format!("{location:?}").contains(uri.as_str()));
+    let template = if setup == ArchiveSetup::Defaults {
+        assert!(
+            b.client()
+                .folders()
+                .set_default_versioning(policy.clone())
+                .await?
+                .requested_fields_match
+        );
+        let update = b
+            .client()
+            .folders()
+            .set_default_archive_location(&location)
+            .await?;
+        assert!(update.requested_fields_match);
+        let identity = b.client().instance().device_id.clone();
+        let exit = crate::lifecycle::shutdown(b).await?;
+        assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
+        crate::lifecycle::restart(b).await?;
+        assert!(b.client().instance().device_id == identity);
+        let retained = b.client().folders().default_versioning().await?;
+        assert!(retained == update.configuration && retained.filesystem_path == uri.as_str());
+        assert!(retained.kind == "simple" && retained.params.get("keep").is_some_and(|v| v == "3"));
+        println!("remote archive template retained after restart=true");
+        Some(retained)
+    } else {
+        None
+    };
     let (af, bf) = register(a, b, &source, &receive).await?;
-    b.client()
-        .files()
-        .set_folder_versioning(
-            &bf.id,
-            FolderVersioningPolicy::Simple {
-                keep: 3,
-                cleanout_days: 0,
-                cleanup_interval_seconds: 3600,
-            },
-        )
-        .await?;
+    if template.is_none() {
+        b.client()
+            .files()
+            .set_folder_versioning(&bf.id, policy)
+            .await?;
+    }
     let prior = b.client().files().folder_versioning(&bf.id).await?;
     if key_auth {
         let mut wrong = uri.clone();
@@ -441,14 +509,20 @@ async fn remote_versions(
         );
         eprintln!("private remote archive stage: wrong key rejected by actual key-only peer");
     }
-    let location = VersionArchiveLocation::remote_uri(uri.as_str())?;
-    assert!(!format!("{location:?}").contains(uri.as_str()));
-    let changed = b
-        .client()
-        .files()
-        .set_version_archive_location(&bf.id, &location)
-        .await?;
-    assert!(changed.requested_fields_match);
+    if let Some(template) = template {
+        assert!(
+            prior == template,
+            "new folder did not inherit archive defaults"
+        );
+        println!("new folder inherited remote archive without override=true");
+    } else {
+        let changed = b
+            .client()
+            .files()
+            .set_version_archive_location(&bf.id, &location)
+            .await?;
+        assert!(changed.requested_fields_match);
+    }
     let observed = b.client().files().folder_versioning(&bf.id).await?;
     if key_auth {
         let debug = format!("{location:?} {observed:?}");
@@ -536,16 +610,26 @@ async fn remote_versions(
             .requested_fields_match
     );
     a.client().folders().request_scan(&af.id).await?;
-    with_peers(
-        "initial_sync",
-        a,
-        b,
-        &af.id,
-        &bf.id,
-        data(&receive.join(name), old),
-    )
+    // Require both the bytes and a completed scan within one data deadline.
+    // Different lengths distinguish the overwrite even with coarse timestamps.
+    with_peers("initial_sync", a, b, &af.id, &bf.id, async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            data(&receive.join(name), old).await?;
+            loop {
+                let status = b.client().folders().status(&bf.id).await?;
+                if status.need_bytes == Some(0)
+                    && status.state == Some(verysync_sidecar::folders::FolderState::Idle)
+                    && status.local_files == Some(1)
+                    && status.global_files == Some(1)
+                {
+                    return TestResult::Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await?
+    })
     .await?;
-    tokio::time::sleep(Duration::from_millis(1100)).await;
     std::fs::write(source.join(name), new)?;
     a.client().folders().request_scan(&af.id).await?;
     // The refusal check requires both exact artifacts and their observed scope.
