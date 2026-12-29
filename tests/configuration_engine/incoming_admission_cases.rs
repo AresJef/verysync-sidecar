@@ -369,6 +369,7 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
                 .await?,
         );
         let name = format!("admission-cap-{phase}-二 %.bin");
+        let index_path = TargetPath::remote(af.configuration.path.style(), name.as_str())?;
         let mut bytes = vec![0u8; 96 * 1024 * 1024];
         let mut state =
             0x9e3779b97f4a7c15u64 ^ ((phase as u64 + 1).wrapping_mul(0xd1b54a32d192ed03));
@@ -405,10 +406,7 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
         let indexed = a
             .client()
             .sync()
-            .index_file_info(
-                &af.configuration.id,
-                &TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&name).unwrap()),
-            )
+            .index_file_info(&af.configuration.id, &index_path)
             .await?;
         assert_eq!(indexed.global.size, 96 * 1024 * 1024);
         assert_eq!(indexed.global.num_blocks, 768);
@@ -467,12 +465,7 @@ async fn native_incoming_request_cap_bounds_saturated_admission_and_preserves_fi
                             .core
                             .client()
                             .sync()
-                            .index_file_info(
-                                &receiver.folder,
-                                &TargetPath::local(
-                                    verysync_sidecar::LocalAbsolutePath::parse(&name).unwrap(),
-                                ),
-                            )
+                            .index_file_info(&receiver.folder, &index_path)
                             .await?;
                         if status.global_files != Some(phase as u64 + 1)
                             || status.local_files != Some(phase as u64)

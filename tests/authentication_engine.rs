@@ -104,7 +104,7 @@ async fn native_local_api_explicit_startup_and_no_gui_key_reads_preserve_owned_s
         b"native Local-API scan sample",
     )?;
     let folder_id = FolderId::parse("localapi-scan")?;
-    enabled
+    let style = enabled
         .client()
         .folders()
         .create(
@@ -116,7 +116,9 @@ async fn native_local_api_explicit_startup_and_no_gui_key_reads_preserve_owned_s
             )
             .label("isolated-localapi"),
         )
-        .await?;
+        .await?
+        .path
+        .style();
     let raw = local
         .raw_request(RawRequest::new(
             RawMethod::Get,
@@ -157,7 +159,31 @@ async fn native_local_api_explicit_startup_and_no_gui_key_reads_preserve_owned_s
             true
         }
         Err(Error::Api { response, .. }) => {
-            let value: serde_json::Value = serde_json::from_slice(response.body_bytes())?;
+            use verysync_sidecar::operation::PayloadState;
+
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.original_len(), Some(response.observed_len()));
+            let retained = response.body_bytes().len() as u64;
+            assert!(retained > 0 && retained <= 4 * 1024);
+            let value: serde_json::Value = if response.is_truncated() {
+                assert_eq!(response.state(), PayloadState::Truncated);
+                assert!(!response.is_body_complete());
+                assert!(response.observed_len() > retained);
+                // A diagnostic prefix cannot identify every failed section.
+                let snapshot = local
+                    .raw_request(RawRequest::new(
+                        RawMethod::Get,
+                        ["hardware"],
+                        RequestEffect::ReadOnly,
+                    )?)
+                    .await?;
+                assert_eq!(snapshot.status(), 200);
+                serde_json::from_slice(snapshot.body_bytes())?
+            } else {
+                assert!(response.is_body_complete());
+                assert_eq!(response.observed_len(), retained);
+                serde_json::from_slice(response.body_bytes())?
+            };
             let sections: Vec<_> = ["cpu", "memory", "network"]
                 .into_iter()
                 .filter(|name| {
@@ -167,9 +193,12 @@ async fn native_local_api_explicit_startup_and_no_gui_key_reads_preserve_owned_s
                         .is_some_and(|v| !v.is_null())
                 })
                 .collect();
+            assert!(!sections.is_empty());
             println!(
-                "native Local-API hardware_error_sections={sections:?} status={}",
-                response.status()
+                "native Local-API hardware_error_sections={sections:?} status={} truncated={} retained={retained} observed={}",
+                response.status(),
+                response.is_truncated(),
+                response.observed_len()
             );
             false
         }
@@ -308,7 +337,7 @@ async fn native_local_api_explicit_startup_and_no_gui_key_reads_preserve_owned_s
     std::fs::create_dir(&subdirectory)?;
     let payload = b"new sample indexed through explicit Local-API scan";
     std::fs::write(subdirectory.join("after.txt"), payload)?;
-    let relative = TargetPath::remote(verysync_sidecar::PathStyle::Unix, "nested/after.txt")?;
+    let relative = TargetPath::remote(style, "nested/after.txt")?;
     let before_scan = enabled
         .client()
         .sync()
@@ -727,6 +756,7 @@ async fn official_account_empty_logout_and_upstream_failure_preserve_gui_and_ide
     };
     assert_eq!(code, 5000);
     assert_eq!(response.status(), 200);
+    assert!(response.is_body_complete());
     let envelope: serde_json::Value = serde_json::from_slice(response.body_bytes())?;
     assert_eq!(envelope["error"]["code"], 5000);
     assert!(envelope["error"]["message"].is_string());

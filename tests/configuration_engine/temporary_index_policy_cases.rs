@@ -411,6 +411,7 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
             .await?;
         super::name_policy_connection_pair(&a, &b, true).await?;
         let name = format!("index-threshold-{phase}-二.bin");
+        let index_path = TargetPath::remote(af.configuration.path.style(), name.as_str())?;
         let mut random = 0x5278_91b3_u32.wrapping_add(phase as u32);
         let bytes: Vec<u8> = (0..8 * 1024 * 1024)
             .map(|_| {
@@ -428,10 +429,7 @@ async fn native_temporary_index_threshold_controls_partial_block_advertisement()
         let indexed = a
             .client()
             .sync()
-            .index_file_info(
-                &af.configuration.id,
-                &TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&name).unwrap()),
-            )
+            .index_file_info(&af.configuration.id, &index_path)
             .await?;
         assert!(indexed.global.num_blocks > 1 && indexed.global.num_blocks < 512);
         let receiver_folder = b.client().folders().get(&bf.configuration.id).await?;

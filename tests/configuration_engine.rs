@@ -2184,13 +2184,16 @@ async fn native_home_free_threshold_blocks_index_updates_and_explicit_reset_reco
             .await?,
     );
     let folder = FolderId::parse("native-home-free-space")?;
-    core.client()
+    let style = core
+        .client()
         .folders()
         .create(&CreateFolderOptions::new(
             folder.clone(),
             TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&data).unwrap()),
         ))
-        .await?;
+        .await?
+        .path
+        .style();
     core.client().folders().request_scan(&folder).await?;
     home_policy_index_ready(core.client(), &folder, 1).await?;
     let before = core.client().admin().configuration().await?;
@@ -2240,7 +2243,7 @@ async fn native_home_free_threshold_blocks_index_updates_and_explicit_reset_reco
         .is_some_and(|v| v.contains("insufficient space on disk for database")
             && v.contains("required 100 %")));
     assert!(
-        matches!(core.client().sync().index_file_info(&folder,&TargetPath::remote(verysync_sidecar::PathStyle::Unix,"later.txt").unwrap()).await,
+        matches!(core.client().sync().index_file_info(&folder,&TargetPath::remote(style, "later.txt")?).await,
         Err(Error::Http { response, .. }) if response.status()==404)
     );
     assert_eq!(std::fs::read(data.join("retained.txt"))?, original);
@@ -2269,10 +2272,7 @@ async fn native_home_free_threshold_blocks_index_updates_and_explicit_reset_reco
     assert!(
         core.client()
             .sync()
-            .index_file_info(
-                &folder,
-                &TargetPath::remote(verysync_sidecar::PathStyle::Unix, "later.txt").unwrap()
-            )
+            .index_file_info(&folder, &TargetPath::remote(style, "later.txt")?)
             .await?
             .local
             .name
@@ -2372,7 +2372,8 @@ async fn native_temporary_retention_scans_expire_only_aged_native_inputs_and_sur
             .await?,
     );
     let folder = FolderId::parse("native-temporary-retention")?;
-    core.client()
+    let style = core
+        .client()
         .folders()
         .create(
             &CreateFolderOptions::new(
@@ -2381,7 +2382,9 @@ async fn native_temporary_retention_scans_expire_only_aged_native_inputs_and_sur
             )
             .paused(true),
         )
-        .await?;
+        .await?
+        .path
+        .style();
     core.client().folders().set_paused(&folder, false).await?;
     core.client().folders().request_scan(&folder).await?;
     if let Err(error) = home_policy_index_ready(core.client(), &folder, 1).await {
@@ -2397,23 +2400,20 @@ async fn native_temporary_retention_scans_expire_only_aged_native_inputs_and_sur
     assert_eq!(
         core.client()
             .sync()
-            .index_file_info(
-                &folder,
-                &TargetPath::remote(verysync_sidecar::PathStyle::Unix, "retained-二.txt").unwrap()
-            )
+            .index_file_info(&folder, &TargetPath::remote(style, "retained-二.txt")?)
             .await?
             .local
             .name,
         "retained-二.txt"
     );
     assert!(
-        matches!(core.client().sync().index_file_info(&folder,&TargetPath::remote(verysync_sidecar::PathStyle::Unix,"ordinary.tmp").unwrap()).await,
+        matches!(core.client().sync().index_file_info(&folder,&TargetPath::remote(style, "ordinary.tmp")?).await,
         Err(Error::Http { response, .. }) if response.status()==404)
     );
     assert_eq!(std::fs::read(&old)?, bytes);
     assert_eq!(std::fs::read(&fresh)?, bytes);
     assert!(
-        matches!(core.client().sync().index_file_info(&folder,&TargetPath::remote(verysync_sidecar::PathStyle::Unix,".vs.aged-native.tmp").unwrap()).await,
+        matches!(core.client().sync().index_file_info(&folder,&TargetPath::remote(style, ".vs.aged-native.tmp")?).await,
         Err(Error::Http { response, .. }) if response.status()==404)
     );
     let before = core.client().admin().configuration().await?;

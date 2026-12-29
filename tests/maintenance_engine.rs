@@ -199,7 +199,7 @@ async fn public_stopped_database_commands_capture_counts_metadata_and_reset_effe
         .run_database_command(
             DatabaseCommand::File {
                 folder: folder.id.clone(),
-                path: TargetPath::remote(verysync_sidecar::PathStyle::Unix, "--home")?,
+                path: TargetPath::remote(folder.path.style(), "--home")?,
             },
             verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap(),
         )

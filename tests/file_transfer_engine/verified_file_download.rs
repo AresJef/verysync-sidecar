@@ -40,6 +40,7 @@ struct DataRequest {
     requested_range: Option<String>,
     native_status: u16,
     native_range: Option<String>,
+    forwarded_range: Option<String>,
     forwarded_bytes: u64,
 }
 
@@ -166,16 +167,15 @@ impl TransferWitness {
                     if let Some(value) = head.headers().get("content-type") {
                         headers.push_str(&format!("Content-Type: {}\r\n", value.to_str()?));
                     }
-                    if let Some(value) = &native_range {
+                    let forwarded_range = native_range.as_ref().map(|value| {
                         if matches!(fault, FirstFault::WrongSuffix) {
-                            headers.push_str(&format!(
-                                "Content-Range: bytes {CUT}-{}/{}\r\n",
-                                TOTAL - 1,
-                                TOTAL + 1
-                            ));
+                            format!("bytes {CUT}-{}/{}", TOTAL - 1, TOTAL + 1)
                         } else {
-                            headers.push_str(&format!("Content-Range: {value}\r\n"));
+                            value.clone()
                         }
+                    });
+                    if let Some(value) = &forwarded_range {
+                        headers.push_str(&format!("Content-Range: {value}\r\n"));
                     }
                     headers.push_str("\r\n");
                     socket.write_all(headers.as_bytes()).await?;
@@ -217,6 +217,7 @@ impl TransferWitness {
                             requested_range: range,
                             native_status,
                             native_range,
+                            forwarded_range,
                             forwarded_bytes: offered,
                         });
                     }
@@ -321,7 +322,10 @@ fn limits(resume: bool) -> VerifiedDownloadOptions {
 #[tokio::test]
 async fn verified_download_native_resumes_only_matching_versions() -> TestResult {
     use verysync_sidecar::{
-        operation::OperationDispatch, operation::OperationNextStep, operation::OperationObservation,
+        operation::{
+            ErrorStage, OperationDispatch, OperationNextStep, OperationObservation, Precondition,
+        },
+        Error,
     };
     let root = tempfile::Builder::new().prefix("vsdl-").tempdir()?;
     let mut core = ManagedInstance::start(options(&root.path().join("c"))?).await?;
@@ -405,22 +409,42 @@ async fn verified_download_native_resumes_only_matching_versions() -> TestResult
                         "destination": {"bytes":destination_file.0,"sha256":hash(&destination_file.1)}})
                 );
             } else {
-                assert!(!destination.exists());
+                assert!(!destination.try_exists()?);
                 assert_eq!(
                     first.completion(),
                     OperationCompletion::PartiallyCompleted,
                     "{first:?}"
                 );
                 assert_eq!(first.staged_bytes, CUT, "{first:?}");
-                assert!(first.initial_error.is_some());
-                let text = first.error.as_ref().ok_or("missing refusal")?.to_string();
-                let expected_reason = match fault {
-                    FirstFault::Replace => "source file changed",
-                    FirstFault::AlterPrefix => "staged file SHA-256 changed",
-                    FirstFault::WrongSuffix => "exact verified suffix",
+                assert!(matches!(first.initial_error, Some(Error::Transport { .. })));
+                assert!(first.cleanup_error.is_none() && first.completed.is_none());
+                let refusal = first.error.as_ref().ok_or("missing refusal")?;
+                assert!(matches!(refusal, Error::PreconditionFailed {
+                    condition: Precondition::TransferContract, ..
+                }), "{label}: {refusal:?}");
+                match fault {
+                    FirstFault::Replace => {
+                        assert_eq!(refusal.stage(), ErrorStage::Preflight);
+                        let (bytes, digest) = resource_faults::verify_pattern(&source, &[249], TOTAL)?;
+                        assert_eq!(bytes, TOTAL);
+                        assert_ne!(digest, expected);
+                    }
+                    FirstFault::AlterPrefix => {
+                        assert_eq!(refusal.stage(), ErrorStage::Preflight);
+                        let staged = first.retained_staging_path().ok_or("missing altered staging file")?;
+                        let mut file = fs::File::open(staged)?;
+                        assert_eq!(file.metadata()?.len(), CUT);
+                        let mut prefix = [0; b"corrupted prefix".len()];
+                        file.read_exact(&mut prefix)?;
+                        assert_eq!(&prefix, b"corrupted prefix");
+                    }
+                    FirstFault::WrongSuffix => {
+                        assert_eq!(refusal.stage(), ErrorStage::Receive);
+                        assert_eq!(refusal.http_status(), Some(206));
+                    }
                     FirstFault::Close | FirstFault::HoldUntilDeadline | FirstFault::Checkpoint => unreachable!(),
-                };
-                assert!(text.contains(expected_reason), "{label}: {text}");
+                }
+                assert_eq!(first.data_requests, if matches!(fault, FirstFault::WrongSuffix) { 2 } else { 1 });
                 let summary = first.operation_summary();
                 assert!(summary.effect.is_none());
                 assert_eq!(summary.observation, OperationObservation::Unverified);
@@ -455,6 +479,7 @@ async fn verified_download_native_resumes_only_matching_versions() -> TestResult
                     Some(format!("bytes {CUT}-{}/{TOTAL}", TOTAL - 1))
                 );
                 let expected_bytes = if matches!(fault, FirstFault::WrongSuffix) {
+                    assert_eq!(observed.forwarded_range, Some(format!("bytes {CUT}-{}/{}", TOTAL - 1, TOTAL + 1)));
                     0
                 } else {
                     TOTAL - CUT

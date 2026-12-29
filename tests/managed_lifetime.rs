@@ -463,7 +463,19 @@ fn record_host_failure(error: &(dyn std::error::Error + Send + Sync + 'static)) 
             .map(|start| start.cause())
     });
     let io = error.downcast_ref::<std::io::Error>();
-    let diagnostic = json!({"library_error":library.map(ToString::to_string),"io_kind":io.map(|e|format!("{:?}",e.kind())),"native_code":io.and_then(std::io::Error::raw_os_error),"unclassified_error":library.is_none()&&io.is_none()});
+    let invalid_executable = matches!(
+        library,
+        Some(verysync_sidecar::Error::InvalidArtifact {
+            kind: verysync_sidecar::operation::ArtifactKind::Executable,
+            ..
+        })
+    );
+    let diagnostic = json!({
+        "invalid_executable": invalid_executable,
+        "io_kind": io.map(|error| format!("{:?}", error.kind())),
+        "native_code": io.and_then(std::io::Error::raw_os_error),
+        "unclassified_error": library.is_none() && io.is_none(),
+    });
     std::fs::write(
         root.join("host-failure.tmp"),
         serde_json::to_vec(&diagnostic)?,
@@ -835,9 +847,7 @@ async fn host_readiness_failure_retains_safe_stage_and_actual_exit_code() -> Tes
     let failure: Value =
         serde_json::from_slice(&std::fs::read(root.path().join("host-failure.json"))?)?;
     require(
-        failure["library_error"]
-            .as_str()
-            .is_some_and(|v| v.starts_with("selected program rejected: ")),
+        failure["invalid_executable"] == true,
         "library failure classification missing",
     )?;
     require(
@@ -847,7 +857,7 @@ async fn host_readiness_failure_retains_safe_stage_and_actual_exit_code() -> Tes
     require(
         !failure
             .to_string()
-            .contains(root.path().to_string_lossy().as_ref()),
+            .contains(root.path().to_str().ok_or("invalid host root")?),
         "diagnostic disclosed private arguments",
     )?;
     require(

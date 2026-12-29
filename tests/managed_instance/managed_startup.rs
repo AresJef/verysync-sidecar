@@ -768,8 +768,11 @@ async fn cancelled_start_partial_identity_and_configuration_require_explicit_rep
         .map_err(verysync_sidecar::Error::from);
     assert!(
         matches!(
-            malformed,
-            Err(verysync_sidecar::Error::ManagedFailure { .. })
+            &malformed,
+            Err(error @ verysync_sidecar::Error::InvalidArtifact {
+                kind: verysync_sidecar::operation::ArtifactKind::ManagedState,
+                ..
+            }) if error.stage() == verysync_sidecar::operation::ErrorStage::Verify
         ),
         "{malformed:?}"
     );

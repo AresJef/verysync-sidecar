@@ -140,6 +140,8 @@ async fn actual_scan_scopes_schedule_and_watcher_preserve_files() -> TestResult 
         core.client().folders().set_paused(id, false).await?;
         indexed_files(core.client(), id, 0).await?;
     }
+    let absolute = TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&a_path)?);
+    let style = absolute.style();
     let first = Path::new("one").join("二 空格 %.bin");
     let second = Path::new("two.bin");
     for path in [&first, second, Path::new("unselected.bin")] {
@@ -158,8 +160,8 @@ async fn actual_scan_scopes_schedule_and_watcher_preserve_files() -> TestResult 
             ScanScope::Subpaths {
                 folder: a.clone(),
                 paths: vec![
-                    TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&first).unwrap()),
-                    TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(second).unwrap()),
+                    TargetPath::remote(style, first.to_str().ok_or("invalid scan subpath")?)?,
+                    TargetPath::remote(style, second.to_str().ok_or("invalid scan subpath")?)?,
                 ],
             },
             scan_options(),
@@ -218,17 +220,11 @@ async fn actual_scan_scopes_schedule_and_watcher_preserve_files() -> TestResult 
     assert!(matches!(
         core.client()
             .sync()
-            .request_scan_subpaths(
-                &a,
-                &[TargetPath::remote(verysync_sidecar::PathStyle::Unix, "paused.bin").unwrap()]
-            )
+            .request_scan_subpaths(&a, &[TargetPath::remote(style, "paused.bin")?])
             .await,
         Err(Error::ScanNotIdle { .. })
     ));
-    for invalid in [
-        TargetPath::remote(verysync_sidecar::PathStyle::Unix, "../escape").unwrap(),
-        TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(&a_path).unwrap()),
-    ] {
+    for invalid in [TargetPath::remote(style, "../escape")?, absolute] {
         assert!(matches!(
             core.client()
                 .sync()
@@ -242,7 +238,7 @@ async fn actual_scan_scopes_schedule_and_watcher_preserve_files() -> TestResult 
             .sync()
             .request_scan_subpaths(
                 &FolderId::parse("missing")?,
-                &[TargetPath::remote(verysync_sidecar::PathStyle::Unix, "file").unwrap()]
+                &[TargetPath::remote(style, "file")?]
             )
             .await,
         Err(Error::FolderNotFound { .. })

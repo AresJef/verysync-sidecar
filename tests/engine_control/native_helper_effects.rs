@@ -153,7 +153,7 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     let mut owner = ManagedInstance::start(options(&root.join("core"))?).await?;
     let id = owner.client().instance().device_id.clone();
     let folder = FolderId::parse("typed-native-index-file")?;
-    owner
+    let style = owner
         .client()
         .folders()
         .create(
@@ -163,7 +163,9 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
             )
             .paused(true),
         )
-        .await?;
+        .await?
+        .path
+        .style();
     owner
         .client()
         .sync()
@@ -190,10 +192,7 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     let file = owner
         .client()
         .sync()
-        .index_file_info(
-            &folder,
-            &TargetPath::remote(verysync_sidecar::PathStyle::Unix, "root.txt").unwrap(),
-        )
+        .index_file_info(&folder, &TargetPath::remote(style, "root.txt")?)
         .await?;
     assert_eq!(file.global.name, "root.txt");
     assert_eq!(file.local.name, "root.txt");
@@ -204,10 +203,7 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     let detailed = owner
         .client()
         .sync()
-        .index_file_diagnostics(
-            &folder,
-            &TargetPath::remote(verysync_sidecar::PathStyle::Unix, "root.txt").unwrap(),
-        )
+        .index_file_diagnostics(&folder, &TargetPath::remote(style, "root.txt")?)
         .await?;
     assert_eq!(detailed.global.name, file.global.name);
     assert_eq!(detailed.global.version, file.global.version);
@@ -217,10 +213,7 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     let absent = owner
         .client()
         .sync()
-        .index_file_diagnostics(
-            &folder,
-            &TargetPath::remote(verysync_sidecar::PathStyle::Unix, "absent.txt").unwrap(),
-        )
+        .index_file_diagnostics(&folder, &TargetPath::remote(style, "absent.txt")?)
         .await?;
     for record in [&absent.global, &absent.local] {
         assert!(record.name.is_empty() && record.version.is_empty());
@@ -241,27 +234,25 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
         .as_ref()
         .is_some_and(|v| !v.is_empty()));
     assert!(file.global.previous_blocks_hash.is_none());
+    let branch_path = TargetPath::remote(style, branch.to_str().ok_or("invalid branch name")?)?;
+    let child_path = TargetPath::remote(
+        style,
+        branch
+            .join("child.txt")
+            .to_str()
+            .ok_or("invalid child path")?,
+    )?;
     let child = owner
         .client()
         .sync()
-        .index_file_info(
-            &folder,
-            &TargetPath::local(
-                verysync_sidecar::LocalAbsolutePath::parse(branch.join("child.txt")).unwrap(),
-            ),
-        )
+        .index_file_info(&folder, &child_path)
         .await?;
     assert!(child.global.name.ends_with("child.txt"));
     assert_eq!(child.global.size, b"distinct child bytes".len() as u64);
     let detailed_child = owner
         .client()
         .sync()
-        .index_file_diagnostics(
-            &folder,
-            &TargetPath::local(
-                verysync_sidecar::LocalAbsolutePath::parse(branch.join("child.txt")).unwrap(),
-            ),
-        )
+        .index_file_diagnostics(&folder, &child_path)
         .await?;
     assert_eq!(detailed_child.global.name, child.global.name);
     assert_eq!(detailed_child.global.version, child.global.version);
@@ -269,10 +260,7 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     let directory = owner
         .client()
         .sync()
-        .index_file_info(
-            &folder,
-            &TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(branch).unwrap()),
-        )
+        .index_file_info(&folder, &branch_path)
         .await?;
     assert_eq!(directory.global.kind, SyncFileKind::Directory);
     assert_eq!(directory.global.size, 0);
@@ -281,10 +269,7 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     let detailed_directory = owner
         .client()
         .sync()
-        .index_file_diagnostics(
-            &folder,
-            &TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(branch).unwrap()),
-        )
+        .index_file_diagnostics(&folder, &branch_path)
         .await?;
     assert_eq!(detailed_directory.global.kind, SyncFileKind::Directory);
     assert_eq!(detailed_directory.global.num_blocks, 0);
@@ -292,7 +277,7 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     assert!(matches!(
         owner
             .client()
-            .sync().index_file_info(&folder, &TargetPath::remote(verysync_sidecar::PathStyle::Unix,"absent.txt").unwrap())
+            .sync().index_file_info(&folder, &TargetPath::remote(style, "absent.txt")?)
             .await,
         Err(Error::Http { response, .. }) if response.status()==404
     ));
@@ -303,16 +288,13 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     let unscanned = owner
         .client()
         .sync()
-        .index_file_diagnostics(
-            &folder,
-            &TargetPath::remote(verysync_sidecar::PathStyle::Unix, "unscanned.txt").unwrap(),
-        )
+        .index_file_diagnostics(&folder, &TargetPath::remote(style, "unscanned.txt")?)
         .await?;
     assert!(unscanned.global.name.is_empty() && unscanned.local.name.is_empty());
     assert!(matches!(
         owner
             .client()
-            .sync().index_file_info(&folder, &TargetPath::remote(verysync_sidecar::PathStyle::Unix,"unscanned.txt").unwrap())
+            .sync().index_file_info(&folder, &TargetPath::remote(style, "unscanned.txt")?)
             .await,
         Err(Error::Http { response, .. }) if response.status()==404
     ));
@@ -334,10 +316,7 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     let scanned = owner
         .client()
         .sync()
-        .index_file_info(
-            &folder,
-            &TargetPath::remote(verysync_sidecar::PathStyle::Unix, "unscanned.txt").unwrap(),
-        )
+        .index_file_info(&folder, &TargetPath::remote(style, "unscanned.txt")?)
         .await?;
     assert_eq!(
         scanned.global.size,
@@ -346,10 +325,7 @@ async fn actual_native_index_file_metadata_preserves_native_records_and_missing_
     let scanned_diagnostics = owner
         .client()
         .sync()
-        .index_file_diagnostics(
-            &folder,
-            &TargetPath::remote(verysync_sidecar::PathStyle::Unix, "unscanned.txt").unwrap(),
-        )
+        .index_file_diagnostics(&folder, &TargetPath::remote(style, "unscanned.txt")?)
         .await?;
     assert_eq!(scanned_diagnostics.global.name, "unscanned.txt");
     assert_eq!(scanned_diagnostics.global.size, scanned.global.size);
@@ -540,7 +516,7 @@ async fn incomplete_native_peer_observation(observe_download: bool) -> TestResul
         .folders()
         .request_scan(&af.configuration.id)
         .await?;
-    let file = TargetPath::remote(verysync_sidecar::PathStyle::Unix, "sample.bin").unwrap();
+    let file = TargetPath::remote(bf.configuration.path.style(), "sample.bin")?;
     let info = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             match b
@@ -820,7 +796,7 @@ async fn actual_native_index_browse_keeps_depth_filters_and_index_only_observati
     let mut owner = ManagedInstance::start(options(&root.join("core"))?).await?;
     let identity = owner.client().instance().device_id.clone();
     let folder = FolderId::parse("typed-native-index-browse")?;
-    owner
+    let style = owner
         .client()
         .folders()
         .create(
@@ -830,7 +806,9 @@ async fn actual_native_index_browse_keeps_depth_filters_and_index_only_observati
             )
             .paused(true),
         )
-        .await?;
+        .await?
+        .path
+        .style();
     owner
         .client()
         .sync()
@@ -937,9 +915,7 @@ async fn actual_native_index_browse_keeps_depth_filters_and_index_only_observati
         .sync()
         .browse_index(
             &folder,
-            &IndexBrowseOptions::default().prefix(TargetPath::local(
-                verysync_sidecar::LocalAbsolutePath::parse(branch).unwrap(),
-            )),
+            &IndexBrowseOptions::default().prefix(TargetPath::remote(style, branch_name)?),
         )
         .await?;
     assert_eq!(scoped.entries.len(), 2);
@@ -953,25 +929,21 @@ async fn actual_native_index_browse_keeps_depth_filters_and_index_only_observati
         .sync()
         .browse_index(
             &folder,
-            &IndexBrowseOptions::default().prefix(TargetPath::local(
-                verysync_sidecar::LocalAbsolutePath::parse(&deep).unwrap(),
-            )),
+            &IndexBrowseOptions::default().prefix(TargetPath::remote(
+                style,
+                deep.to_str().ok_or("invalid deep prefix")?,
+            )?),
         )
         .await?;
     assert_eq!(nested.entries.len(), 1);
     assert_eq!(nested.entries[0].name, "leaf.txt");
-    for prefix in [
-        std::path::Path::new("absent"),
-        std::path::Path::new("root.txt"),
-    ] {
+    for prefix in ["absent", "root.txt"] {
         assert!(owner
             .client()
             .sync()
             .browse_index(
                 &folder,
-                &IndexBrowseOptions::default().prefix(TargetPath::local(
-                    verysync_sidecar::LocalAbsolutePath::parse(prefix).unwrap()
-                ))
+                &IndexBrowseOptions::default().prefix(TargetPath::remote(style, prefix)?)
             )
             .await?
             .entries
