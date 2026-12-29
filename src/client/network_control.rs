@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 impl crate::network::NetworkClient<'_> {
     /// Read actual listener/discovery settings, preserving unmodeled options.
+    /// Compare these settings with `listener_status` and `connections` on the same device.
     ///
     /// # Errors
     ///

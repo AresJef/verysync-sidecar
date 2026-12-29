@@ -9,7 +9,7 @@ pub use snapshot::{
 };
 use std::{collections::BTreeMap, fmt};
 
-/// Current creation template. It is independent of existing folder settings.
+/// Read this template before creating a folder. Changing it leaves existing registrations intact.
 ///
 /// The template may contain an empty ID/path and sharing secrets. Those fields
 /// remain in `extra`; actual folder paths are represented by [`crate::TargetPath`]
@@ -237,13 +237,13 @@ pub struct GeneralOptions {
     /// Whether the engine requests sleep prevention during synchronization.
     #[serde(rename = "disableSystemSleepOnSync")]
     pub disable_system_sleep_on_sync: bool,
-    /// Native minimum free space for configuration/index storage, when reported.
+    /// Configured free-space threshold. Missing or null gives `None`, distinct from zero.
     #[serde(rename = "minHomeDiskFree", skip_serializing_if = "Option::is_none")]
     pub min_home_disk_free: Option<DiskFreeRequirement>,
-    /// Signed native temporary-index block selection, when reported.
+    /// Temporary-index block setting. Missing or null differs from an explicit zero.
     #[serde(rename = "tempIndexMinBlocks", skip_serializing_if = "Option::is_none")]
     pub temp_index_min_blocks: Option<i64>,
-    /// Native global preference for adopting announced remote names.
+    /// Whether to adopt announced remote names. Missing or null differs from false.
     #[serde(
         rename = "overwriteRemoteDeviceNamesOnConnect",
         skip_serializing_if = "Option::is_none"

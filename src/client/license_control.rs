@@ -106,15 +106,16 @@ impl crate::admin::AdminClient<'_> {
     /// Submit the selected license refresh or trial request once and read the
     /// current license data within the same deadline. A trial request can
     /// consume eligibility. The SDK preserves an unknown reply even when the
-    /// latest license data reports Pro. It never retries a request or exercise
-    /// paid features implicitly.
+    /// latest license data reports Pro. Supply the reference time in Unix seconds
+    /// for `current_pro`. The SDK never retries the request or exercises paid features.
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
-    /// original result and subsequent evidence.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// Invalid input or request setup can fail directly. In `Ok(report)`, inspect
+    /// `original` for preflight or submission errors and `observation_error` for
+    /// failed verification. Preserve `MutationOutcomeUnknown` after dispatch.
+    /// A refusal can leave `observed` and `observation_error` both absent.
+    /// Read current entitlement separately from request acceptance.
     pub async fn request_license_and_verify(
         self,
         request: LicenseRequestKind,

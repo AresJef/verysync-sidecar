@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 crate::internal::redact::private_debug!(PreferenceChange<'_>);
 
-/// One scope of explicitly selected native preference fields.
+/// Choose the section to change. Omitted patch fields keep their current settings.
 #[non_exhaustive]
 pub enum PreferenceChange<'a> {
     /// General application settings.
@@ -103,15 +103,16 @@ pub struct PreferenceReport {
     pub original: Result<Option<crate::ResponseReceipt>>,
     /// Number of explicitly requested fields in the patch.
     pub selected_fields: usize,
-    /// Count of requested fields that match the later verified read.
+    /// Matching fields. `None` means unverified, while `Some(0)` means none matched.
     pub matching_fields: Option<usize>,
     /// Typed current settings.
     pub current: Option<PreferenceReadback>,
     /// Why the selected settings could not be verified afterward.
     pub observation_error: Option<Error>,
-    /// Native application flag, when it was read.
+    /// Application check. Inspect an inner error separately from field readback.
     pub application: Option<Result<ConfigurationSyncState>>,
-    /// Separately sampled runtime for network, transport or relay changes.
+    /// Runtime for network, transport or relay changes. A failed sample can
+    /// coexist with matching stored settings.
     pub runtime: Option<Result<PreferenceRuntime>>,
 }
 

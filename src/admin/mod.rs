@@ -1,4 +1,18 @@
-//! Configuration, authentication and maintenance.
+//! Read settings and manage one connected instance.
+//!
+//! Start with [Client::admin](crate::Client::admin). Read the relevant section
+//! before choosing a patch. Creation defaults affect future registrations.
+//! For existing entries, edit the folder or device itself.
+//!
+//! Use [AdminClient::change_preferences] for selected fields. Check the
+//! original reply, readback and application state separately. A listener
+//! or credential change can require a new trusted connection. Keep the
+//! old and proposed access details private until you verify the device.
+//!
+//! See [configuration](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/configuration.md),
+//! [management authentication](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/management-authentication.md),
+//! [gui listener](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/gui-listener.md),
+//! [core maintenance](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/core-maintenance.md).
 pub(crate) mod auxiliary;
 pub(crate) mod configuration;
 pub(crate) mod diagnostics_preferences;
@@ -136,6 +150,10 @@ pub use system_preferences::Socks5ProxyAuthority;
 pub type DeviceDefaultsPatch = crate::DevicePatch;
 crate::internal::redact::private_debug!(AdminClient<'_>);
 
-/// Borrowed admin operations sharing the connection and mutation lock.
+/// Borrow this handle from [Client::admin](crate::Client::admin).
+///
+/// Copies share the parent connection and its write lock with other handles
+/// and client clones. Coordinate separately with independent connections and
+/// external writers. Dropping the handle leaves the engine running.
 #[derive(Clone, Copy)]
 pub struct AdminClient<'a>(pub(crate) &'a crate::Client);

@@ -136,14 +136,13 @@ impl crate::admin::AdminClient<'_> {
     /// this future does not prove native cancellation.
     ///
     /// ```rust,no_run
-    /// # async fn example(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
-    /// use verysync_sidecar::admin::CoreProfileRequest;
-    /// let profile = client.admin().collect_core_profile(CoreProfileRequest::Cpu {
-    ///     duration_seconds: 1,
-    /// }).await?;
-    /// // Explicit access can reveal private native profiling data.
-    /// assert!(!profile.body_bytes().is_empty());
-    /// # Ok(()) }
+    /// use verysync_sidecar::{Client, admin::{CoreProfile, CoreProfileRequest}};
+    ///
+    /// async fn sample_cpu(client: &Client) -> verysync_sidecar::Result<CoreProfile> {
+    ///     client.admin().collect_core_profile(CoreProfileRequest::Cpu {
+    ///         duration_seconds: 1,
+    ///     }).await
+    /// }
     /// ```
     ///
     /// # Errors
@@ -225,11 +224,11 @@ impl crate::admin::AdminClient<'_> {
     /// ZIP signature validation is not CRC or archive-content validation.
     ///
     /// ```rust,no_run
-    /// # async fn example(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
-    /// let bundle = client.admin().collect_core_support_bundle().await?;
-    /// // Inspect or store privately only when explicitly selected by your caller.
-    /// assert!(!bundle.body_bytes().is_empty());
-    /// # Ok(()) }
+    /// use verysync_sidecar::{Client, admin::CoreSupportBundle};
+    ///
+    /// async fn collect(client: &Client) -> verysync_sidecar::Result<CoreSupportBundle> {
+    ///     client.admin().collect_core_support_bundle().await
+    /// }
     /// ```
     ///
     /// # Errors
@@ -414,6 +413,7 @@ impl crate::admin::AdminClient<'_> {
     /// Read a bounded native log snapshot, optionally using an exact native
     /// timestamp from an earlier entry. No timezone conversion, retry, polling,
     /// deduplication or controller logging is performed.
+    /// Pass `None` for no time filter or `Some(timestamp)` to resume from a native entry.
     ///
     /// # Errors
     ///
@@ -435,8 +435,8 @@ impl crate::admin::AdminClient<'_> {
         .await
     }
 
-    /// Read the native plain-text log once, optionally preserving an exact
-    /// native timestamp's offset and precision. Text and line endings remain
+    /// Pass `None` for unfiltered text or `Some(timestamp)` to filter by the exact
+    /// offset and precision of an earlier entry. Text and line endings remain
     /// unchanged; an empty filtered snapshot is valid. Identity checks,
     /// response bounds and deadlines apply. Invalid UTF-8 retains bounded
     /// diagnostics as an error; no lossy replacement or automatic retry occurs.
@@ -503,14 +503,13 @@ impl crate::admin::AdminClient<'_> {
     /// after program restart is a separate condition. Changes are never retried.
     ///
     /// ```rust,no_run
-    /// # async fn example(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
     /// use std::collections::BTreeMap;
-    /// use verysync_sidecar::admin::CoreLogLevel;
-    /// let result = client.admin().set_core_log_levels(&BTreeMap::from([
-    ///     ("main".to_owned(), CoreLogLevel::Info),
-    /// ])).await?;
-    /// assert!(result.requested_levels_match);
-    /// # Ok(()) }
+    /// use verysync_sidecar::{Client, admin::{CoreLogLevel, CoreLogLevelUpdate}};
+    ///
+    /// async fn select_info(client: &Client) -> verysync_sidecar::Result<CoreLogLevelUpdate> {
+    ///     let levels = BTreeMap::from([("main".to_owned(), CoreLogLevel::Info)]);
+    ///     client.admin().set_core_log_levels(&levels).await
+    /// }
     /// ```
     ///
     /// # Errors

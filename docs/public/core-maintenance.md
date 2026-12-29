@@ -46,26 +46,18 @@ configuration; an acknowledgement alone does not prove a level changed. Runtime
 readback does not promise persistence across a program restart.
 
 ```rust,no_run
-# async fn inspect(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
-use std::collections::BTreeMap;
-use verysync_sidecar::admin::CoreLogLevel;
+use verysync_sidecar::{admin::CoreLogLevel, admin::CoreLogLevelUpdate, Client};
 
-let text_snapshot = client.admin().core_log_text(None).await?;
-// Inspect text_snapshot.text explicitly; redact it before application logging.
-# let _ = text_snapshot;
-let before = client.admin().core_log_levels().await?;
-let changed = client.admin().set_core_log_levels(&BTreeMap::from([
-    ("main".to_owned(), CoreLogLevel::Debug),
-])).await?;
-assert!(changed.requested_levels_match);
-// Explicitly restore a verified value when your diagnostic work is finished.
-if let Some(level) = before.levels.get("main") {
-    client.admin().set_core_log_levels(&BTreeMap::from([
-        ("main".to_owned(), level.clone()),
-    ])).await?;
+async fn set_debug_level(client: &Client) -> verysync_sidecar::Result<CoreLogLevelUpdate> {
+    let selected = std::collections::BTreeMap::from([("main".to_owned(), CoreLogLevel::Debug)]);
+    client.admin().set_core_log_levels(&selected).await
 }
-# Ok(()) }
 ```
+
+Before calling this function, save the current level for `main` from
+`core_log_levels()`. Check `requested_levels_match`. When finished, explicitly
+restore the saved level if it is writable and the setting is still yours to
+change. After a lost reply, read the levels first.
 
 `admin().core_diagnostics()` exposes the exact native `databaseSize` metadata and
 locations such as `confdir` and `datadir`. No undocumented size-unit conversion
@@ -215,22 +207,26 @@ identity, explicit restart and normal final exit. Same-source six-native gates
 remain pending; no general database repair or licensed feature is implied.
 
 ```rust,no_run
-# async fn counts(core: &mut verysync_sidecar::ManagedInstance, folder: verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::{managed::DatabaseCommand, managed::DatabaseCommandOutcome};
+use verysync_sidecar::{
+    managed::{DatabaseCommand, DatabaseCommandExit},
+    FolderId, ManagedInstance, NonZeroTimeout,
+};
 
-// The caller has already confirmed this owned generation is stopped.
-let result = core.run_database_command(
-    DatabaseCommand::Counts(folder), verysync_sidecar::NonZeroTimeout::from_secs(10)?,
-).await?;
-if result.outcome == DatabaseCommandOutcome::Success {
-    if let Some(rows) = result.counts {
-        for row in rows {
-            println!("count={} native_size={}", row.count, row.size);
-        }
-    }
+async fn counts(
+    stopped: &mut ManagedInstance,
+    folder: FolderId,
+) -> verysync_sidecar::Result<DatabaseCommandExit> {
+    stopped
+        .run_database_command(
+            DatabaseCommand::Counts(folder),
+            NonZeroTimeout::from_secs(10)?,
+        )
+        .await
 }
-# Ok(()) }
 ```
+
+Confirm the owned process has stopped before running the command. Inspect
+`outcome` before reading `counts`. Missing rows do not establish a zero count.
 
 ## Explicit native support archive
 

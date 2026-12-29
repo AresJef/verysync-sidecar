@@ -19,10 +19,10 @@ impl crate::admin::AdminClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
-    /// original result and subsequent evidence.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// Invalid input or request setup can fail directly. In `Ok(report)`, inspect
+    /// `original` for preflight or submission errors and `observation_error` for
+    /// failed verification. Preserve `MutationOutcomeUnknown` after dispatch.
+    /// Check the current log before recording another entry.
     pub async fn change_core_logging_and_verify(
         self,
         change: CoreLogChange<'_>,

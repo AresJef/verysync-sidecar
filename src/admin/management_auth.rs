@@ -3,7 +3,7 @@ use crate::{ApiKey, Client, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
 
-/// Native management GUI authentication selector.
+/// Identify which backend checks the GUI username and password.
 #[derive(Clone, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GuiAuthMode {

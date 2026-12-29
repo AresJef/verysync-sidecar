@@ -1,5 +1,4 @@
-
-## Relay server control and explicit probes
+# Relay server control and explicit probes
 
 Use the server settings to run an explicitly selected relay. Use the client
 settings to let an instance use a relay. After changing either, read the
@@ -30,17 +29,21 @@ array, a disabled server and a failed request remain separate observations.
 Fields not yet verified remain in the actual configuration/statistics `extra`
 maps; the raw request API is available for caller-verified advanced operations.
 
-```no_run
-# async fn example(client: &verysync_sidecar::Client, selected_relay: &str) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::network::RelayProbeResult;
-let result = client.network().probe_relay(&verysync_sidecar::network::RelayUrl::parse(selected_relay)?).await?;
-match result.result {
-    RelayProbeResult::Success => { /* Inspect result.error as well. */ }
-    RelayProbeResult::Failed => { /* The engine reported a failed probe. */ }
-    RelayProbeResult::Unknown(_) => { /* Preserve an unfamiliar result. */ }
+```rust,no_run
+use verysync_sidecar::{network::RelayProbe, network::RelayUrl, Client};
+
+async fn probe(client: &Client, selected_relay: &str) -> verysync_sidecar::Result<RelayProbe> {
+    client
+        .network()
+        .probe_relay(&RelayUrl::parse(selected_relay)?)
+        .await
 }
-# Ok(()) }
 ```
+
+Check both `result` and `error` on the returned probe. Failed and unknown
+results can arrive in `Ok`. To confirm actual relay use, find the connected
+peer in `network().connections()` and check `connection_type` for
+`RelayClient` or `RelayServer`. A missing type leaves the route unknown.
 
 Probing is an explicit network operation. The engine receives the selected
 `relay://` URL, which may include sensitive query values. The SDK checks the

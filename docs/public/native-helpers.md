@@ -1,10 +1,30 @@
 # Explicit native helpers
 
-Choose the helper that matches what you want to learn or change. A health
-reply describes the selected program's response. A path check reports the
-program's observation and has a fixed-version limitation documented below.
-When disposing of an owned instance or opening a folder on the target, check
-the actual state or process result that matters for that action.
+Choose by the state you control and the effect you intend.
+
+| Goal | Handle | What to verify |
+| --- | --- | --- |
+| Read health or migration progress | Connected `client.admin()` | The reported status or operation |
+| [Probe a path](#native-path-writeability-snapshots) | Connected target | A real write can succeed even when the probe says false |
+| [Open a folder](#explicit-target-side-folder-open-requests) | Connected target | Check the target desktop after the request |
+| [Read storage paths](#native-cli-storage-locations) or [get shell instructions](#native-shell-completion-instructions) | Stopped owned instance | Check exit outcome before using the output |
+| [Raise a watch limit](#explicit-native-host-watch-limits) | Stopped owned instance | Check the host setting even after cancellation |
+| [Launch a browser](#explicit-native-browser-dispatch) | Owned instance and private helper state | Check helper cleanup separately from window visibility |
+
+For a health check, start with an authenticated client.
+
+```rust,no_run
+use verysync_sidecar::{admin::NativeHealth, Client};
+
+async fn health(client: &Client) -> verysync_sidecar::Result<NativeHealth> {
+    client.admin().native_health().await
+}
+```
+
+Read `status` on the returned snapshot. Keep unknown values for diagnosis.
+A healthy response alone says nothing about individual files.
+
+## Read health and migration progress
 
 `admin().native_health()` reads the program's native HTTP health snapshot through the
 selected authenticated connection, with a fresh target-identity check. The native
@@ -82,13 +102,11 @@ checks that usage/crash preferences remain unchanged by collection.
 string becomes `None`. Nonempty text is private, untrusted data and can contain
 sharing credentials. The SDK never opens/follows it, accepts a key, or registers
 a folder automatically. Delivery can consume native state, so the method uses
-conservative mutation semantics, with no retry on uncertain results. The native
-six-profile native test supplies task-owned native inbox files, verifies exact
-nonempty percent/Unicode/opaque text, observes native removal of each input,
-and then receives an empty follow-up snapshot. A returned HTTP link is not
-followed, no folder is registered, and configuration, identity and caller data
-remain intact. These six-profile results establish the consumer with isolated
-input files; final integrated delivery remains required.
+conservative mutation semantics, with no retry on uncertain results.
+
+In six isolated profiles, the engine consumed the inbox file and returned
+its text once. The next read was empty. A lost response can therefore lose
+your only copy. Store returned text privately before acting on it.
 
 A separate native case invokes the official `serve --add-url` path
 against the already owned state with explicit `--no-browser`, `--no-restart`
@@ -140,45 +158,12 @@ If the native inbox was consumed but its response is lost, the SDK reports
 consumption, exactly one consuming GET, no automatic retry, private diagnostics,
 and an empty explicit follow-up read with configuration and caller data retained.
 
-```no_run
-# async fn example(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
-let health = client.admin().native_health().await?;
-let migration = client.admin().native_migration_progress().await?;
-let generated = client.admin().random_string(verysync_sidecar::admin::RandomStringLength::Exact(
-    std::num::NonZeroU16::new(16).unwrap(),
-)).await?;
-assert_eq!(generated.value.len(), 16);
-let canonical = client.devices().normalize_device_id("caller-provided device text").await?;
-let report = client.admin().collect_native_usage_report().await?;
-let pending = client.admin().pending_native_link().await?;
-// Handle untrusted pending text explicitly, without automatically opening it.
-# let _ = (health, migration, generated, canonical, report, pending);
-# Ok(()) }
-```
-
-All methods check the authenticated instance identity before their native request.
-Mutating helpers serialize with other mutations through cloned clients. Response
-size limits, deadlines and transport authentication remain in force. Ordinary
-Debug output omits private report, location and link values; inspect fields
-explicitly when needed and redact them before logging.
-
 ## Interpreting the surface index
 
-The capability CSV also records internal native symbols found during surface
-research. Rows classified as `internal` identify verified listener/bootstrap or
-route-construction implementation, without a separate HTTP or CLI call. They
-are not extra SDK methods, aliases of an entire module, support claims or
-completion credit. Registered operations keep their individual implementation
-and acceptance records even when one constructor wires many routes.
-
-In particular, the native `getListener` constructor builds the GUI socket/TLS
-listener during startup; public listener settings and managed lifecycle remain
-separate controls. `patchVerysyncHandler` constructs the custom router and
-file-resource dispatcher; its name does not describe a PATCH request. The
-independent native `/rest/folder/downloadprogress` and `/rest/fs/path/writeable`
-endpoints have distinct typed contracts and independent acceptance records.
-The latter's native `attempt` input is not
-silently treated as a filesystem-selector parameter.
+In the capability CSV, `internal` marks implementation details. For example,
+`getListener` builds the GUI listener and `patchVerysyncHandler` constructs a
+router. Neither names a public request. Folder download progress and path
+writeability have separate calls.
 
 ## Native path-writeability snapshots
 
@@ -216,13 +201,18 @@ a lost, malformed, failed or oversized response. No retries, implicit directory
 creation, controller chmod or native repair occur. An interrupted request
 can still have native effects.
 
-```no_run
-# async fn example(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
-let path = verysync_sidecar::TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(std::path::PathBuf::from("/owned/target"))?);
-let snapshot = client.admin().probe_target_path_writeability(&path, false).await?;
-// Inspect writeable AND native_error; the fixed-baseline limitation still applies.
-# let _ = snapshot;
-# Ok(()) }
+```rust,no_run
+use verysync_sidecar::{admin::NativePathWriteability, Client, TargetPath};
+
+async fn check_path(
+    client: &Client,
+    path: &TargetPath,
+) -> verysync_sidecar::Result<NativePathWriteability> {
+    client
+        .admin()
+        .probe_target_path_writeability(path, false)
+        .await
+}
 ```
 
 For the fixed macOS baseline, support here means faithful native-result
@@ -266,14 +256,20 @@ and the actual copied UTF-16 length. A positive native count with empty or
 incomplete output is an error; it cannot become a current-directory DLL lookup.
 This follows [Microsoft's return-value contract](https://learn.microsoft.com/en-us/windows/win32/api/wow64apiset/nf-wow64apiset-getsystemwow64directoryw).
 
-```no_run
-# async fn example(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-let receipt = client.admin().request_native_folder_open(
-    folder, verysync_sidecar::admin::NativeFolderOpenLocation::Folder,
-).await?;
-// An acknowledgement alone does not establish graphical UI success.
-# let _ = receipt;
-# Ok(()) }
+```rust,no_run
+use verysync_sidecar::{
+    admin::NativeFolderOpenLocation, admin::NativeFolderOpenReceipt, Client, FolderId,
+};
+
+async fn open_folder(
+    client: &Client,
+    folder: &FolderId,
+) -> verysync_sidecar::Result<NativeFolderOpenReceipt> {
+    client
+        .admin()
+        .request_native_folder_open(folder, NativeFolderOpenLocation::Folder)
+        .await
+}
 ```
 
 ## Native wallpaper resources
@@ -309,17 +305,15 @@ and a separately explicit live-source image/304 observation, with unchanged
 configuration, identity, synthetic sample and normal owned-process exit.
 Images stay in memory; no third-party picture is published in test evidence.
 
-```no_run
-# async fn example(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
-let resource = client.admin().native_wallpaper(None).await?;
-match resource.status() {
-    verysync_sidecar::admin::NativeWallpaperStatus::Image => {
-        let untrusted_bytes = resource.body_bytes();
-        let _ = untrusted_bytes;
-    }
-    verysync_sidecar::admin::NativeWallpaperStatus::NotModified => {}
+```rust,no_run
+use verysync_sidecar::{admin::NativeWallpaperResponse, Client};
+
+async fn wallpaper(
+    client: &Client,
+    saved_tag: Option<&str>,
+) -> verysync_sidecar::Result<NativeWallpaperResponse> {
+    client.admin().native_wallpaper(saved_tag).await
 }
-# Ok(()) }
 ```
 
 ## Native CLI storage locations
@@ -354,18 +348,16 @@ CLI commands; explicitly start and normally stop again before a fresh backup.
 Running owners and invalid deadlines are rejected. Cancellation requests exact
 helper cleanup; the worker holds its state locks until cleanup ends.
 
-```no_run
-# async fn example(core: &mut verysync_sidecar::ManagedInstance) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::managed::NativeStoragePathsOutcome;
-core.shutdown(verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(10)?)).await?.original?;
-let exit = core.inspect_native_storage_paths(verysync_sidecar::NonZeroTimeout::from_secs(10)?).await?;
-if exit.outcome == NativeStoragePathsOutcome::Success {
-    if let Some(paths) = &exit.paths {
-        let database_directory = &paths.database_directory;
-        let _ = database_directory;
-    }
+```rust,no_run
+use verysync_sidecar::{managed::NativeStoragePathsExit, ManagedInstance, NonZeroTimeout};
+
+async fn storage_paths(
+    stopped: &mut ManagedInstance,
+) -> verysync_sidecar::Result<NativeStoragePathsExit> {
+    stopped
+        .inspect_native_storage_paths(NonZeroTimeout::from_secs(10)?)
+        .await
 }
-# Ok(()) }
 ```
 
 ## Native shell completion instructions
@@ -409,18 +401,21 @@ uncertain mutations without automatic retry. State aliases/reparse points are
 refused before invocation. Like other stopped CLI commands, this invalidates
 the previous clean-generation backup eligibility.
 
-```no_run
-# async fn example(core: &mut verysync_sidecar::ManagedInstance) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::{managed::NativeCompletionAction, managed::NativeCompletionOutcome};
-core.shutdown(verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(10)?)).await?.original?;
-let exit = core.native_completion_instructions(
-    NativeCompletionAction::Install, verysync_sidecar::NonZeroTimeout::from_secs(10)?,
-).await?;
-if exit.outcome == NativeCompletionOutcome::InstructionText {
-    let exact_native_text = exit.instruction_text();
-    let _ = exact_native_text; // Present or review it under caller policy.
+```rust,no_run
+use verysync_sidecar::{
+    managed::NativeCompletionAction, managed::NativeCompletionExit, ManagedInstance, NonZeroTimeout,
+};
+
+async fn instructions(
+    stopped: &mut ManagedInstance,
+) -> verysync_sidecar::Result<NativeCompletionExit> {
+    stopped
+        .native_completion_instructions(
+            NativeCompletionAction::Install,
+            NonZeroTimeout::from_secs(10)?,
+        )
+        .await
 }
-# Ok(()) }
 ```
 
 ## Explicit native host watch limits
@@ -452,16 +447,21 @@ leave a changed host limit. No retry or rollback is implicit. State leases,
 executable hashes, alias rejection and private profile protection remain in force;
 clean-backup eligibility is invalidated like other stopped CLI commands.
 
-```no_run
-# async fn example(core: &mut verysync_sidecar::ManagedInstance) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::managed::NativeWatchLimitOutcome;
-core.shutdown(verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(10)?)).await?.original?;
-let receipt = core.request_native_file_watch_limit(verysync_sidecar::managed::WatchLimitMinimum::new(524_288)?, verysync_sidecar::NonZeroTimeout::from_secs(10)?).await?;
-if receipt.outcome == NativeWatchLimitOutcome::MinimumObserved {
-    let observed = receipt.after;
-    let _ = observed;
+```rust,no_run
+use verysync_sidecar::{
+    managed::NativeWatchLimitExit, managed::WatchLimitMinimum, ManagedInstance, NonZeroTimeout,
+};
+
+async fn raise_limit(
+    stopped: &mut ManagedInstance,
+) -> verysync_sidecar::Result<NativeWatchLimitExit> {
+    stopped
+        .request_native_file_watch_limit(
+            WatchLimitMinimum::new(524_288)?,
+            NonZeroTimeout::from_secs(10)?,
+        )
+        .await
 }
-# Ok(()) }
 ```
 
 ## Explicit native browser dispatch
@@ -543,15 +543,18 @@ and restored the original per-user protocol handlers. These results establish
 the scoped native API behavior, not a visible browser window or graphical rollback.
 The complete final-source platform matrix remains a separate gate.
 
-```no_run
-# async fn example(core: &verysync_sidecar::ManagedInstance, helper: std::path::PathBuf) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::managed::NativeBrowserOutcome;
-let receipt = core.request_native_browser(verysync_sidecar::LocalAbsolutePath::new(helper)?, true, verysync_sidecar::NonZeroTimeout::from_secs(30)?).await?;
-if receipt.outcome == NativeBrowserOutcome::CommandSucceeded {
-    assert!(receipt.helper_state_released);
-    // Command success does not establish a visible browser window.
+```rust,no_run
+use verysync_sidecar::{
+    managed::NativeBrowserExit, LocalAbsolutePath, ManagedInstance, NonZeroTimeout,
+};
+
+async fn open_browser(
+    core: &ManagedInstance,
+    helper_state: LocalAbsolutePath,
+) -> verysync_sidecar::Result<NativeBrowserExit> {
+    core.request_native_browser(helper_state, true, NonZeroTimeout::from_secs(30)?)
+        .await
 }
-# Ok(()) }
 ```
 
 ## Windows browser test isolation
@@ -584,49 +587,10 @@ they are not relabeled as successful native runs.
 
 ## Native verification scope
 
-Historical [run 43888496709](https://github.com/AresJef/verysync-sidecar/actions/runs/43888496709)
-contains six complete standard native bundles. Their auxiliary cases separately
-verify an acknowledged restart followed by actual unforced exit and explicit
-state-preserving relaunch; target-directory creation, reads and completions;
-normal native paths across restart; exact temporary/session cleanup with retained
-unrelated data; health and the preexisting migration snapshot. Native GUI-language,
-identity metadata, independently decoded QR references, image wallpaper resources
-and conditional responses have their own actual-effect checks in those bundles.
+These runs describe the tested builds. Recheck effects on your platform.
 
-Hardware results retain each platform's real data, error or empty snapshot.
-Writable-path snapshots keep the documented fixed-baseline limitation alongside
-an independent actual write. These results establish the stated controls and
-observations, with the original producer identity retained.
-[Run 43929620380](https://github.com/AresJef/verysync-sidecar/actions/runs/43929620380)
-also verifies all nine stopped-CLI storage-path fields, restart identity and
-retained state on the six standard native profiles. Both completion actions
-produce native instruction text on the Unix profiles and the precise native
-unsupported-COMSPEC failure on Windows. Neither result is shell installation.
-The ordinary host-watch case separately verifies Linux no-op and unprivileged
-write refusal, or the native unsupported-host result on macOS/Windows, while
-retaining private state and normal owned exit.
-
-[Run 43977006777](https://github.com/AresJef/verysync-sidecar/actions/runs/43977006777)
-verifies native browser fallback dispatch, failure and cancellation on all six
-profiles, including independent actor/native-root observations and Windows
-registry restoration. It also verifies a real Linux AMD64 kernel watch-limit
-increase by one and independent restoration of the exact original value in a
-disposable VM. Both native Linux AMD64 and ARM64 perform that strict actual
-raise/readback/exact-restore case in
-[run 43981961787](https://github.com/AresJef/verysync-sidecar/actions/runs/43981961787),
-with private-state retention and exact owned cleanup. The SDK does not perform implicit elevation,
-kernel rollback, persistent configuration, or graphical rollback.
-
-[Run 43957189957](https://github.com/AresJef/verysync-sidecar/actions/runs/43957189957)
-adds three actual helper cases on every standard native profile: nonempty link
-consumption and native read-error ambiguity, exact public-IP snapshot equality,
-and response loss after actual link consumption with one GET and no retry.
-[Run 43977006777](https://github.com/AresJef/verysync-sidecar/actions/runs/43977006777)
-adds the official producer and all four helper cases on those six profiles.
-The unchanged native random-string length boundaries and text-log snapshots,
-filters and data retention have separate six-profile evidence in
-[run 43929620380](https://github.com/AresJef/verysync-sidecar/actions/runs/43929620380).
-Each result retains its actual producer identity; older artifacts are not
-relabeled as the final binary. Complete current-candidate integration and
-additional platform gates remain separate. These results do not
-establish a complete integrated release or every possible runtime state.
+- [Six native profiles](https://github.com/AresJef/verysync-sidecar/actions/runs/43888496709) covered restart and exit, target directories, cleanup, health, migration, hardware, GUI resources and the misleading writeability result.
+- [Stopped CLI checks](https://github.com/AresJef/verysync-sidecar/actions/runs/43929620380) covered nine storage fields, restart identity, Unix completion text, Windows COMSPEC refusal, watch-limit refusals, random strings and log filters.
+- [Link and IP checks](https://github.com/AresJef/verysync-sidecar/actions/runs/43957189957) covered inbox consumption, native read ambiguity, lost replies and public IP snapshots.
+- [Browser and helper checks](https://github.com/AresJef/verysync-sidecar/actions/runs/43977006777) covered fallback dispatch, failure, cancellation, Windows registry restoration, the link producer and a real Linux AMD64 watch-limit increase.
+- [Linux AMD64 and ARM64](https://github.com/AresJef/verysync-sidecar/actions/runs/43981961787) verified the raised limit and exact restoration in disposable systems. Your application remains responsible for restoring host settings.

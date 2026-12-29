@@ -3,7 +3,8 @@ use crate::{Error, Result, TargetPath};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
 
-/// An explicit built-in versioning policy. A zero cleanout age keeps versions
+/// Choose how the target archives versions of files changed by peers.
+/// A zero cleanout age keeps versions
 /// without age-based expiry. Keeping versions applies to future remote changes,
 /// not controller edits or a general filesystem snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]

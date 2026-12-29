@@ -32,6 +32,7 @@ impl EditLog {
     }
 }
 
+/// Edit a fresh snapshot locally, then explicitly submit the reviewed document.
 /// Complete native configuration, retaining unknown fields and private values.
 /// Obtain it through [`crate::admin::AdminClient::configuration`]. Typed edits retain displaced
 /// values for a stale-snapshot check. It cannot be deserialized from

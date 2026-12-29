@@ -6,6 +6,7 @@ impl crate::admin::AdminClient<'_> {
     /// Bing; the SDK contacts only the authenticated management endpoint.
     /// This never sets a system wallpaper, saves an image, opens a desktop
     /// application, persists a cache or retries a request.
+    /// Pass `None` to omit the validator or `Some(tag)` to reuse a saved ETag.
     ///
     /// An optional nonempty ETag value (at most 1024 bytes, no controls) is sent
     /// exactly as If-None-Match. The fixed target still fetches upstream data

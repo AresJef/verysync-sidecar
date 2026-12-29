@@ -10,7 +10,7 @@ use crate::{
 use serde::{de::DeserializeOwned, Deserialize};
 use std::{collections::BTreeMap, fmt};
 
-/// Actual Local-API folder projection, distinct from GUI configuration.
+/// Read a folder summary. Use `folder_configuration` for the full editable document.
 /// The native projection omits GUI labels and includes private sharing fields.
 #[derive(Clone)]
 pub struct LocalApiFolder {
@@ -28,7 +28,7 @@ pub struct LocalApiFolder {
     pub scan_progress_interval_seconds: Option<i32>,
     /// Reported selective-mode flag; this grants no selection entitlement.
     pub selective_enabled: Option<bool>,
-    /// Native optional ignore-permissions flag; omission is preserved.
+    /// Missing or null yields `None`. An explicit false remains `Some(false)`.
     pub ignore_permissions: Option<bool>,
     /// Other actual fields, including private sharing material and peers.
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -476,14 +476,13 @@ impl LocalApiClient {
     /// Clones of this client share the lock from the folder check through the request.
     ///
     /// ```no_run
-    /// # async fn example(client: &verysync_sidecar::local_api::LocalApiClient,
-    /// # folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-    /// let receipt = client.request_scan(folder,
-    ///     &verysync_sidecar::folders::FolderScope::Root).await?;
-    /// assert_eq!(receipt.response.status(), 200);
-    /// // Observe actual index/events separately; this is an acknowledgement.
-    /// # Ok(())
-    /// # }
+    /// use verysync_sidecar::{FolderId, folders::FolderScope, local_api::{LocalApiClient, LocalApiScanAcknowledgement}};
+    ///
+    /// async fn scan(client: &LocalApiClient, folder: &FolderId)
+    ///     -> verysync_sidecar::Result<LocalApiScanAcknowledgement>
+    /// {
+    ///     client.request_scan(folder, &FolderScope::Root).await
+    /// }
     /// ```
     ///
     /// # Errors

@@ -10,33 +10,32 @@ archive you selected after the request.
 Versioning belongs to a configured synchronization folder, independently from
 file-manager mounts and the global Pro history log. It archives remote changes;
 it is not a backup of arbitrary controller edits or a snapshot of every local
-operation. Existing data can be overwritten by a restore.
+operation. Use `folder_versions(folder, None)` to browse from the root. With
+`Some(prefix)`, the engine lists descendants, so a file prefix can yield
+nothing. Choose an exact relative path and its reported `version_time`
+for `FileVersionRestore::new`. Do not assume the first entry is the one you need.
 
 ```rust,no_run
-# async fn restore(client: &verysync_sidecar::Client,
-# folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::{files::FileVersionRestore, files::FolderVersioningPolicy};
-let update = client.files().set_folder_versioning(folder, FolderVersioningPolicy::Simple {
-    keep: 2, cleanout_days: 0, cleanup_interval_seconds: 3600,
-}).await?;
-if !update.requested_fields_match {
-    return Ok(()); // Inspect the actual configuration before proceeding.
+use verysync_sidecar::{
+    files::FileVersionRestore, files::FileVersionRestoreReport, Client, FolderId,
+};
+
+async fn restore_selected_version(
+    client: &Client,
+    folder: &FolderId,
+    selection: FileVersionRestore,
+) -> verysync_sidecar::Result<FileVersionRestoreReport> {
+    client
+        .files()
+        .restore_file_versions(folder, &[selection])
+        .await
 }
-let history = client.files().folder_versions(folder, None).await?;
-if let Some(versions) = history.0.get("report.txt") {
-    if let Some(version) = versions.first() {
-        let selection = FileVersionRestore::new(
-            verysync_sidecar::RelativeSubpath::parse("report.txt")?,
-            version.version_time.clone(),
-        )?;
-        let report = client.files().restore_file_versions(folder, &[selection]).await?;
-        // Inspect report.0 for native per-path errors, then verify actual bytes.
-        assert_eq!(report.error_count(), 0);
-    }
-}
-# Ok(())
-# }
 ```
+
+Check `error_count()` and the per-path map in the returned report. Preserve
+errors for each path and compare restored bytes with your independent copy.
+A lost reply can leave a partial restore. Recheck the current and archived
+files before selecting any further restore.
 
 `Disabled`, `Simple`, `Trashcan`, `Staggered` and `External` select explicit policies. Simple keeps a
 positive number of versions. Trashcan keeps the last archived version. A zero
@@ -322,12 +321,15 @@ no controller filesystem access, scan, restore or additional archive requests.
 Large native inventories can exceed configured response bounds; the SDK does
 not silently return a partial map or select an archive version automatically.
 
-```no_run
-# async fn versions(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-let inventory = client.files().folder_version_inventory(folder).await?;
-// Explicitly inspect inventory.0 and redact private names/timestamps before logging.
-# let _ = inventory;
-# Ok(()) }
+```rust,no_run
+use verysync_sidecar::{files::FolderVersionHistory, Client, FolderId};
+
+async fn versions(
+    client: &Client,
+    folder: &FolderId,
+) -> verysync_sidecar::Result<FolderVersionHistory> {
+    client.files().folder_version_inventory(folder).await
+}
 ```
 
 The 0.1.1-rc.2 regression exercised ordinary history and archive operations on

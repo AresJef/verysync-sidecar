@@ -20,17 +20,15 @@ file-manager volumes and synchronization-folder registrations:
   remain `MutationOutcomeUnknown`; inspect the target before retrying. The SDK
   neither retries nor rolls back this operation.
 
-```no_run
-# async fn example(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
-use std::path::Path;
-use verysync_sidecar::TargetPath;
+```rust,no_run
+use verysync_sidecar::{admin::TargetDirectoryCreation, Client, TargetPath};
 
-// For a local engine, construct paths with the host's native Path operations.
-let path = TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(Path::new("/synthetic-parent").join("selected-child"))?);
-let created = client.admin().create_target_directory(&path).await?;
-let entries = client.admin().target_directories(&path).await?;
-# let _ = (created, entries);
-# Ok(()) }
+async fn create(
+    client: &Client,
+    path: &TargetPath,
+) -> verysync_sidecar::Result<TargetDirectoryCreation> {
+    client.admin().create_target_directory(path).await
+}
 ```
 
 For a remote target, explicitly select `TargetPath::remote(PathStyle::Windows,
@@ -62,15 +60,23 @@ This GET changes state: the SDK checks identity and folder registration,
 serializes it, and sends it once. Paused/nonrunning native runners can refuse
 the request even while the folder remains configured.
 
-```no_run
-# async fn cleanup_temporary_files(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-let locations = client.admin().native_system_paths().await?;
-let receipt = client.admin().request_folder_temporary_cleanup(folder).await?;
-assert_eq!(&receipt.folder, folder);
-// Observe required target file effects independently before proceeding.
-# let _ = locations;
-# Ok(()) }
+```rust,no_run
+use verysync_sidecar::{admin::FolderTemporaryCleanup, Client, FolderId};
+
+async fn cleanup_temporary_files(
+    client: &Client,
+    folder: &FolderId,
+) -> verysync_sidecar::Result<FolderTemporaryCleanup> {
+    client
+        .admin()
+        .request_folder_temporary_cleanup(folder)
+        .await
+}
 ```
+
+Keep the returned receipt and confirm its folder ID. Check the target
+directory for remaining temporary files, including after an uncertain reply.
+A successful acknowledgement can coexist with individual cleanup failures.
 
 An empty native error string is an acknowledgement, without a removed-file count
 or proof that every removal succeeded. The core can log per-file failures while
@@ -105,17 +111,20 @@ null/non-string roots and invalid returned paths remain errors with bounded
 private diagnostics. This differs from the native directory picker's status
 object and explicit error semantics; neither route substitutes for the other.
 
-```no_run
-# async fn path_completions(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::{TargetPath, admin::TargetPathBrowseOptions};
-let prefix = std::path::Path::new("/explicit").join("directory-prefix");
-let snapshot = client.admin().browse_target_paths(
-    &TargetPathBrowseOptions::default()
-        .current(TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(prefix)?))
-        .filesystem("basic"),
-).await?;
-# let _ = snapshot.paths;
-# Ok(()) }
+```rust,no_run
+use verysync_sidecar::{
+    admin::TargetPathBrowseOptions, admin::TargetPathCompletions, Client, TargetPath,
+};
+
+async fn path_completions(
+    client: &Client,
+    prefix: TargetPath,
+) -> verysync_sidecar::Result<TargetPathCompletions> {
+    let options = TargetPathBrowseOptions::default()
+        .current(prefix)
+        .filesystem("basic");
+    client.admin().browse_target_paths(&options).await
+}
 ```
 
 The controlled native case observes seven roots/prefix/child/no-match/selector

@@ -7,6 +7,7 @@ use crate::{
 use reqwest::header::{HeaderName, HeaderValue};
 use std::{fmt, time::Duration};
 
+/// Use a GUI session for password login. Keep the cookie separate from API keys.
 /// Local/LDAP GUI credentials, separate from an official VerySync account.
 /// Debug omits both values. The library never persists the supplied password.
 #[derive(Clone)]
@@ -775,9 +776,10 @@ impl GuiSession {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
-    /// original result and subsequent evidence. An unconfirmed outcome does not establish
-    /// success.
+    /// Invalid input or request setup can fail directly. In `Ok(report)`, inspect
+    /// `original` for preflight or submission errors and `observation_error` for
+    /// failed verification. Preserve `MutationOutcomeUnknown` after dispatch.
+    /// Check the outcome for an already rejected cookie.
     pub async fn logout_and_verify(&self, options: OperationOptions) -> Result<GuiLogoutReport> {
         crate::error::at_entry!("GuiSession::logout_and_verify", async move {
             const LOGOUT: &str = "log out the selected GUI session";

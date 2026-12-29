@@ -7,7 +7,7 @@ use crate::{
 
 crate::internal::redact::private_debug!(DirectoryTarget<'_>);
 
-/// The target and namespace for one directory operation.
+/// Choose the namespace first. The same name can refer to different directories.
 #[non_exhaustive]
 pub enum DirectoryTarget<'a> {
     /// A file-manager volume and its exact relative directory.

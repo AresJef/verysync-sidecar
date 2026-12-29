@@ -11,6 +11,7 @@ impl crate::admin::AdminClient<'_> {
     /// location using the target's desktop opener. Nothing opens on the
     /// controller. The SDK neither builds target filesystem paths nor launches
     /// a controller application.
+    /// Check the target desktop separately if you need to confirm a window opened.
     ///
     /// The fixed core returns an empty HTTP 200 even if opener startup fails
     /// or its locality check ignores the request. This is an acknowledgement,

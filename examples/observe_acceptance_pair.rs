@@ -1,4 +1,5 @@
-//! Read connection and synthetic payload evidence from two explicit test nodes.
+//! Pass an absolute path to the private two-node plan and read the JSON report on stdout.
+//! Check connection and payload results separately even when the command exits successfully.
 
 #[path = "acceptance_pair/observe.rs"]
 mod observe;

@@ -6,7 +6,8 @@ use std::{
     time::Duration,
 };
 
-/// An inclusive, finite HTTP byte range. Suffix/open-ended ranges are not guessed.
+/// Select bytes by zero-based offset. Both endpoints belong to the range.
+/// For example, offsets 0 through 1023 select 1024 bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ResourceByteRange {
     pub(crate) first: u64,
@@ -161,7 +162,7 @@ pub struct StagingQuota {
 }
 
 impl StagingQuota {
-    /// Leave either limit unset to disable that constraint.
+    /// Pass `None` to omit either cap. With two absent limits, quota checks are disabled.
     ///
     /// # Errors
     ///
@@ -333,7 +334,7 @@ impl ResumableDownloadOptions {
 #[non_exhaustive]
 #[must_use]
 pub struct VerifiedDownloadReport {
-    /// The verified write received by the caller's local destination.
+    /// Published file and digest. If absent, check `error` and the destination before retrying.
     pub completed: Option<ResourceDownload>,
     /// Bytes accepted for the SDK's private staging file.
     pub staged_bytes: u64,
@@ -347,7 +348,8 @@ pub struct VerifiedDownloadReport {
     pub initial_error: Option<Error>,
     /// The reason the selected download or local publication remained incomplete.
     pub error: Option<Error>,
-    /// An error removing private staging after the output was already complete.
+    /// Failure to hand off incomplete staging or remove staging after publication.
+    /// Check `completed` before deciding whether the destination needs inspection.
     pub cleanup_error: Option<Error>,
     pub(crate) partial: Option<PathBuf>,
     pub(crate) publication_entered: bool,

@@ -6,6 +6,7 @@ impl crate::network::NetworkClient<'_> {
     /// Ask this engine to probe one explicit relay URL. This emits network traffic.
     /// No probe is automatic or retried; its result remains distinct from HTTP
     /// success and from an independent cross-WAN acceptance.
+    /// A failed or unknown native result can arrive in `Ok(probe)`. Inspect `result` and `error`.
     ///
     /// # Errors
     ///

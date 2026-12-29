@@ -7,7 +7,7 @@ use crate::{
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
-/// Native requested lifecycle action, separate from process ownership.
+/// Choose the exit request to send. Confirm process exit separately.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LocalApiExitAction {
     /// Native acknowledgement precedes a nonblocking request for exit status0.

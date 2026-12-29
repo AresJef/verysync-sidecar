@@ -3,8 +3,8 @@ use crate::DeviceId;
 use serde::Deserialize;
 use std::{collections::BTreeMap, fmt};
 
-/// One native tunnel probe result. An unavailable tunnel is a valid negative
-/// observation, not success of a remote GUI session or proof of license status.
+/// Check the local engine’s tunnel observation before opening a management session.
+/// An unavailable tunnel is a valid negative result. Check authorization separately.
 #[derive(Clone, Deserialize)]
 pub struct DeviceTunnelProbe {
     #[serde(rename = "device")]
@@ -26,7 +26,7 @@ impl DeviceTunnelProbe {
     pub fn tunnel_available(&self) -> bool {
         self.available
     }
-    /// Native diagnostic text, possibly containing private target information.
+    /// Private diagnostic text. Missing or null gives `None`, distinct from an empty string.
     /// The library does not classify licenses from human-readable error strings.
     pub fn native_error(&self) -> Option<&str> {
         self.error.as_deref()

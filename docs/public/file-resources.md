@@ -15,18 +15,20 @@ parent, rooted and empty components are refused without lexical normalization.
 URL components are encoded once, retaining literal percent signs and Unicode.
 
 ```rust,no_run
-# async fn inspect(client: &verysync_sidecar::Client,
-#     volume: verysync_sidecar::files::ResourceVolumeId) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::{PathStyle, files::ResourceChecksum, files::ResourcePath};
-let relative = verysync_sidecar::RelativeSubpath::parse("reports/二 空格 %.txt")?;
-let path = ResourcePath::relative(volume, PathStyle::Unix, &relative)?;
-let metadata = client.files().resource_info(&path).await?;
-let sha = client.files().resource_checksum(&path, ResourceChecksum::Sha256).await?;
-assert_eq!(sha.len(), 64);
-# let _ = metadata;
-# Ok(())
-# }
+use verysync_sidecar::{files::{ResourceInfo, ResourcePath, ResourceVolumeId, ResourceChecksum},
+    Client, RelativeSubpath, PathStyle};
+async fn inspect(client: &Client, volume: ResourceVolumeId) -> verysync_sidecar::Result<(ResourceInfo, String)> {
+    let relative = RelativeSubpath::parse("reports/二 空格 %.txt")?;
+    let path = ResourcePath::relative(volume, PathStyle::Unix, &relative)?;
+    let metadata = client.files().resource_info(&path).await?;
+    let digest = client.files().resource_checksum(&path, ResourceChecksum::Sha256).await?;
+    Ok((metadata, digest))
+}
 ```
+
+For the Unix target above, pass the literal file name without URL escaping.
+The result pairs metadata with a 64-digit hexadecimal SHA-256. The two
+reads can see different versions if another writer changes the file.
 
 Select a volume from the actual list and verify it belongs to the caller's
 intended target. Native syntax must match the connected target. These input
@@ -60,17 +62,20 @@ own preview cache. Size/encoding and source-format availability are native
 conditions; no fixed output dimensions are promised.
 
 ```rust,no_run
-# async fn preview(client: &verysync_sidecar::Client,
-#     volume: verysync_sidecar::files::ResourceVolumeId) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::{PathStyle, files::ResourcePath};
-let input = verysync_sidecar::RelativeSubpath::parse("images/sample.png")?;
-let path = ResourcePath::relative(volume, PathStyle::Unix, &input)?;
-let preview = client.files().resource_thumbnail(&path).await?;
-assert!(preview.media_type().starts_with("image/"));
-let bytes = preview.body_bytes(); // Private image content; do not log blindly.
-# let _ = bytes;
-# Ok(())
-# }
+use verysync_sidecar::{
+    files::ResourcePreview,
+    files::{ResourcePath, ResourceVolumeId},
+    Client, PathStyle, RelativeSubpath,
+};
+
+async fn preview(
+    client: &Client,
+    volume: ResourceVolumeId,
+) -> verysync_sidecar::Result<ResourcePreview> {
+    let input = RelativeSubpath::parse("images/sample.png")?;
+    let path = ResourcePath::relative(volume, PathStyle::Unix, &input)?;
+    client.files().resource_thumbnail(&path).await
+}
 ```
 
 The native scenarios use only synthetic files under the isolated engine's own

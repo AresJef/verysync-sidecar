@@ -3,7 +3,7 @@ use crate::{Error, GuiAuthenticationConfig, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
 
-/// Actual GUI preferences. Debug omits theme, cookie path and extra values.
+/// Read the stored GUI settings. Debug omits theme, cookie path and extra values.
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GuiPreferences {
@@ -124,7 +124,7 @@ impl GuiPreferencesPatch {
         self.send_basic_auth_prompt = Some(value);
         self
     }
-    /// Restore the native cookie lifetime policy.
+    /// Send zero seconds to restore native cookie policy. Omission leaves the lifetime unchanged.
     pub fn clear_session_cookie_duration(self) -> Self {
         self.session_cookie_duration_seconds(0)
     }
@@ -198,7 +198,7 @@ impl GuiPreferencesPatch {
     pub fn is_empty(&self) -> bool {
         self.selected_field_count() == 0
     }
-    /// Explicitly clear the selected setting.
+    /// Select an empty string for theme. Omitting this field leaves it unchanged.
     pub fn clear_theme(self) -> Self {
         self.theme("")
     }

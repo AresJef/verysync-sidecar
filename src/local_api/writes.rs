@@ -10,7 +10,7 @@ use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
 const REPLACEMENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// Readback after explicitly replacing the complete native folder collection.
+/// Compare both the ID set and the returned bodies after replacing the collection.
 /// Separate requests are not an atomic transaction with independent writers.
 #[derive(Debug)]
 pub struct LocalApiFolderCollectionUpdate {
@@ -69,16 +69,14 @@ impl LocalApiClient {
     /// Independent writers must coordinate: native POST remains an upsert.
     ///
     /// ```no_run
-    /// # async fn example(client: &verysync_sidecar::local_api::LocalApiClient,
-    /// # template: &verysync_sidecar::admin::FolderDefaults,
-    /// # id: verysync_sidecar::FolderId, path: verysync_sidecar::TargetPath)
-    /// # -> verysync_sidecar::Result<()> {
-    /// let options = verysync_sidecar::folders::CreateFolderOptions::new(id, path);
-    /// let actual = client.create_folder(template, &options).await?;
-    /// // This is configuration readback; observe files and synchronization separately.
-    /// # let _ = actual;
-    /// # Ok(())
-    /// # }
+    /// use verysync_sidecar::{FolderId, TargetPath, admin::FolderDefaults, local_api::LocalApiClient,
+    ///     folders::{CreateFolderOptions, FolderConfig}};
+    ///
+    /// async fn register(client: &LocalApiClient, template: &FolderDefaults,
+    ///     id: FolderId, path: TargetPath) -> verysync_sidecar::Result<FolderConfig> {
+    ///     let options = CreateFolderOptions::new(id, path);
+    ///     client.create_folder(template, &options).await
+    /// }
     /// ```
     ///
     /// # Errors

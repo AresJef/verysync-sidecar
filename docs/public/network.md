@@ -1,10 +1,13 @@
-
-## Network settings and live observations
+# Network settings and live observations
 
 Read the settings to see what VerySync is configured to do. Observe the
 listener to see where it is accepting connections, check discovery to see
 which peers it found, and verify the expected peer and files separately to
 confirm a transfer.
+
+For nearby devices, use [local announcements](local-announcements.md)
+to check the discovery port and multicast group. To decide whether a
+rate cap applies to a connected peer, check [LAN bandwidth](lan-bandwidth.md).
 
 `network().network_configuration` reads listener, discovery, reconnection and reported
 connection-limit settings.
@@ -14,22 +17,31 @@ configuration. Client clones serialize mutations. Independent configuration
 writers must coordinate their updates. After a failed readback, inspect `observation_error` alongside `original`.
 The SDK does not retry the mutation.
 
-```no_run
-# async fn example(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::network::NetworkPatch;
-let update = client.admin().change_preferences(verysync_sidecar::admin::PreferenceChange::Network(&NetworkPatch::default()
+```rust,no_run
+use verysync_sidecar::{
+    admin::PreferenceChange, admin::PreferenceReport, network::NetworkPatch, Client,
+    NonZeroTimeout, OperationOptions,
+};
+
+async fn limit_connections(client: &Client) -> verysync_sidecar::Result<PreferenceReport> {
+    let patch = NetworkPatch::default()
         .global_discovery(false)
         .local_discovery(false)
         .connection_limit_max(8)
         .connection_limit_enough(0)
-        .reconnection_interval_seconds(5)), verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(30)?)).await?;
-assert!(update.completion().eq(&verysync_sidecar::OperationCompletion::Completed));
-let listeners = client.network().listener_status().await?;
-let connections = client.network().connections().await?;
-let cache = client.network().discovery_cache().await?;
-# let _ = (listeners, connections, cache);
-# Ok(()) }
+        .reconnection_interval_seconds(5);
+    let options = OperationOptions::new(NonZeroTimeout::from_secs(30)?);
+    client
+        .admin()
+        .change_preferences(PreferenceChange::Network(&patch), options)
+        .await
+}
 ```
+
+This disables both discovery methods, caps connections at eight and clears
+the outgoing threshold. Check `write`, `original`, matching fields and
+`runtime` in the report. If runtime data is missing, read `listener_status()`,
+`discovery_cache()` and `connections()` before changing the policy again.
 
 Matching configuration is a settings receipt. Listener addresses and errors,
 discovered candidate addresses, connected peer flags and file synchronization

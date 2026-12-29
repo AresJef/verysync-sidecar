@@ -8,20 +8,18 @@ no controller filesystem inspection. The fixed core uses ghw v0.13.0; the
 [upstream schemas](https://github.com/jaypipes/ghw/tree/v0.13.0/pkg) describe the
 native field formats, while actual platform results require separate evidence.
 
-```no_run
-# async fn example(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
-let cpu = client.admin().native_cpu_hardware().await?;
-let block = client.admin().native_block_hardware().await?;
-for disk in block.disks.iter().flatten().flatten() {
-    for partition in disk.partitions.iter().flatten().flatten() {
-        let target_mount = partition.mount_point()?;
-        // A target location is not a path to open on a remote controller.
-        let _ = target_mount;
-    }
+```rust,no_run
+use verysync_sidecar::{admin::NativeBlockHardware, Client};
+
+async fn inventory(client: &Client) -> verysync_sidecar::Result<NativeBlockHardware> {
+    client.admin().native_block_hardware().await
 }
-# let _ = cpu;
-# Ok(()) }
 ```
+
+Check `disks` before iterating. A null list is unknown, an empty list
+contains no reported disks and a null entry leaves one disk unknown.
+A missing required field returns `InvalidResponse`. A native error can
+arrive even with HTTP 200.
 
 Counts, bytes, categories and link labels remain native observations. Block
 totals are neither free-space estimates nor deduplicated physical capacity.

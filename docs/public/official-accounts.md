@@ -14,20 +14,18 @@ contact VerySync's account service and persist a native session. These operation
 use the existing authenticated management connection.
 
 ```rust,no_run
-use verysync_sidecar::{Client, admin::OfficialAccountCredentials, admin::OfficialAccountState};
+use verysync_sidecar::{admin::OfficialAccountChange, admin::OfficialAccountCredentials, Client};
 
-async fn log_in(client: &Client, username: String, password: String)
-    -> verysync_sidecar::Result<()>
-{
-    let credentials = OfficialAccountCredentials::new(username, password)?;
-    let change = client.admin().login_official_account(&credentials).await?;
-    if change.expected_state_matches {
-        assert_eq!(change.status.state(), OfficialAccountState::LoggedIn);
-    }
-    // An acknowledgement and a reported UID do not verify a live cloud token.
-    Ok(())
+async fn log_in(
+    client: &Client,
+    credentials: &OfficialAccountCredentials,
+) -> verysync_sidecar::Result<OfficialAccountChange> {
+    client.admin().login_official_account(credentials).await
 }
 ```
+
+Check `expected_state_matches` and the returned `status`. A local UID
+cannot establish whether the provider still accepts a token.
 
 An empty account object or an explicitly nonpositive UID reports `LoggedOut`.
 A positive UID reports `LoggedIn`, matching the fixed GUI's state test. A
@@ -52,7 +50,9 @@ single deadline. Supply a positive UID when you know the account expected on
 the device. The SDK can then recognize an account that already matches, and
 refuses to sign out a different account. Without an expected UID, a new
 unacknowledged login can leave the selected account uncertain even if a later
-read reports an active account.
+read reports an active account. With `None`, an existing login blocks a
+new login, while logout can affect any current account. Inspect `outcome`,
+`original` and `observation_error` in the report before another request.
 
 Credentials preserve input spelling. Usernames must be nonblank, at most 1024
 UTF-8 bytes and contain no control characters; passwords must be nonempty, at

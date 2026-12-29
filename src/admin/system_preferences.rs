@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::{collections::BTreeMap, fmt};
 
-/// A native default location or an explicitly scoped target path.
+/// Use the engine default or choose a path on the target system.
 #[derive(Clone)]
 pub enum NativePathSelection {
     /// The native empty/default selector; no host path is resolved.
@@ -252,15 +252,15 @@ impl SystemPreferencesPatch {
     pub fn is_empty(&self) -> bool {
         self.selected_field_count() == 0
     }
-    /// Explicitly clear the selected setting.
+    /// Select the native default for event audit file. Omitting this field leaves it unchanged.
     pub fn clear_event_audit_file(self) -> Self {
         self.event_audit_file(NativePathSelection::Default)
     }
-    /// Explicitly clear the selected setting.
+    /// Select the native default for thumbnail cache directory. Omitting this field leaves it unchanged.
     pub fn clear_thumbnail_cache_directory(self) -> Self {
         self.thumbnail_cache_directory(NativePathSelection::Default)
     }
-    /// Explicitly clear the selected setting.
+    /// Select an empty string for proxy address. Omitting this field leaves it unchanged.
     pub fn clear_proxy_address(mut self) -> Self {
         self.proxy_address = Some(String::new());
         self

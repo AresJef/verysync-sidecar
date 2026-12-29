@@ -3,7 +3,7 @@ use crate::{Error, ManagementWriteEvidence, OperationCompletion, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
 
-/// Explicit credentials sent to the selected core's official-account login.
+/// Sign in to the official service through the selected instance.
 /// The native core can contact VerySync's account service and persist a session.
 /// Ordinary formatting omits both values; this is not a GUI cookie or API key.
 #[derive(Serialize)]

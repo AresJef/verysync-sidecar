@@ -4,7 +4,8 @@ use crate::{
     ResourcePath, Result,
 };
 
-/// Native collision policy. Parent/metadata preflights are observations, not
+/// Decide what to do if the destination already exists.
+/// Parent and metadata checks are observations, not
 /// transactions against external filesystem or management writers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResourceConflictPolicy {

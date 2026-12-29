@@ -3,8 +3,8 @@ use crate::{FolderId, TargetPath};
 use serde::{Deserialize, Deserializer};
 use std::{collections::BTreeMap, fmt};
 
-/// Explicit native synchronization-index reset scope. All folders is a distinct
-/// choice, never inferred from a missing folder or an empty identifier.
+/// Choose one folder or explicitly reset the index for every folder.
+/// An empty or missing folder ID never selects all folders.
 #[derive(Clone, Eq, PartialEq)]
 pub enum IndexResetScope {
     /// Reset the selected configured folder's native index.

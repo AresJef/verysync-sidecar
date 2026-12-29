@@ -3,7 +3,8 @@ use crate::TargetPath;
 use serde::Deserialize;
 use std::{collections::BTreeMap, fmt};
 
-/// One native path-writeability snapshot. Tested v2.33.2 macOS, Linux and
+/// Read both `writeable` and `native_error` before interpreting the probe.
+/// Tested v2.33.2 macOS, Linux and
 /// Windows builds return false/empty error even for a writable directory.
 /// This is not a reliable permission or future-write guarantee.
 #[derive(Clone)]

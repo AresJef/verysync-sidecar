@@ -1,4 +1,4 @@
-//! Finite, explicitly started node for caller-controlled acceptance networks.
+//! Start a time-limited node on a controlled network. Keep its receipt private.
 use serde_json::json;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};

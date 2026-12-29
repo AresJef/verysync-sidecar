@@ -9,6 +9,11 @@ address. Readback reports settings; discovery-cache entries and authenticated
 peer connections provide separate runtime evidence. Local discovery can emit
 local-network traffic. Disabling it does not promise to evict an existing peer.
 
+Apply the patch through [network preferences](network.md). Compare the
+reported port and group on both devices. If the peer is missing, check
+`discovery_cache()` for a candidate and `connections()` for its authenticated
+connection. A cached address alone cannot establish peer identity.
+
 The isolated native case uses a unique nondefault UDP port and multicast group,
 separate state and identities, and native-to-native announcements. It does not
 construct or assume a discovery packet schema. Global discovery, relay and NAT

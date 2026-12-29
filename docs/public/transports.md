@@ -1,8 +1,10 @@
+# Transport settings and tracker/NAT observations
 
-## Transport settings and tracker/NAT observations
-
-Tier 1 uses controlled peers. Only the separately authorized manual Tier 2
-[official tracker probe](official-tracker-validation.md) tests live registration.
+To identify the protocol in use, inspect the connected peer’s
+`connection_type` in `network().connections()`. TCP, QUIC and relay each
+have client and server variants. Missing or unknown labels leave the
+protocol unresolved. For live registration, see the separately authorized
+[official tracker probe](official-tracker-validation.md).
 
 VerySync may use a tracker to find peers, a directly reachable address to
 connect to them, or a relay to pass traffic when direct contact fails. Network
@@ -16,17 +18,31 @@ only explicit fields. The write checks the target identity and shares the
 client clone mutation lock. It performs no automatic retry. A failed post-write
 readback leaves `completion()` unconfirmed. Inspect `observation_error`.
 
-```no_run
-# async fn example(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::network::TransportPatch;
-let changed = client.admin().change_preferences(verysync_sidecar::admin::PreferenceChange::Transport(&TransportPatch::default()
-        .tracker(false).udp(false).nat_mapping(false)
-        .relay_client(false).tcp_punching(false)), verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(30)?)).await?;
-assert!(changed.completion().eq(&verysync_sidecar::OperationCompletion::Completed));
-let status = client.network().transport_status().await?;
-# let _ = status;
-# Ok(()) }
+```rust,no_run
+use verysync_sidecar::{
+    admin::PreferenceChange, admin::PreferenceReport, network::TransportPatch, Client,
+    NonZeroTimeout, OperationOptions,
+};
+
+async fn disable_indirect_paths(client: &Client) -> verysync_sidecar::Result<PreferenceReport> {
+    let patch = TransportPatch::default()
+        .tracker(false)
+        .udp(false)
+        .nat_mapping(false)
+        .relay_client(false)
+        .tcp_punching(false);
+    let options = OperationOptions::new(NonZeroTimeout::from_secs(30)?);
+    client
+        .admin()
+        .change_preferences(PreferenceChange::Transport(&patch), options)
+        .await
+}
 ```
+
+This example disables the tracker, UDP, NAT mapping, relay client and
+TCP punching. Check `write`, `original`, the matching field count and the
+separate runtime result. If verification failed, read the configuration
+and live status before making another change.
 
 Enabling these features can emit network traffic. Constructing settings and
 reading snapshots do not enable them. UDP ports are separate from management,

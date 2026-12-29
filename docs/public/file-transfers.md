@@ -1,5 +1,10 @@
 # Explicit file transfers
 
+File transfers work without the `download` feature. That feature prepares
+the engine. To publish a new file only after checking its full SHA-256,
+use `files().download_file_and_verify`. To continue in another process,
+[save a checkpoint](#resume-a-verified-download-across-processes).
+
 Use `files().download_resource()` for one regular file. Supply a range to download
 only the requested bytes. To export a directory or selected entries, use an
 explicit archive method. A regular ZIP is a file and downloads as-is. An empty
@@ -58,19 +63,34 @@ Native paths that the management protocol cannot represent must return
 Local downloads use native paths without that conversion.
 
 ```rust,no_run
-# async fn transfer(client: &verysync_sidecar::Client,
-#     remote: &verysync_sidecar::files::ResourcePath,
-#     output: &verysync_sidecar::LocalAbsolutePath) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::{files::ResourceByteRange, files::ResourceTransferOptions};
-let limits = ResourceTransferOptions::default();
-let receipt = client.files().download_resource(
-    remote, output, Some(ResourceByteRange::new(0, 1023)?), &limits,
-).await?;
-assert_eq!(receipt.bytes, 1024);
-// receipt.sha256 hashes exactly the selected bytes written to this new file.
-# Ok(())
-# }
+use verysync_sidecar::{
+    files::ResourceDownload,
+    files::ResourcePath,
+    files::{ResourceByteRange, ResourceTransferOptions},
+    Client, LocalAbsolutePath,
+};
+
+async fn first_kib(
+    client: &Client,
+    remote: &ResourcePath,
+    output: &LocalAbsolutePath,
+) -> verysync_sidecar::Result<ResourceDownload> {
+    let limits = ResourceTransferOptions::default();
+    client
+        .files()
+        .download_resource(
+            remote,
+            output,
+            Some(ResourceByteRange::new(0, 1023)?),
+            &limits,
+        )
+        .await
+}
 ```
+
+Offsets 0 through 1023 include both endpoints. On success `bytes` is 1024
+and `sha256` covers those bytes. Pass `None` instead of `Some(range)` for
+the complete file.
 
 Ranges require HTTP 206 and the exact requested Content-Range. A server that
 ignores the range, returns another interval, or truncates the body produces an
@@ -88,24 +108,32 @@ making it visible at your destination. Schedule enough time for the reads,
 verification and publication within one operation deadline.
 
 ```rust,no_run
-# async fn checked_download(client: &verysync_sidecar::Client,
-#     remote: &verysync_sidecar::files::ResourcePath,
-#     output: &verysync_sidecar::LocalAbsolutePath) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::files::VerifiedDownloadOptions;
+use verysync_sidecar::{
+    files::ResourcePath, files::VerifiedDownloadOptions, files::VerifiedDownloadReport, ByteLimit,
+    Client, LocalAbsolutePath, NonZeroTimeout,
+};
 
-let options = VerifiedDownloadOptions::new(
-    verysync_sidecar::ByteLimit::new(64 * 1024 * 1024)?,
-    verysync_sidecar::NonZeroTimeout::from_secs(60)?,
-).resume_once();
-let report = client.files().download_file_and_verify(remote, output, options).await?;
-if let Some(file) = &report.completed {
-    println!("Saved and verified {} bytes.", file.bytes);
-} else {
-    eprintln!("{report}");
+async fn checked_download(
+    client: &Client,
+    remote: &ResourcePath,
+    output: &LocalAbsolutePath,
+) -> verysync_sidecar::Result<VerifiedDownloadReport> {
+    let options = VerifiedDownloadOptions::new(
+        ByteLimit::new(64 * 1024 * 1024)?,
+        NonZeroTimeout::from_secs(60)?,
+    )
+    .resume_once();
+    client
+        .files()
+        .download_file_and_verify(remote, output, options)
+        .await
 }
-# Ok(())
-# }
 ```
+
+Invalid paths or operation setup can fail directly. In `Ok(report)`, check
+`completed` for publication, `error` for failure and `initial_error` for a
+previous interruption. Inspect `cleanup_error` even after success. A retained
+staging path alone cannot establish a verified output.
 
 Choose a new absolute destination in an existing directory you control. The
 local filesystem needs to support hard links so the SDK can publish without
@@ -163,31 +191,45 @@ destination alongside the receipt. A later process can reconnect and use the
 same receipt after any number of interrupted attempts.
 
 ```rust,no_run
-# async fn transfer(client: &verysync_sidecar::Client,
-#     remote: &verysync_sidecar::files::ResourcePath, output: &verysync_sidecar::LocalAbsolutePath,
-#     save_privately: impl FnOnce(&[u8; 49]) -> std::io::Result<()>,
-#     load_privately: impl FnOnce() -> std::io::Result<Vec<u8>>)
-#     -> Result<(), Box<dyn std::error::Error>> {
-use verysync_sidecar::{DownloadCheckpoint, OperationOptions};
+use verysync_sidecar::{
+    files::ResourcePath,
+    files::{ResumableDownloadOptions, VerifiedDownloadReport},
+    managed::DownloadCheckpoint,
+    ByteLimit, Client, LocalAbsolutePath, NonZeroTimeout, OperationOptions,
+};
 
-let timeout = verysync_sidecar::NonZeroTimeout::from_secs(900)?;
-let receipt = client.files().prepare_resumable_download(
-    remote, output, verysync_sidecar::files::ResumableDownloadOptions::new(
-        verysync_sidecar::ByteLimit::new(8_u64 << 30)?, timeout,
-    ),
-).await?;
-save_privately(receipt.as_bytes())?;
-
-// A later process can start here with the same resource and destination.
-let saved = DownloadCheckpoint::from_bytes(&load_privately()?)?;
-let report = client.files()
-    .download_from_checkpoint(remote, output, &saved, OperationOptions::new(timeout)).await?;
-if let Some(error) = report.cleanup_error {
-    eprintln!("Check private staging after publication. {error}");
+async fn prepare(
+    client: &Client,
+    remote: &ResourcePath,
+    output: &LocalAbsolutePath,
+) -> verysync_sidecar::Result<DownloadCheckpoint> {
+    let options = ResumableDownloadOptions::new(
+        ByteLimit::new(8_u64 << 30)?,
+        NonZeroTimeout::from_secs(900)?,
+    );
+    client
+        .files()
+        .prepare_resumable_download(remote, output, options)
+        .await
 }
-# Ok(())
-# }
+async fn resume(
+    client: &Client,
+    remote: &ResourcePath,
+    output: &LocalAbsolutePath,
+    saved: &[u8],
+) -> verysync_sidecar::Result<VerifiedDownloadReport> {
+    let checkpoint = DownloadCheckpoint::from_bytes(saved)?;
+    let options = OperationOptions::new(NonZeroTimeout::from_secs(900)?);
+    client
+        .files()
+        .download_from_checkpoint(remote, output, &checkpoint, options)
+        .await
+}
 ```
+
+Persist the bytes from `prepare` using the checkpoint’s `as_bytes()`.
+Pass the original bytes to `resume` after reconnecting. Unlike the single-call
+workflow, an unsuccessful resume can return a direct error. Keep the receipt.
 
 Each attempt checks the local prefix and compares the source's total length
 and full SHA-256 with the sealed version. A change to `modified` alone is
@@ -224,7 +266,7 @@ and the report still records the completed download.
 
 Success normally removes private staging. After confirming publication or
 choosing to abandon the transfer, await cleanup directly with
-`verysync_sidecar::discard_download_checkpoint(output.clone(), &saved).await`.
+`verysync_sidecar::discard_download_checkpoint(output.clone(), &checkpoint).await`.
 The SDK runs blocking work internally. Inspect the `DownloadStagingReclaim`
 result. `Reclaimed` confirms removal and `Missing` means no staging remains.
 For `Preserved(state)`, review the state and keep the receipt. Keep it on
@@ -237,7 +279,9 @@ v2 checkpoint.
 
 `files().upload_file_and_verify` hashes the complete local file before making one
 upload request, then reads the destination's size and SHA-256. Choose
-the overwrite policy explicitly. A matching destination with `Replace`
+the overwrite policy explicitly. Check `outcome`, `write`, `original` and
+`observation_error` in `Ok(report)`. With `RejectExisting`, an existing
+target fails preflight inside the report. A matching destination with `Replace`
 needs no new upload. If the original reply is lost, the report can still
 describe the current destination. Keep the source unchanged until the call
 returns and inspect a differing destination before sending another upload.
@@ -290,18 +334,28 @@ dropped. A successful receipt gives the actual flushed byte count and SHA-256;
 it does not establish that another writer left the remote file unchanged.
 
 ```rust,no_run
-# async fn upload(client: &verysync_sidecar::Client,
-#     remote: &verysync_sidecar::files::ResourcePath,
-#     input: &verysync_sidecar::LocalAbsolutePath) -> verysync_sidecar::Result<()> {
-use verysync_sidecar::{files::ResourceTransferOptions, files::ResourceUploadConflict};
-let observed = client.files().upload_resource(
-    remote, input, ResourceUploadConflict::RejectExisting,
-    &ResourceTransferOptions::default(),
-).await?;
-// The complete local input digest matched the remote target after upload.
-# let _ = observed;
-# Ok(())
-# }
+use verysync_sidecar::{
+    files::ResourcePath,
+    files::ResourceUpload,
+    files::{ResourceTransferOptions, ResourceUploadConflict},
+    Client, LocalAbsolutePath,
+};
+
+async fn upload(
+    client: &Client,
+    remote: &ResourcePath,
+    input: &LocalAbsolutePath,
+) -> verysync_sidecar::Result<ResourceUpload> {
+    client
+        .files()
+        .upload_resource(
+            remote,
+            input,
+            ResourceUploadConflict::RejectExisting,
+            &ResourceTransferOptions::default(),
+        )
+        .await
+}
 ```
 
 Uploads take a source `&LocalAbsolutePath` pointing to a regular file. They

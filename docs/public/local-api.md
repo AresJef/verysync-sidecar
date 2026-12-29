@@ -1,5 +1,10 @@
 # Native Local-API
 
+`LocalApiClient` connects to an explicitly selected, already enabled native
+Local-API endpoint. It is separate from the GUI API-key `Client` and from
+`ManagedInstance` process ownership. Connecting never changes configuration,
+activates a trial, acquires a license, downloads a program or discovers a port.
+
 A read of a full configuration must return the folder that was requested.
 If a write first checks folder A and receives folder B, the request to change
 A stops before the write. If a request for A was already sent and the reply to
@@ -7,20 +12,19 @@ the verification read belongs to B, the error reports an unknown outcome.
 Read A on the selected instance before deciding whether to try again. A
 license refusal is a separate typed result.
 
-`LocalApiClient` connects to an explicitly selected, already enabled native
-Local-API endpoint. It is separate from the GUI API-key `Client` and from
-`ManagedInstance` process ownership. Connecting never changes configuration,
-activates a trial, acquires a license, downloads a program or discovers a port.
-
 ```rust,no_run
-use verysync_sidecar::{local_api::LocalApiClient, local_api::LocalApiConnectOptions, ManagementEndpoint};
-# async fn example() -> Result<(), Box<dyn std::error::Error>> {
-let endpoint = ManagementEndpoint::http("http://127.0.0.1:12345/")?;
-let local = LocalApiClient::connect(LocalApiConnectOptions::new(endpoint)?).await?;
-let status = local.system_status().await?;
-println!("{}", status.device_id.as_str());
-# Ok(())
-# }
+use verysync_sidecar::{
+    local_api::{LocalApiClient, LocalApiConnectOptions},
+    DeviceId, ManagementEndpoint,
+};
+
+async fn connect(
+    endpoint: ManagementEndpoint,
+    expected: DeviceId,
+) -> verysync_sidecar::Result<LocalApiClient> {
+    let options = LocalApiConnectOptions::new(endpoint)?.expected_device_id(expected);
+    LocalApiClient::connect(options).await
+}
 ```
 
 Use the address of a dedicated instance. No default endpoint is assumed. Supply
@@ -176,8 +180,12 @@ It does not sweep other folders, retry removal or automatically request a scan.
 Local-API event buffer and the existing bounded event-stream behavior: consumed
 cursors, backpressure, explicit gaps, finite read recovery and explicit close.
 `EventSource::LocalIndex` binds each cursor to this source and its canonical
-filter; GUI, disk and other filter cursors are rejected before a request. Initial
-failure starts no background worker and is not retried. Native per-filter buffers
+filter; GUI, disk and other filter cursors are rejected before a request. Pass
+`None` to start at the current head or `Some(cursor)` to resume the same
+source and filter. Dropping a pending `next()` when your own wait expires
+allows another wait. A timeout delivered as `Some(Err(error))` ends the
+stream. Refresh state and resubscribe from the last processed cursor.
+An initial failure starts no background worker and is not retried. Native per-filter buffers
 are finite; a native limit can select the latest tail, so the stream does not
 promise durable history or gap-free replay. Local free-instance default and
 filtered subscription attempts both returned native license code3001. Licensed

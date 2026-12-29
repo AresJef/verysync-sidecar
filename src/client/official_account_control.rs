@@ -306,6 +306,8 @@ impl crate::admin::AdminClient<'_> {
 
     /// Sign in once and check the resulting account on the selected device.
     ///
+    /// With `None`, an existing login blocks submission. After dispatch, a logged-in
+    /// state without an acknowledgement leaves the intended account unconfirmed.
     /// Supply a known positive native UID to verify the intended account even
     /// if the reply is lost. A matching existing UID needs no new login.
     /// Checking the SDK's local account report does not contact the provider or
@@ -313,10 +315,10 @@ impl crate::admin::AdminClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` for invalid operation setup. Check `Ok(report)` for `NotSubmitted`,
-    /// `Rejected`, `Unconfirmed` or `CurrentDiffers` before treating the change as verified.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// Invalid input or request setup can fail directly. In `Ok(report)`, inspect
+    /// `original` for preflight or submission errors and `observation_error` for
+    /// failed verification. Preserve `MutationOutcomeUnknown` after dispatch.
+    /// Inspect the observed state before considering another write.
     pub async fn login_official_account_and_verify(
         self,
         credentials: &OfficialAccountCredentials,
@@ -339,15 +341,16 @@ impl crate::admin::AdminClient<'_> {
     }
 
     /// Sign out once, then check the selected device's current account state.
+    /// With `None`, any current account can be signed out.
     /// An already signed-out device needs no new request. When an expected UID
     /// is supplied, the SDK refuses to sign out a different account.
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` for invalid operation setup. Check `Ok(report)` for `NotSubmitted`,
-    /// `Rejected`, `Unconfirmed` or `CurrentDiffers` before treating the change as verified.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// Invalid input or request setup can fail directly. In `Ok(report)`, inspect
+    /// `original` for preflight or submission errors and `observation_error` for
+    /// failed verification. Preserve `MutationOutcomeUnknown` after dispatch.
+    /// Inspect the observed state before considering another write.
     pub async fn logout_official_account_and_verify(
         self,
         expected_uid: Option<i64>,

@@ -3,6 +3,7 @@ use crate::{GuiPreferences, Result};
 
 impl crate::admin::AdminClient<'_> {
     /// Read actual preferences, without exposing GUI credentials through this DTO.
+    /// Use `gui_authentication` to check the sign-in mode separately.
     ///
     /// # Errors
     ///

@@ -1,3 +1,5 @@
+//! Check both peers and compare the synthetic payload against the private plan.
+//! Report transfer evidence separately from the observed connection type.
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;

@@ -5,7 +5,7 @@ use crate::{
 };
 
 impl ConnectOptions {
-    /// Connect through an explicitly supplied official remote-management gateway.
+    /// Build connection options for an official remote-management gateway.
     /// Append the exact target device ID beneath its HTTP(S) base path and require
     /// that identity during the normal authenticated handshake. Supply the target
     /// instance's API key. This does not start a gateway, grant permission, probe
@@ -54,6 +54,7 @@ impl crate::network::NetworkClient<'_> {
     /// checks the local identity first. It does not resume devices, open a GUI
     /// session, select a gateway or alter authorization. Negative native results
     /// are returned as data. No probe is retried or HTTP redirect followed.
+    /// An unavailable tunnel is an `Ok` observation. Inspect the native error before connecting.
     ///
     /// # Errors
     ///

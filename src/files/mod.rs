@@ -1,4 +1,19 @@
-//! Logical remote file-manager volumes and bounded resource metadata.
+//! Read, transfer or change files on a selected volume.
+//!
+//! Start with [Client::files](crate::Client::files). Choose a [ResourceVolumeId]
+//! from [FilesClient::resource_volumes] and build a [ResourcePath] using the
+//! target system’s syntax. A synchronization folder ID selects version history
+//! instead. Keep local destinations in the controller’s native path format.
+//!
+//! Use [FilesClient::download_file_and_verify] to publish a new file after
+//! checking its digest. File transfers work without the `download` feature.
+//! Before a destructive request, review collision policy and save needed data.
+//! After an uncertain write, inspect both locations before acting again.
+//!
+//! See [file resources](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/file-resources.md),
+//! [file transfers](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/file-transfers.md),
+//! [file mutations](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/file-mutations.md),
+//! [file history](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/file-history.md).
 pub(crate) mod directory_creation;
 pub(crate) mod file_history;
 pub(crate) mod file_mutations;
@@ -406,7 +421,11 @@ pub use crate::managed::{discard_download_checkpoint, DownloadCheckpoint};
 
 crate::internal::redact::private_debug!(FilesClient<'_>);
 
-/// Borrowed files operations sharing the connection and mutation lock.
+/// Borrow this handle from [Client::files](crate::Client::files).
+///
+/// Copies share the parent connection and its write lock with other handles
+/// and client clones. Coordinate separately with independent connections and
+/// external writers. Dropping the handle leaves the engine running.
 #[derive(Clone, Copy)]
 pub struct FilesClient<'a>(pub(crate) &'a crate::Client);
 

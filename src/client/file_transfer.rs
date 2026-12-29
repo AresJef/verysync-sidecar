@@ -267,6 +267,7 @@ impl crate::files::FilesClient<'_> {
     /// on the streaming request itself. Use the explicit archive methods for
     /// directories or selections.
     /// An accepted write settles before cancellation cleanup.
+    /// Pass `None` for the entire file or `Some(range)` for inclusive zero-based offsets.
     ///
     /// # Errors
     ///
@@ -608,10 +609,11 @@ impl crate::files::FilesClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` for invalid operation setup. Check `Ok(report)` for `NotSubmitted`,
-    /// `Rejected`, `Unconfirmed` or `CurrentDiffers` before treating the change as verified.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// Invalid input or request setup can fail directly. In `Ok(report)`, inspect
+    /// `original` for preflight or submission errors and `observation_error` for
+    /// failed verification. Preserve `MutationOutcomeUnknown` after dispatch.
+    /// With `RejectExisting`, an existing file fails preflight inside the report.
+    /// With `Replace`, matching bytes can skip the upload. Check `outcome` and `write`.
     pub async fn upload_file_and_verify(
         self,
         path: &ResourcePath,

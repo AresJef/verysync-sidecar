@@ -52,11 +52,12 @@ impl Client {
 impl crate::admin::AdminClient<'_> {
     /// Read native CPU packages/cores without changing scheduling or measuring performance.
     /// Native null records and private unknown fields are retained.
+    /// A null processor list yields `None`. An empty array yields `Some` with no packages.
     ///
     /// # Errors
     ///
     /// Returns `Transport` or `Timeout` if the request fails, `Http` for an unsuccessful HTTP
-    /// response or `InvalidResponse` if the reply cannot be decoded.
+    /// response, `Api` for a native error or `InvalidResponse` for a missing required field.
     pub async fn native_cpu_hardware(self) -> Result<NativeCpuHardware> {
         crate::error::at_entry!("AdminClient::native_cpu_hardware", async move {
             self.0
@@ -76,7 +77,7 @@ impl crate::admin::AdminClient<'_> {
     /// # Errors
     ///
     /// Returns `Transport` or `Timeout` if the request fails, `Http` for an unsuccessful HTTP
-    /// response or `InvalidResponse` if the reply cannot be decoded.
+    /// response, `Api` for a native error or `InvalidResponse` for a missing required field.
     pub async fn native_memory_hardware(self) -> Result<NativeMemoryHardware> {
         crate::error::at_entry!("AdminClient::native_memory_hardware", async move {
             self.0
@@ -101,7 +102,7 @@ impl crate::admin::AdminClient<'_> {
     /// # Errors
     ///
     /// Returns `Transport` or `Timeout` if the request fails, `Http` for an unsuccessful HTTP
-    /// response or `InvalidResponse` if the reply cannot be decoded.
+    /// response, `Api` for a native error or `InvalidResponse` for a missing required field.
     pub async fn native_block_hardware(self) -> Result<NativeBlockHardware> {
         crate::error::at_entry!("AdminClient::native_block_hardware", async move {
             let mut result: NativeBlockHardware = self
@@ -129,7 +130,7 @@ impl crate::admin::AdminClient<'_> {
     /// # Errors
     ///
     /// Returns `Transport` or `Timeout` if the request fails, `Http` for an unsuccessful HTTP
-    /// response or `InvalidResponse` if the reply cannot be decoded.
+    /// response, `Api` for a native error or `InvalidResponse` for a missing required field.
     pub async fn native_network_hardware(self) -> Result<NativeNetworkHardware> {
         crate::error::at_entry!("AdminClient::native_network_hardware", async move {
             self.0

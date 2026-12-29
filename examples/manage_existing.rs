@@ -1,4 +1,6 @@
-//! Run a complete configuration workflow against one explicitly chosen instance.
+//! Register a new folder, change its label, resume it, pause it and remove the registration.
+//! Supply the expected device ID and a disposable local directory. After a failure,
+//! check the current registration before deciding whether another write is safe.
 
 use std::path::PathBuf;
 use verysync_sidecar::{

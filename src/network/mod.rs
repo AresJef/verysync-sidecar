@@ -1,4 +1,19 @@
-//! Network configuration and live observations have separate result types.
+//! Check how a device finds peers and connects to them.
+//!
+//! Start with [Client::network](crate::Client::network). Read the stored
+//! settings, then inspect [NetworkClient::listener_status] for bound addresses
+//! and [NetworkClient::connections] for the actual peer and transport.
+//! Discovery records alone cannot confirm a connection or file delivery.
+//!
+//! Submit network and transport patches through
+//! [change_preferences](crate::admin::AdminClient::change_preferences).
+//! Relay and tunnel probes can generate traffic. Check the reported result
+//! before attempting a separate authenticated connection.
+//!
+//! See [network](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/network.md),
+//! [transports](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/transports.md),
+//! [relay](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/relay.md),
+//! [remote management](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/remote-management.md).
 pub(crate) mod relay;
 pub(crate) mod remote_management;
 pub use crate::remote_management::DeviceTunnelProbe;
@@ -259,14 +274,14 @@ pub struct PeerConnection {
     pub paused: Option<bool>,
     /// Reported connection address; does not grant access or verify a peer itself.
     pub address: Option<String>,
-    /// Reported transport kind.
+    /// Transport observed for this peer. A missing or null value leaves the route unknown.
     #[serde(rename = "type")]
     pub connection_type: Option<PeerConnectionType>,
     /// Cumulative incoming bytes, when reported.
     pub in_bytes_total: Option<u64>,
     /// Cumulative outgoing bytes, when reported.
     pub out_bytes_total: Option<u64>,
-    /// Upstream local-network classification, when reported.
+    /// Local-network classification. Missing or null differs from `Some(false)`.
     pub is_local: Option<bool>,
     /// Upstream connection timestamp, without timezone conversion.
     pub started_at: Option<String>,
@@ -381,7 +396,11 @@ pub use crate::transports::TransportStatus;
 
 crate::internal::redact::private_debug!(NetworkClient<'_>);
 
-/// Borrowed network operations sharing the connection and mutation lock.
+/// Borrow this handle from [Client::network](crate::Client::network).
+///
+/// Copies share the parent connection and its write lock with other handles
+/// and client clones. Coordinate separately with independent connections and
+/// external writers. Dropping the handle leaves the engine running.
 #[derive(Clone, Copy)]
 pub struct NetworkClient<'a>(pub(crate) &'a crate::Client);
 
@@ -401,7 +420,7 @@ impl NetworkPatch {
     pub fn is_empty(&self) -> bool {
         self.selected_field_count() == 0
     }
-    /// Explicitly clear the selected setting.
+    /// Select an empty list for listen addresses. Omitting this field leaves it unchanged.
     pub fn clear_listen_addresses(self) -> Self {
         self.listen_addresses(Vec::new())
     }

@@ -1,5 +1,10 @@
 # Management credentials and explicit recovery
 
+Use an API key for management calls and a [GUI session](#native-gui-password-sessions)
+for local or LDAP password login. To move the listener, follow the
+[listener recovery guide](gui-listener.md). Keep the current and proposed
+credentials private until you verify access to the expected device.
+
 ## Native GUI preferences
 
 `admin().gui_preferences()` reads stored theme, metrics authorization, debugging, native
@@ -16,15 +21,23 @@ change credentials/authentication mode. The owned-instance method adopts the
 returned connection for later lifecycle operations. Other GUI sessions can be
 affected by a native handler reload; inspect them separately.
 
-```no_run
-use verysync_sidecar::{admin::GuiPreferencesPatch, ManagedInstance};
+```rust,no_run
+use verysync_sidecar::{
+    admin::GuiPreferencesPatch, admin::PreferenceChange, admin::PreferenceReport, ManagedInstance,
+    NonZeroTimeout, OperationOptions,
+};
 
-async fn protect_metrics(core: &mut ManagedInstance) -> verysync_sidecar::Result<()> {
-    let update = core.change_preferences(verysync_sidecar::admin::PreferenceChange::Gui(&GuiPreferencesPatch::default().metrics_without_auth(false)), verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(10)?)).await?;
-    println!("Metrics preference readback: {:?}", update.completion());
-    Ok(())
+async fn protect_metrics(core: &mut ManagedInstance) -> verysync_sidecar::Result<PreferenceReport> {
+    let patch = GuiPreferencesPatch::default().metrics_without_auth(false);
+    let options = OperationOptions::new(NonZeroTimeout::from_secs(30)?);
+    core.change_preferences(PreferenceChange::Gui(&patch), options)
+        .await
 }
 ```
+
+Check `write`, `original`, `matching_fields` and `observation_error` on the
+report. Verify unauthenticated metrics access separately. If the GUI reload
+interrupted readback, reconnect and inspect the policy before another change.
 
 These settings can alter access control and browser-facing policy. Selecting an
 insecure native preference is explicit, and changing a stored theme does not
@@ -45,18 +58,18 @@ VerySync account session. Reporting an LDAP selector does not verify LDAP login.
 `ApiKey::generate()` explicitly uses the operating system random source to create
 32 random bytes encoded as ASCII. It sends no request and changes no credential.
 
-```no_run
-use verysync_sidecar::{admin::ReplacementApiKey, ManagedInstance};
+```rust,no_run
+use verysync_sidecar::{
+    admin::{ApiKeyRotation, ReplacementApiKey},
+    ManagedInstance, NonZeroTimeout,
+};
 
-async fn rotate_owned_key(core: &mut ManagedInstance, secret: &str) -> verysync_sidecar::Result<()> {
-    let proposed = ReplacementApiKey::parse(secret)?;
-    // Retain the proposed key until the outcome is reconciled, including when
-    // the rotation future is cancelled by the caller.
-    let rotation = core.rotate_api_key(proposed.clone(), verysync_sidecar::NonZeroTimeout::from_secs(10)?).await?;
-    if rotation.requested_key_matches && rotation.previous_key_rejected {
-        // The owner has adopted the freshly authenticated management connection.
-    }
-    Ok(())
+async fn rotate_owned_key(
+    core: &mut ManagedInstance,
+    proposed: &ReplacementApiKey,
+) -> verysync_sidecar::Result<ApiKeyRotation> {
+    core.rotate_api_key(proposed.clone(), NonZeroTimeout::from_secs(10)?)
+        .await
 }
 ```
 
@@ -115,20 +128,16 @@ session cookie. An expected identity also checks the seven-character CSRF suffix
 before password submission. Forum-account login is not selected. Cookies remain
 in memory and the returned session does not retain the supplied password.
 
-```no_run
-use verysync_sidecar::{admin::GuiCredentials, admin::GuiLoginOptions, admin::GuiSession, ManagedInstance};
+```rust,no_run
+use verysync_sidecar::admin::{GuiLogoutReceipt, GuiSession};
 
-async fn use_gui_session(core: &mut ManagedInstance) -> verysync_sidecar::Result<()> {
-    let credentials = GuiCredentials::new("explicit-gui-user", "caller-supplied-password")?;
-    core.set_local_gui_credentials(&credentials, verysync_sidecar::NonZeroTimeout::from_secs(10)?).await?;
-    let session = GuiSession::login(GuiLoginOptions::new(core.client().endpoint().clone(), credentials)
-            .expected_device_id(core.client().instance().device_id.clone())).await.map_err(verysync_sidecar::Error::from)?;
-    let status = session.system_status().await?;
-    let logout = session.logout().await?;
-    // Inspect logout.session_rejected: the same old cookie was probed afterward.
-    Ok(())
+async fn sign_out(session: &GuiSession) -> verysync_sidecar::Result<GuiLogoutReceipt> {
+    session.logout().await
 }
 ```
+
+Inspect `session_rejected` to see whether the old cookie was refused.
+A logout reply alone cannot establish that every session ended.
 
 Each of the four login responses has the selected request deadline and body
 limit. Login and logout writes are never retried. Cookie headers are bounded,
@@ -150,13 +159,11 @@ version or identity check failed, verify the selected program or device before
 trying again. A failed call returns no session handle and sends no automatic
 sign-in retry or sign-out.
 
-```no_run
-use verysync_sidecar::{admin::GuiLoginError, admin::GuiLoginOptions, admin::GuiSession};
+```rust,no_run
+use verysync_sidecar::admin::{GuiLoginError, GuiLoginOptions, GuiSession};
 
 async fn login(options: GuiLoginOptions) -> Result<GuiSession, GuiLoginError> {
-    GuiSession::login(options).await.inspect_err(|error| {
-        eprintln!("{error}");
-    })
+    GuiSession::login(options).await
 }
 ```
 
@@ -205,23 +212,33 @@ select LDAP again, or explicitly restart the owned program. The library does not
 toggle authentication modes or restart the program implicitly. A same-mode PATCH
 is not evidence of a reload. Account for concurrent GUI users before changing mode.
 
-```no_run
-use verysync_sidecar::{admin::GuiAuthMode, admin::LdapPatch, admin::LdapTransport, ManagedInstance};
+```rust,no_run
+use verysync_sidecar::{
+    admin::PreferenceChange,
+    admin::PreferenceReport,
+    admin::{HostPort, LdapPatch, LdapTransport},
+    Client, NonZeroTimeout, OperationOptions,
+};
 
-async fn configure_private_ldap(core: &mut ManagedInstance) -> verysync_sidecar::Result<()> {
-    let update = core.client().admin().change_preferences(verysync_sidecar::admin::PreferenceChange::Ldap(&LdapPatch::default()
-            .address(verysync_sidecar::admin::HostPort::parse("127.0.0.1:389")?)
-            .bind_dn("uid=%s,dc=example,dc=test")
-            .transport(LdapTransport::Plain)
-            .insecure_skip_verify(false)
-            .search_base_dn("")
-            .search_filter("")), verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(30)?)).await?;
-    if update.completion().eq(&verysync_sidecar::OperationCompletion::Completed) {
-        core.set_gui_auth_mode(&GuiAuthMode::Ldap, verysync_sidecar::NonZeroTimeout::from_secs(10)?).await?;
-    }
-    Ok(())
+async fn configure_private_ldap(client: &Client) -> verysync_sidecar::Result<PreferenceReport> {
+    let patch = LdapPatch::default()
+        .address(HostPort::parse("127.0.0.1:389")?)
+        .bind_dn("uid=%s,dc=example,dc=test")
+        .transport(LdapTransport::Plain)
+        .insecure_skip_verify(false)
+        .clear_search_base_dn()
+        .clear_search_filter();
+    let options = OperationOptions::new(NonZeroTimeout::from_secs(30)?);
+    client
+        .admin()
+        .change_preferences(PreferenceChange::Ldap(&patch), options)
+        .await
 }
 ```
+
+Use this plain transport only with a private loopback test directory and
+synthetic credentials. The patch clears both search fields. Check the report
+and read back the directory settings before selecting LDAP as the GUI mode.
 
 The native plain direct-bind case has observed real LDAPv3 result 0 for correct
 credentials, result 49 for incorrect passwords and unknown users, and matching GUI

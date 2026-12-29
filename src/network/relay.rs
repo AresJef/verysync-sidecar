@@ -3,7 +3,8 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
 
-/// Current relay server configuration. Debug omits addresses and the token.
+/// Read server settings here. Check live listeners and client connections separately.
+/// Debug omits addresses and the token.
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RelayServerConfig {
@@ -339,15 +340,15 @@ impl RelayServerPatch {
     pub fn is_empty(&self) -> bool {
         self.selected_field_count() == 0
     }
-    /// Explicitly clear the selected setting.
+    /// Select an empty string for pool addresses. Omitting this field leaves it unchanged.
     pub fn clear_pool_addresses(self) -> Self {
         self.pool_addresses("")
     }
-    /// Explicitly clear the selected setting.
+    /// Select an empty string for token. Omitting this field leaves it unchanged.
     pub fn clear_token(self) -> Self {
         self.token("")
     }
-    /// Explicitly clear the selected setting.
+    /// Select an empty string for provided by. Omitting this field leaves it unchanged.
     pub fn clear_provided_by(self) -> Self {
         self.provided_by("")
     }

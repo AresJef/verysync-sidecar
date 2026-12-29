@@ -1,4 +1,17 @@
-//! Explicit native Local-API connections; GUI API-key authentication is separate.
+//! Connect to an already enabled Local-API endpoint.
+//!
+//! Build [LocalApiConnectOptions] for the selected HTTP or HTTPS address.
+//! Supply the device ID you expect and call [LocalApiClient::connect].
+//! For GUI API-key access, use [crate::Client] instead. Neither connection
+//! owns the process. A successful handshake grants no additional rights.
+//!
+//! Read [LocalApiClient::folders] for a summary or use
+//! [LocalApiClient::folder_configuration] for the licensed full document.
+//! Keep license refusals separate from missing data. If a write loses its
+//! reply, read the same folder on the same device before considering a change.
+//!
+//! See [local api](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/local-api.md),
+//! [events](https://github.com/AresJef/verysync-sidecar/blob/v0.3.0/docs/public/events.md).
 use super::{Connection, RequestAuthorization};
 use crate::{
     DeviceId, EngineVersion, Error, InstanceInfo, ManagementEndpoint, ManagementTransport,
@@ -99,7 +112,10 @@ impl LocalApiConnectOptions {
 
 /// Native Local-API connection, separate from GUI-key management and ownership.
 ///
-/// It performs no activation, download, startup, discovery or license change.
+/// Clones share this connection and its write lock. A separate GUI client
+/// has its own lock. Requests carry no GUI API key, and the engine can refuse
+/// individual licensed routes even after a successful connection.
+/// The client performs no activation, download, startup, discovery or license change.
 /// Native enable, loopback and commercial conditions remain distinct. A reported
 /// identity is compared out of band only when the caller supplies an expected ID.
 #[derive(Clone)]

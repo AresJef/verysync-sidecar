@@ -2,7 +2,7 @@
 use crate::{Error, GuiAuthenticationConfig, PathStyle, Result, TargetPath};
 use std::{collections::BTreeMap, fmt};
 
-/// A native bind authority or target Unix socket path. Debug omits its value.
+/// Choose where the engine listens. Supply a native bind authority or target Unix socket path. Debug omits its value.
 #[derive(Clone, Eq, PartialEq)]
 pub struct GuiListenAddress(Address);
 #[derive(Clone, Eq, PartialEq)]
@@ -388,7 +388,7 @@ impl GuiListenerPatch {
     pub fn is_empty(&self) -> bool {
         self.selected_field_count() == 0
     }
-    /// Explicitly clear the selected setting.
+    /// Select the native default for Unix socket permissions. Omitting this field leaves it unchanged.
     pub fn clear_unix_socket_permissions(self) -> Self {
         self.unix_socket_permissions(GuiSocketPermissions::NativeDefault)
     }

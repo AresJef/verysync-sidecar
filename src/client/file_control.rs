@@ -97,6 +97,7 @@ impl crate::files::FilesClient<'_> {
     /// The response must be nonempty image content within the configured byte
     /// limit. It can populate the engine's own cache; the SDK opens no local
     /// image and makes no promise about a fixed thumbnail size or encoding.
+    /// Treat the returned image as private input from the selected volume.
     ///
     /// # Errors
     ///

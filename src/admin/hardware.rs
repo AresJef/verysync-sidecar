@@ -1,14 +1,14 @@
 //! Private target hardware observations from the selected native program.
 use serde::Deserialize;
 use std::{collections::BTreeMap, fmt};
-/// Native physical CPU inventory, without a performance interpretation.
+/// Inspect CPU packages on the target. A null list differs from an empty list.
 #[derive(Clone, Deserialize)]
 pub struct NativeCpuHardware {
     /// Native physical core count.
     pub total_cores: u32,
     /// Native hardware thread count.
     pub total_threads: u32,
-    /// Native packages; null entries remain unknown.
+    /// A null list yields `None`. Null entries remain unknown within a reported list.
     pub processors: Option<Vec<Option<NativeCpuPackage>>>,
     /// Other private native fields, retained without interpretation.
     #[serde(flatten)]

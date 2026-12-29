@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
 
-/// Actual native diagnostic settings. The fixed program normalizes its legacy
-/// usage fields to fixed values; reading them does not establish report transmission.
+/// Read the stored crash reporting policy. The engine normalizes legacy usage
+/// fields to fixed values. Check actual transmission separately.
 #[derive(Clone, Deserialize)]
 pub struct DiagnosticsOptions {
     /// Reported legacy accepted schema version, not an SDK consent record.

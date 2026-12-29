@@ -432,10 +432,10 @@ impl crate::files::FilesClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
-    /// original result and subsequent evidence.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// Invalid input or request setup can fail directly. In `Ok(report)`, inspect
+    /// `original` for preflight or submission errors and `observation_error` for
+    /// failed verification. Preserve `MutationOutcomeUnknown` after dispatch.
+    /// Inspect each path for partial restoration before choosing a new restore.
     pub async fn restore_versions_and_verify(
         self,
         folder: &FolderId,
@@ -806,10 +806,10 @@ impl crate::files::FilesClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
-    /// original result and subsequent evidence.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// Invalid input or request setup can fail directly. In `Ok(report)`, inspect
+    /// `original` for preflight or submission errors and `observation_error` for
+    /// failed verification. Preserve `MutationOutcomeUnknown` after dispatch.
+    /// Read the remaining history before considering another reset.
     pub async fn reset_audit_history_and_verify(
         self,
         options: OperationOptions,
@@ -940,13 +940,14 @@ impl crate::files::FilesClient<'_> {
     /// is required. An inventory, when available, is a separate snapshot.
     /// Native retention or external commands can affect future archives. Keep
     /// any earlier archives you need before switching location or policy.
+    /// Supply `Some` for each setting to change. One `None` preserves that setting. Two are invalid.
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
-    /// original result and subsequent evidence.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// Invalid input or request setup can fail directly. In `Ok(report)`, inspect
+    /// `original` for preflight or submission errors and `observation_error` for
+    /// failed verification. Preserve `MutationOutcomeUnknown` after dispatch.
+    /// Check current policy and archive location separately from inventory.
     pub async fn change_versioning_and_verify(
         self,
         target: VersioningTarget<'_>,
@@ -1221,13 +1222,13 @@ impl crate::files::FilesClient<'_> {
     /// it does not migrate them or change an external versioner's command.
     ///
     /// ```rust,no_run
-    /// # async fn select(client: &verysync_sidecar::Client, folder: &verysync_sidecar::FolderId) -> verysync_sidecar::Result<()> {
-    /// use verysync_sidecar::files::VersionArchiveLocation;
-    /// let update = client.files().set_version_archive_location(
-    ///     folder, &VersionArchiveLocation::FolderDefault,
-    /// ).await?;
-    /// assert!(update.requested_fields_match);
-    /// # Ok(()) }
+    /// use verysync_sidecar::{Client, FolderId, files::{FolderVersioningUpdate, VersionArchiveLocation}};
+    ///
+    /// async fn select(client: &Client, folder: &FolderId) -> verysync_sidecar::Result<FolderVersioningUpdate> {
+    ///     client.files().set_version_archive_location(
+    ///         folder, &VersionArchiveLocation::FolderDefault,
+    ///     ).await
+    /// }
     /// ```
     ///
     /// # Errors

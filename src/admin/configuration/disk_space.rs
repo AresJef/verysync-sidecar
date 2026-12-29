@@ -123,7 +123,7 @@ impl super::FolderDefaultsPatch {
     pub fn is_empty(&self) -> bool {
         self.selected_field_count() == 0
     }
-    /// Explicitly clear the selected setting.
+    /// Select an empty string for label. Omitting this field leaves it unchanged.
     pub fn clear_label(self) -> Self {
         self.label("")
     }

@@ -29,22 +29,31 @@ ordinary Debug omits their values. A false result is an actual negative
 observation, not an HTTP error or a completed remote session. Human-readable
 errors are not used to infer an account's commercial entitlement.
 
-```no_run
-use verysync_sidecar::{ApiKey, Client, ConnectOptions, DeviceId, ManagementEndpoint};
+```rust,no_run
+use verysync_sidecar::{network::DeviceTunnelProbe, Client, DeviceId};
 
-# async fn connect_remote(
-#   local: &Client, gateway: ManagementEndpoint, target: DeviceId, target_key: ApiKey
-# ) -> verysync_sidecar::Result<()> {
-let probe = local.network().probe_device_tunnel(&target).await?;
-if probe.tunnel_available() {
-    let remote = Client::connect(
-        ConnectOptions::remote_tunnel(gateway, target.clone(), target_key)?
-    ).await?;
-    assert_eq!(remote.system_status().await?.device_id, target);
+async fn check_tunnel(
+    client: &Client,
+    target: &DeviceId,
+) -> verysync_sidecar::Result<DeviceTunnelProbe> {
+    client.network().probe_device_tunnel(target).await
 }
-# Ok(())
-# }
+async fn connect_remote(
+    gateway: verysync_sidecar::ManagementEndpoint,
+    target: DeviceId,
+    key: verysync_sidecar::ApiKey,
+) -> verysync_sidecar::Result<Client> {
+    Client::connect(verysync_sidecar::ConnectOptions::remote_tunnel(
+        gateway, target, key,
+    )?)
+    .await
+}
 ```
+
+Retain the probe even if the connection fails. Check `tunnel_available()`
+and `native_error()` before calling `connect_remote` with the same target.
+An uncertain probe can already have caused traffic. Check peer state before
+another probe.
 
 For a connection, supply the gateway's explicit HTTP(S) base URL and the target
 instance's API key. `ConnectOptions::remote_tunnel` appends the target device

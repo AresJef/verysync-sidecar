@@ -28,6 +28,11 @@ keeps the first reply and later observations separately. With KeepBoth, two
 new names prevent identifying the destination. Check the destination listing
 before deciding whether to copy again.
 
+For verified copies and moves, inspect `write`, `original` and `outcome` even
+when the call returns `Ok(report)`. Each of `source_after`, `destination_after`
+and `kept_target_after` can contain its own error. A missing observation
+does not prove that a file disappeared. Check `observation_error` too.
+
 `files().write_resource_text()` explicitly replaces an existing file with bounded UTF-8
 text, including an empty value, and verifies native size/SHA-256 readback. It
 rejects missing files and directories. `files().delete_resource()` requires an explicit

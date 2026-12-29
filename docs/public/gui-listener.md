@@ -14,35 +14,38 @@ DTO. Other native preferences remain explicitly inspectable through `extra()`;
 ordinary Debug omits their values and the address. Unknown address or permission
 selectors are retained on reads and refused by typed writes.
 
-`admin().execute_gui_listener_change()` issues one explicit PATCH and returns the previous
-listener snapshot and private native acknowledgement. Address/protocol changes
-can interrupt the current endpoint while synchronization continues. Prepare a
-new explicit connection and trust policy before writing.
-The method does not discover an address, reconnect, install certificates, restart
-or stop a process, roll back a change or retry a write. A lost response can mean
-an applied change; reconcile through the intended endpoint before choosing a
-further action.
+Prepare a trusted connection to the intended new endpoint first. A listener
+change can break the old connection while synchronization continues. The
+example prepares a TLS change and submits it once. It passes `None` for
+checkpoint storage, so a crash can lose the receipt. Use a checkpoint sink
+for [recovery across restarts](#check-a-listener-change-after-the-application-restarts).
 
-```no_run
+```rust,no_run
 use verysync_sidecar::{
-    ApiKey, Client, ConnectOptions, admin::GuiListenAddress, admin::GuiListenerPatch,
-    ManagementEndpoint, ManagementTransport,
+    admin::{GuiListenAddress, GuiListenerPatch, GuiListenerUpdate},
+    operation::ControlOperationResult,
+    Client,
 };
 
-# async fn change_listener(
-#   old: &Client, bind: GuiListenAddress, endpoint: ManagementEndpoint,
-#   key: ApiKey, trust: ManagementTransport,
-# ) -> verysync_sidecar::Result<Client> {
-let reconnect = ConnectOptions::new(endpoint, key)
-    .expected_device_id(old.instance().device_id.clone())
-    .transport(trust);
-let receipt = old.admin().execute_gui_listener_change(old.admin().prepare_gui_listener_change(&GuiListenerPatch::default().address(bind).use_tls(true))?, None).await.result?;
-let connected = Client::connect(reconnect).await?;
-let actual = connected.admin().gui_listener().await?;
-assert!(receipt.requested_fields_match(&actual));
-# Ok(connected)
-# }
+async fn change_listener(
+    old: &Client,
+    bind: GuiListenAddress,
+) -> verysync_sidecar::Result<ControlOperationResult<GuiListenerUpdate>> {
+    let patch = GuiListenerPatch::default().address(bind).use_tls(true);
+    let prepared = old.admin().prepare_gui_listener_change(&patch)?;
+    Ok(old
+        .admin()
+        .execute_gui_listener_change(prepared, None)
+        .await)
+}
 ```
+
+Preparation errors return directly. Save the returned `receipt` privately
+and check its `submission()` before inspecting `result`. Only a successful
+inner result includes the previous settings and acknowledgement. Even then,
+reconnect using the expected device ID and check `gui_listener()` against
+the requested fields. After an uncertain write, observe before acting again.
+The SDK never discovers a replacement endpoint or rolls back the change.
 
 `GuiListenAddress::tcp` selects a native bind authority, not a management URL.
 It accepts a hostname or IP with a numeric port, bracketed IPv6, an explicitly

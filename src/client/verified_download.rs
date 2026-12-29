@@ -237,6 +237,7 @@ impl Client {
 }
 impl crate::files::FilesClient<'_> {
     /// Download one file into a new absolute path and verify it before publication.
+    /// This file transfer works without the `download` feature used to prepare the engine.
     ///
     /// The fixed engine must provide an authenticated SHA-256 for the regular
     /// source file. The SDK verifies the complete local bytes against that
@@ -251,8 +252,10 @@ impl crate::files::FilesClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` for incompatible resource or destination paths. Inspect
-    /// `Ok(report)` for transfer, verification, publication and cleanup failures.
+    /// Path, engine and deadline setup can fail directly. Once setup succeeds,
+    /// check `completed` and `error` in `Ok(report)`, even for an existing destination.
+    /// A cleanup failure can coexist with publication. Inspect `cleanup_error`
+    /// before removing any staging data.
     pub async fn download_file_and_verify(
         self,
         path: &ResourcePath,

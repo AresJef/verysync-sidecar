@@ -32,6 +32,7 @@ pub struct LocalApiHistoryFilter {
 }
 crate::internal::redact::private_debug!(LocalApiHistoryFilter);
 impl LocalApiHistoryFilter {
+    /// Use `None` to omit a filter. A supplied boundary retains its original offset.
     /// Validate optional text filters and inclusive RFC3339 time boundaries.
     ///
     /// # Errors
@@ -54,11 +55,11 @@ impl LocalApiHistoryFilter {
         filter.validate()?;
         Ok(filter)
     }
-    /// Native name filter.
+    /// Name supplied by the caller, or `None` for no name filter.
     pub fn name(&self) -> Option<&str> {
         self.name.as_deref()
     }
-    /// Selected folder.
+    /// Folder ID supplied for this query, if any.
     pub fn folder(&self) -> Option<&FolderId> {
         self.folder.as_ref()
     }
@@ -66,11 +67,11 @@ impl LocalApiHistoryFilter {
     pub fn action(&self) -> Option<&str> {
         self.action.as_deref()
     }
-    /// Earliest timestamp.
+    /// Inclusive RFC3339 start, or `None` for no lower bound.
     pub fn start(&self) -> Option<&str> {
         self.start.as_deref()
     }
-    /// Latest timestamp.
+    /// Inclusive RFC3339 end, or `None` for no upper bound.
     pub fn end(&self) -> Option<&str> {
         self.end.as_deref()
     }

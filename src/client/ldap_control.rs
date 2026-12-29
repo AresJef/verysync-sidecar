@@ -3,6 +3,7 @@ use crate::{LdapConfiguration, Result};
 
 impl crate::admin::AdminClient<'_> {
     /// Read actual native directory settings. This does not connect to LDAP.
+    /// Verify sign-in separately with a GUI session after reviewing the server and transport.
     ///
     /// # Errors
     ///

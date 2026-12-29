@@ -1,9 +1,10 @@
 # Native GUI resources
 
-For [wallpaper](native-helpers.md), distinguish the Tier 1 source-denial case
-from the manual Tier 2 Bing image and conditional response checks.
+Read language preferences, metadata or a QR image without opening a window.
+For a real launch, see [browser dispatch](native-helpers.md#explicit-native-browser-dispatch).
+[Wallpaper](native-helpers.md#native-wallpaper-resources) can contact Bing even
+when a cached image is still valid.
 
-The native program exposes a few resources useful independently of its GUI.
 These methods reuse the explicit authenticated management connection, selected
 URL prefix, response bound and deadline. They execute no browser or JavaScript.
 
@@ -25,15 +26,19 @@ URL prefix, response bound and deadline. They execute no browser or JavaScript.
   render, open or register the result. Native QR capacity errors are retained;
   the SDK's 4096-byte input bound is not a promise of that encoding capacity.
 
-```no_run
-# async fn example(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
-let preferences = client.admin().native_preferred_languages("en;q=0.2, fr-FR;q=0.9").await?;
-let metadata = client.admin().native_gui_metadata().await?;
-let qr = client.admin().native_qr_code("explicit synthetic text").await?;
-let png = qr.png_bytes();
-# let _ = (preferences, metadata, png);
-# Ok(()) }
+```rust,no_run
+use verysync_sidecar::{admin::NativeQrCode, Client};
+
+async fn make_qr(client: &Client) -> verysync_sidecar::Result<NativeQrCode> {
+    client
+        .admin()
+        .native_qr_code("explicit synthetic text")
+        .await
+}
 ```
+
+Use `png_bytes()` to access the returned PNG. Keep the payload private
+and validate the image before displaying it.
 
 QR text can contain sharing credentials. Ordinary Debug output omits image bytes
 and metadata identities/extra fields. Returned resource data remains untrusted;

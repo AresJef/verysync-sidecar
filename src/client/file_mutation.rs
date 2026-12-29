@@ -451,16 +451,15 @@ impl crate::files::FilesClient<'_> {
     /// Metadata readback is separate from recursive content verification.
     ///
     /// ```no_run
-    /// use verysync_sidecar::{Client, Error, files::ResourceConflictPolicy, files::ResourcePath};
-    /// # async fn copy_selected(client: &Client, source: &ResourcePath,
-    /// # destination: &ResourcePath) -> Result<(), Error> {
-    /// let copied = client.files().copy_resource(
-    ///     source, destination, ResourceConflictPolicy::RejectExisting,
-    /// ).await?;
-    /// let observed_destination = copied.destination;
-    /// # let _ = observed_destination;
-    /// # Ok(())
-    /// # }
+    /// use verysync_sidecar::{Client, files::{ResourceConflictPolicy, ResourceMutation, ResourcePath}};
+    ///
+    /// async fn copy_selected(
+    ///     client: &Client, source: &ResourcePath, destination: &ResourcePath,
+    /// ) -> verysync_sidecar::Result<ResourceMutation> {
+    ///     client.files().copy_resource(
+    ///         source, destination, ResourceConflictPolicy::RejectExisting,
+    ///     ).await
+    /// }
     /// ```
     ///
     /// # Errors
@@ -531,10 +530,10 @@ impl crate::files::FilesClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
-    /// original result and subsequent evidence.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// Invalid input or request setup can fail directly. In `Ok(report)`, inspect
+    /// `original` for preflight or submission errors and `observation_error` for
+    /// failed verification. Preserve `MutationOutcomeUnknown` after dispatch.
+    /// Check both `source_after` and `destination_after` for individual read failures.
     pub async fn copy_file_and_verify(
         self,
         source: &ResourcePath,
@@ -572,10 +571,10 @@ impl crate::files::FilesClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
-    /// original result and subsequent evidence.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// Invalid input or request setup can fail directly. In `Ok(report)`, inspect
+    /// `original` for preflight or submission errors and `observation_error` for
+    /// failed verification. Preserve `MutationOutcomeUnknown` after dispatch.
+    /// Confirm the old path is absent and the destination has the expected bytes.
     pub async fn move_file_and_verify(
         self,
         source: &ResourcePath,
@@ -675,10 +674,10 @@ impl crate::files::FilesClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
-    /// original result and subsequent evidence.
-    /// Distinguish preflight failures and explicit refusals from a reported
-    /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.
+    /// Invalid input or request setup can fail directly. In `Ok(report)`, inspect
+    /// `original` for preflight or submission errors and `observation_error` for
+    /// failed verification. Preserve `MutationOutcomeUnknown` after dispatch.
+    /// Check `remaining` and `direct_children_removed` for partial deletion.
     pub async fn delete_resource_and_verify(
         self,
         path: &ResourcePath,

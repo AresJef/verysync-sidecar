@@ -4,6 +4,7 @@ use serde::Deserialize;
 
 impl crate::network::NetworkClient<'_> {
     /// Read current transport settings without enabling any protocol.
+    /// Compare with `transport_status` for tracker and NAT observations.
     ///
     /// # Errors
     ///

@@ -25,7 +25,7 @@ impl Client {
     }
 }
 impl crate::admin::AdminClient<'_> {
-    /// Explicitly invoke the target's native path-writeability probe once.
+    /// Probe a directory on the target. Read `writeable` alongside `native_error`.
     /// Checking ancestors sends attempt=true; false omits the query. Native
     /// code can search at most ten parents after a missing-path error.
     /// No controller filesystem I/O or path traversal occurs.

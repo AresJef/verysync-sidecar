@@ -213,6 +213,7 @@ impl crate::admin::AdminClient<'_> {
     }
 
     /// Execute a prepared listener change with caller-owned asynchronous storage.
+    /// Pass `None` to skip checkpoint saves. With `Some(sink)`, retain the final receipt too.
     ///
     /// The callback saves the intent first and then a conservative checkpoint
     /// before dispatch. An error saving either checkpoint prevents the PATCH.

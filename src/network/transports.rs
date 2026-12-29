@@ -3,7 +3,7 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
 
-/// Actual fixed-version transport settings, without a connectivity guarantee.
+/// Read the stored protocol choices. Check the peer connection for the protocol in use.
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TransportConfig {
@@ -224,11 +224,11 @@ impl TransportPatch {
     pub fn is_empty(&self) -> bool {
         self.selected_field_count() == 0
     }
-    /// Explicitly clear the selected setting.
+    /// Select an empty list for STUN servers. Omitting this field leaves it unchanged.
     pub fn clear_stun_servers(self) -> Self {
         self.stun_servers(Vec::new())
     }
-    /// Explicitly clear the selected setting.
+    /// Select an empty list for relay addresses. Omitting this field leaves it unchanged.
     pub fn clear_relay_addresses(self) -> Self {
         self.relay_addresses(Vec::new())
     }

@@ -1,16 +1,30 @@
 # Creation defaults and configuration application
 
-Read the current settings before making changes. To change a few settings, use
-the matching patch method. To replace the whole configuration, start from a
-fresh snapshot of the selected device and coordinate with other writers. The
-library refuses a replacement when its comparison shows that the snapshot
-is stale, before sending the replacement.
+Start with the smallest change that covers your goal.
 
-A reply accepting a change tells you that VerySync received it. A fresh read
-that matches the requested values tells you what the instance is now reporting.
-Check the current settings after an uncertain write before deciding to send
-another change. Check file or connection activity separately when that is what
-you need to confirm.
+| You want to | Start here | Check afterward |
+| --- | --- | --- |
+| Set defaults for new folders or devices | Read the template and call `admin().change_preferences` | Register a new entry to check inheritance |
+| Change one registered folder | Use `folders().update_advanced_configuration` for advanced fields | Compare the returned settings with the patch |
+| Change selected engine settings | Pass one patch to `admin().change_preferences` | Compare selected and matching field counts |
+| Replace a section or the full document | Review a fresh snapshot and call `admin().save_configuration_and_verify` | Inspect scope equality and application state separately |
+
+Build a patch offline to see how many settings it selects.
+
+```rust
+use verysync_sidecar::admin::GeneralOptionsPatch;
+
+fn main() {
+    let patch = GeneralOptionsPatch::default().keep_temporaries_hours(48);
+    println!("Selected fields: {}", patch.selected_field_count());
+}
+```
+
+This prints `Selected fields: 1`. The patch requests a 48-hour retention period.
+Building it sends nothing. Omitting a field leaves it out of the request.
+An explicit zero, false or clear counts as a selection.
+
+## Check the connection and choose a template
 
 `ping()` reads the native management marker without a status/identity request or
 retry. `SystemPing::is_pong()` recognizes only the exact `pong` marker; other
@@ -29,17 +43,6 @@ legacy `/rest/system/config` GET alias can be requested explicitly with the raw
 API; the typed `admin().configuration()` uses `/rest/config`. Native equality of those
 read aliases does not imply equal write semantics.
 
-```no_run
-# async fn read(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
-let ping = client.ping().await?;
-let configured = client.folders().configurations().await?;
-if ping.is_pong() {
-    // The native management handler replied; file progress needs its own evidence.
-}
-# let _ = configured;
-# Ok(()) }
-```
-
 `admin().folder_defaults()` and `devices().defaults()` read the engine's current creation
 templates. Call `admin().change_preferences()` with `PreferenceChange::FolderDefaults`
 or `PreferenceChange::DeviceDefaults` to patch only
@@ -49,68 +52,44 @@ Templates retain additional upstream fields, which can contain sharing secrets.
 Their Debug implementations omit those values. A template's empty identity/path
 is not a registered folder or device identity.
 
-```no_run
+```rust,no_run
 use verysync_sidecar::{
-    admin::{FolderDefaultsPatch, PreferenceChange, PreferenceReport},
-    devices::{DeviceCompression, DevicePatch},
-    Client, OperationCompletion, OperationOptions,
+    admin::FolderDefaultsPatch, admin::PreferenceChange, admin::PreferenceReport, Client,
+    NonZeroTimeout, OperationOptions,
 };
 
-async fn configure_future_registrations(
-    client: &Client,
-    reports: &mut Vec<PreferenceReport>,
-) -> verysync_sidecar::Result<OperationCompletion> {
-    let folders = FolderDefaultsPatch::default()
+async fn pause_future_folders(client: &Client) -> verysync_sidecar::Result<PreferenceReport> {
+    let patch = FolderDefaultsPatch::default()
         .paused(true)
         .rescan_interval_seconds(300)
         .watcher_enabled(false);
-    let devices = DevicePatch::default().compression(DeviceCompression::Never);
-    for change in [
-        PreferenceChange::FolderDefaults(&folders),
-        PreferenceChange::DeviceDefaults(&devices),
-    ] {
-        let options = OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(30)?);
-        let report = client.admin().change_preferences(change, options).await?;
-        let completion = report.completion();
-        reports.push(report);
-        if completion != OperationCompletion::Completed {
-            return Ok(completion);
-        }
-    }
-    Ok(OperationCompletion::Completed)
+    let options = OperationOptions::new(NonZeroTimeout::from_secs(30)?);
+    client
+        .admin()
+        .change_preferences(PreferenceChange::FolderDefaults(&patch), options)
+        .await
 }
 ```
 
-For every `change_preferences` call, inspect the returned `PreferenceReport`.
-Check `original` for the PATCH reply or failure. `Ok(None)` means no write.
-An acknowledged PATCH with failed readback keeps `original` as `Ok(Some(_))`,
-sets `observation_error`, leaves `current` and `matching_fields` absent and
-reports `OperationCompletion::Unconfirmed`. Reconcile with a fresh read before
-considering another write. Check `application` separately.
-Completion describes matching template fields. A false `config_in_sync`
-can still require an explicit restart.
+Check `PreferenceReport.write` for dispatch and `original` for the PATCH result.
+`Ok(None)` means the selection already matched. An acknowledged write with
+failed readback keeps `Ok(Some(_))` and sets `observation_error`. Read the
+template again before any further write. An empty patch fails before I/O.
 
-An empty patch is rejected before any request. Client clones serialize writes
-and recheck authenticated identity; independent writers must coordinate. A
-successful acknowledgment and matching readback establish configuration only.
-`admin().configuration_sync_state()` reports the native `configInSync` flag, independently
-of matching requested values. It does not flush to disk, certify durability,
-restart the engine, or prove scanning/transfer effects. The native integration
-test separately checks new-object inheritance, existing-object isolation and
-persistence across normal owned-instance shutdown/restart.
-
-Writes are never retried. After cancellation or `MutationOutcomeUnknown`, read
-the relevant template and reconcile before deciding whether to write again.
-The library does not roll back configuration or implicitly restart an instance.
-These methods do not change management credentials, start an official account
-session, or acquire a commercial entitlement.
+Compare `matching_fields` with `selected_fields`. Check `application` or
+`admin().configuration_sync_state()` separately. A false `config_in_sync`
+can require an explicit restart even when all fields match. Check persistence
+after restart and observe transfer effects independently. Client clones share
+a write lock. Coordinate other writers yourself.
 
 ## Complete options and GUI replacement
 
 Use `admin().save_configuration_and_verify` with a reviewed snapshot and choose the
 complete document, options, or GUI scope. The report keeps the original reply
 separate from the current document and the native application flag. It skips
-the write when the selected values already match.
+the write when the selected values already match. In `Ok(report)`, check
+`write`, `original`, `scope_matches`, `observation_error` and `application_error`.
+A missing observation leaves that check unresolved.
 
 A GUI save can briefly interrupt the management listener while VerySync
 reloads it. After a GUI preference PATCH, `change_preferences` can repeat
@@ -155,28 +134,21 @@ stale edits before PUT. This is not server-side compare-and-swap; independent
 writers must coordinate. Unknown/private values remain explicit snapshot data
 and are omitted from ordinary Debug.
 
-```no_run
-use verysync_sidecar::{Client, admin::GeneralOptionsPatch, admin::GuiPreferencesPatch};
+```rust,no_run
+use verysync_sidecar::{admin::GuiConfigurationReplacement, admin::GuiPreferencesPatch, Client};
 
-async fn save_sections(client: &Client) -> verysync_sidecar::Result<()> {
-    let mut options = client.admin().configuration().await?;
-    options.set_general_options(
-        &GeneralOptionsPatch::default().keep_temporaries_hours(48),
-    )?;
-    let observed = client.admin().replace_options_configuration(&options).await?;
-    if !observed.requested_fields_match {
-        return Ok(()); // Reconcile with the actual returned section.
-    }
-
-    let mut gui = client.admin().configuration().await?;
-    gui.set_gui_preferences(&GuiPreferencesPatch::default().theme("dark"))?;
-    let receipt = client.admin().replace_gui_configuration(&gui).await?;
-    // Retain this acknowledgement; explicitly read after the GUI reload.
-    // If changing address/key/trust, connect using those intended selections.
-    let _ = receipt.acknowledgement.status();
-    Ok(())
+async fn replace_gui_theme(
+    client: &Client,
+) -> verysync_sidecar::Result<GuiConfigurationReplacement> {
+    let mut snapshot = client.admin().configuration().await?;
+    snapshot.set_gui_preferences(&GuiPreferencesPatch::default().theme("dark"))?;
+    client.admin().replace_gui_configuration(&snapshot).await
 }
 ```
+
+Keep the GUI acknowledgement. Reconnect with the intended endpoint and
+credentials, then read the theme. If the reply was lost, check the current
+settings before issuing another PUT.
 
 ## Advanced folder selections and template inheritance
 
@@ -199,42 +171,26 @@ Disabling fsync can reduce native durability. The SDK never silently enables it.
 Missing advanced fields remain `None`; unmodeled values remain available through
 the original `FolderConfig` or template, and ordinary Debug hides private values.
 
-```no_run
+```rust,no_run
 use verysync_sidecar::{
-    Client, folders::FolderAdvancedPatch, admin::FolderDefaultsPatch, FolderId, folders::FolderPullOrder,
-    folders::FolderScanPatch,
+    admin::FolderDefaultsPatch, admin::PreferenceChange, admin::PreferenceReport,
+    folders::FolderAdvancedPatch, Client, NonZeroTimeout, OperationOptions,
 };
 
-async fn choose_future_and_existing_settings(
-    client: &Client,
-    existing: &FolderId,
-) -> verysync_sidecar::Result<()> {
-    let template = FolderDefaultsPatch::default()
-        .scan_configuration(FolderScanPatch::default()
-            .watcher(false)
-            .watcher_delay_seconds(0.5))
-        .pull_order(FolderPullOrder::Alphabetic)
-        .advanced_configuration(FolderAdvancedPatch::default()
-            .hashers(2)
-            .max_conflicts(verysync_sidecar::folders::ConflictCopyLimit::Copies(
-                std::num::NonZeroU32::new(10).unwrap(),
-            )));
-    let future = client.admin().change_preferences(
-        verysync_sidecar::admin::PreferenceChange::FolderDefaults(&template),
-        verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(30)?),
-    ).await?;
-    // Inspect future.original, future.current and future.observation_error separately.
-    println!("Template readback: {:?}", future.completion());
-    let current = client.folders().update_advanced_configuration(
-        existing,
-        &FolderAdvancedPatch::default().hashers(1),
-    ).await?;
-    // Inspect current.configuration for the existing folder.
-    println!("Existing folder matches: {}", current.requested_fields_match);
-    // Template edits affect new registrations; existing folders are independent.
-    Ok(())
+async fn choose_future_hashers(client: &Client) -> verysync_sidecar::Result<PreferenceReport> {
+    let patch = FolderDefaultsPatch::default()
+        .advanced_configuration(FolderAdvancedPatch::default().hashers(2));
+    let options = OperationOptions::new(NonZeroTimeout::from_secs(30)?);
+    client
+        .admin()
+        .change_preferences(PreferenceChange::FolderDefaults(&patch), options)
+        .await
 }
 ```
+
+This sets the template to two hashers. For an existing folder, pass its ID
+and the advanced patch directly to `folders().update_advanced_configuration`.
+Keep the returned section and check `requested_fields_match`.
 
 `FolderDefaults` provides typed `scan_configuration()`,
 `scheduling_configuration()`, `selective_configuration()` and
@@ -295,36 +251,28 @@ In the tested macOS read-only receive setup, writing `false` left this setting
 enabled in the native readback.
 [Linux AMD64 permission test](https://github.com/AresJef/verysync-sidecar/actions/runs/44263762586)
 
-```no_run
+```rust,no_run
 use verysync_sidecar::{
-    folders::BlockPullOrder, Client, folders::CopyRangeMethod, folders::CreateFolderOptions,
-    folders::ExtendedAttributeFilter, folders::ExtendedAttributeRule, folders::FolderAdvancedPatch,
-    FolderId, folders::FolderType, TargetPath,
+    folders::FolderConfig,
+    folders::{
+        BlockPullOrder, CopyRangeMethod, CreateFolderOptions, FolderAdvancedPatch, FolderType,
+    },
+    Client, FolderId, TargetPath,
 };
 
-async fn register_with_explicit_initial_policy(
+async fn register_paused(
     client: &Client,
     id: FolderId,
     path: TargetPath,
-) -> verysync_sidecar::Result<()> {
-    let attributes = ExtendedAttributeFilter::new(
-        vec![ExtendedAttributeRule::new("user.*", true)?,
-             ExtendedAttributeRule::new("*", false)?],
-        2048,
-        8192,
-    )?;
-    let initial = FolderAdvancedPatch::default()
+) -> verysync_sidecar::Result<FolderConfig> {
+    let policy = FolderAdvancedPatch::default()
         .folder_type(FolderType::ReceiveEncrypted)
         .block_pull_order(BlockPullOrder::InOrder)
-        .copy_range_method(CopyRangeMethod::All)
-        .extended_attribute_filter(attributes);
-    let actual = client.folders().create(
-        &CreateFolderOptions::new(id, path)
-            .paused(true)
-            .advanced_configuration(initial)?,
-    ).await?;
-    // Inspect actual.advanced_configuration(); registration is not data proof.
-    Ok(())
+        .copy_range_method(CopyRangeMethod::All);
+    let registration = CreateFolderOptions::new(id, path)
+        .paused(true)
+        .advanced_configuration(policy)?;
+    client.folders().create(&registration).await
 }
 ```
 
@@ -378,25 +326,37 @@ default writes affect future registrations; existing folders keep their policy
 and archive selection. The SDK never migrates archived files, executes an
 external versioner command, cleans archives or restarts an instance implicitly.
 
-```no_run
-use verysync_sidecar::{Client, files::FolderVersioningPolicy, files::VersionArchiveLocation};
+```rust,no_run
+use verysync_sidecar::{files::FolderVersioningPolicy, files::FolderVersioningUpdate, Client};
 
-async fn choose_future_retention(client: &Client) -> verysync_sidecar::Result<()> {
-    let actual = client.folders().set_default_versioning(
-        FolderVersioningPolicy::Simple {
+async fn choose_future_retention(
+    client: &Client,
+) -> verysync_sidecar::Result<FolderVersioningUpdate> {
+    client
+        .folders()
+        .set_default_versioning(FolderVersioningPolicy::Simple {
             keep: 2,
             cleanout_days: 0,
             cleanup_interval_seconds: 3600,
-        },
-    ).await?;
-    let location = client.folders().set_default_archive_location(
-        &VersionArchiveLocation::FolderDefault,
-    ).await?;
-    println!("Policy matches: {}", actual.requested_fields_match);
-    println!("Location matches: {}", location.requested_fields_match);
-    Ok(())
+        })
+        .await
+}
+
+async fn reset_future_location(
+    client: &Client,
+) -> verysync_sidecar::Result<FolderVersioningUpdate> {
+    client
+        .folders()
+        .set_default_archive_location(
+            &verysync_sidecar::files::VersionArchiveLocation::FolderDefault,
+        )
+        .await
 }
 ```
+
+Call only the function for the setting you intend to change. Check
+`requested_fields_match` on each update. A second failure leaves the
+first change in place if it already took effect.
 
 Basic archive paths use target syntax, including a Windows target controlled
 from Unix. A fixed configured directory is not expanded into separate per-folder
@@ -428,30 +388,15 @@ the controller runs on another system. The snapshot can edit general options and
 creation defaults without reconstructing or dropping unrelated configuration.
 Other typed controls continue to manage their own sections through scoped APIs.
 
-```no_run
-use verysync_sidecar::{Client, Error, admin::GeneralOptionsPatch};
+```rust,no_run
+use verysync_sidecar::{admin::ConfigurationUpdate, admin::GeneralOptionsPatch, Client};
 
-async fn save_reviewed_configuration(client: &Client) -> verysync_sidecar::Result<()> {
+async fn save_reviewed_configuration(
+    client: &Client,
+) -> verysync_sidecar::Result<ConfigurationUpdate> {
     let mut snapshot = client.admin().configuration().await?;
-    snapshot.set_general_options(
-        &GeneralOptionsPatch::default().keep_temporaries_hours(48),
-    )?;
-    snapshot.set_folder_default_archive_location(
-        &verysync_sidecar::files::VersionArchiveLocation::FolderDefault,
-    )?;
-    match client.admin().replace_configuration(&snapshot).await {
-        Ok(receipt) => {
-            // Inspect receipt.requested_fields_match and
-            // receipt.application_state.config_in_sync independently.
-            Ok(())
-        }
-        Err(Error::StateChanged { kind: verysync_sidecar::operation::ChangeKind::Configuration, .. }) => {
-            // Read a fresh snapshot, review the concurrent change, and decide
-            // what to save. Never automatically replay the stale document.
-            Ok(())
-        }
-        Err(error) => Err(error),
-    }
+    snapshot.set_general_options(&GeneralOptionsPatch::default().keep_temporaries_hours(48))?;
+    client.admin().replace_configuration(&snapshot).await
 }
 ```
 
@@ -477,16 +422,23 @@ disabled native progress reporting. Numeric zero values retain the engine's
 interpretation. Optional additional readback fields remain `None` when absent;
 missing values are not invented as zero or false.
 
-```no_run
-use verysync_sidecar::{Client, admin::DiskFreeRequirement, admin::DiskSpaceUnit, admin::GeneralOptionsPatch};
+```rust,no_run
+use verysync_sidecar::{
+    admin::PreferenceChange,
+    admin::PreferenceReport,
+    admin::{DiskFreeRequirement, DiskSpaceUnit, GeneralOptionsPatch},
+    Client, NonZeroTimeout, OperationOptions,
+};
 
-async fn select_general_preferences(client: &Client) -> verysync_sidecar::Result<()> {
-    let threshold = DiskFreeRequirement::new(256.0, DiskSpaceUnit::Megabytes)?;
-    let update = client.admin().change_preferences(verysync_sidecar::admin::PreferenceChange::General(&GeneralOptionsPatch::default()
-            .min_home_disk_free(threshold)
-            .progress_update_interval_seconds(-1)), verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(30)?)).await?;
-    // Compare matching_fields with selected_fields. Check persistence separately.
-    Ok(())
+async fn select_general_preferences(client: &Client) -> verysync_sidecar::Result<PreferenceReport> {
+    let patch = GeneralOptionsPatch::default()
+        .min_home_disk_free(DiskFreeRequirement::new(256.0, DiskSpaceUnit::Megabytes)?)
+        .progress_update_interval_seconds(-1);
+    let options = OperationOptions::new(NonZeroTimeout::from_secs(30)?);
+    client
+        .admin()
+        .change_preferences(PreferenceChange::General(&patch), options)
+        .await
 }
 ```
 
@@ -739,13 +691,19 @@ fresh identity and sends at most one PATCH. Check `PreferenceReport::completion(
 for matching fields. For a complete save, edit the snapshot locally with
 `ConfigurationSnapshot::set_crash_reporting`.
 
-```no_run
-use verysync_sidecar::{Client, admin::CrashReportingPatch};
+```rust,no_run
+use verysync_sidecar::{
+    admin::CrashReportingPatch, admin::PreferenceChange, admin::PreferenceReport, Client,
+    NonZeroTimeout, OperationOptions,
+};
 
-async fn disable_native_crash_reports(client: &Client) -> verysync_sidecar::Result<()> {
-    let update = client.admin().change_preferences(verysync_sidecar::admin::PreferenceChange::CrashReporting(&CrashReportingPatch::default().enabled(false)), verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(30)?)).await?;
-    // Check update.completion().eq(&verysync_sidecar::OperationCompletion::Completed) before interpreting the selection.
-    Ok(())
+async fn disable_crash_reports(client: &Client) -> verysync_sidecar::Result<PreferenceReport> {
+    let patch = CrashReportingPatch::default().enabled(false);
+    let options = OperationOptions::new(NonZeroTimeout::from_secs(30)?);
+    client
+        .admin()
+        .change_preferences(PreferenceChange::CrashReporting(&patch), options)
+        .await
 }
 ```
 
@@ -770,16 +728,26 @@ The SDK does not open these target paths, move old data, create a proxy or chang
 its management HTTP client's independent proxy policy. Debug omits paths, proxy
 credentials and other private values.
 
-```no_run
-use verysync_sidecar::{Client, admin::NativePathSelection, admin::SystemPreferencesPatch, TargetPath};
-use std::path::PathBuf;
+```rust,no_run
+use verysync_sidecar::{
+    admin::PreferenceChange,
+    admin::PreferenceReport,
+    admin::{NativePathSelection, SystemPreferencesPatch},
+    Client, NonZeroTimeout, OperationOptions, TargetPath,
+};
 
-async fn select_event_log(client: &Client, local_log: PathBuf) -> verysync_sidecar::Result<()> {
-    let update = client.admin().change_preferences(verysync_sidecar::admin::PreferenceChange::System(&SystemPreferencesPatch::default()
-            .event_audit_enabled(true)
-            .event_audit_file(NativePathSelection::Path(TargetPath::local(verysync_sidecar::LocalAbsolutePath::parse(local_log)?)))), verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(30)?)).await?;
-    // Match readback and explicitly restart the owned core when required.
-    Ok(())
+async fn select_event_log(
+    client: &Client,
+    path: TargetPath,
+) -> verysync_sidecar::Result<PreferenceReport> {
+    let patch = SystemPreferencesPatch::default()
+        .event_audit_enabled(true)
+        .event_audit_file(NativePathSelection::Path(path));
+    let options = OperationOptions::new(NonZeroTimeout::from_secs(30)?);
+    client
+        .admin()
+        .change_preferences(PreferenceChange::System(&patch), options)
+        .await
 }
 ```
 
@@ -836,30 +804,14 @@ the existing configuration is retained.
 
 ## Verification scope
 
-The complete-document save contract has native evidence on the six standard
-macOS, Windows and Linux AMD64/ARM64 profiles in [run 43841446004](https://github.com/AresJef/verysync-sidecar/actions/runs/43841446004).
-Each profile passed the nine configuration cases, including full-document stale
-protection, retained sections and files, application-state observation and normal
-restart persistence. Separate online-upgrade failures in that run remain failures;
-these configuration results do not establish a complete integrated run.
+The six macOS, Windows and Linux AMD64/ARM64 profiles verified different
+parts of configuration management in separate runs.
 
-Complete options and GUI replacement have their own two-case, six-profile
-[evidence run](https://github.com/AresJef/verysync-sidecar/actions/runs/43867522394),
-including explicit endpoint adoption, real password login, old-key rejection and
-normal restart. Producer identities and relevant subsequent source changes are
-retained in the capability evidence. Other option effects, all remaining template
-controls, licensed capabilities and final integrated acceptance stay separate.
+- [Full saves](https://github.com/AresJef/verysync-sidecar/actions/runs/43841446004) covered stale snapshots, preservation, application state and restart. Online upgrade failures remain separate.
+- [Options and GUI replacement](https://github.com/AresJef/verysync-sidecar/actions/runs/43867522394) covered endpoint adoption, password login, old-key rejection and restart.
+- [Creation and proxy settings](https://github.com/AresJef/verysync-sidecar/actions/runs/43929620380) covered inheritance, existing registrations, identity, retained data and SOCKS5 effects. Intel Mac FTP failed in that run.
 
-
-The independent folder/device creation-default contract has native evidence on
-all six standard AMD64/ARM64 profiles in [run 43929620380](https://github.com/AresJef/verysync-sidecar/actions/runs/43929620380).
-New registrations inherit selected defaults; later default edits leave existing
-registrations intact. Normal restart preserves both, identity and sentinel bytes.
-The same run verifies all thirteen SOCKS5 authentication/connection/file/disable/
-retention observations on those six profiles. These scoped results do not certify
-the general runtime policies listed above or complete integrated acceptance;
-the Intel Mac FTP runtime failure in that run remains a failure.
-
+These results apply to the tested builds and scopes. Verify licensed features and other runtime policies separately.
 
 ## Pending native dial concurrency
 
@@ -1075,11 +1027,3 @@ are separate evidence and do not supply these native results.
 Existing macOS assertion evidence and Windows verification remain separate.
 See the official [logind interface](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.login1.html)
 for the native inhibitor snapshot contract.
-
-
-Use `admin().change_preferences` with an explicit preference patch to keep
-the original response and the current settings in one report. It leaves
-matching fields untouched when the full selection already matches. Check the
-number of matching fields and the separate engine application flag. Template
-changes apply to future registrations. Check an existing object independently
-before assuming its settings changed.

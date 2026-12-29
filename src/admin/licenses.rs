@@ -3,7 +3,7 @@ use crate::{Error, ManagementWriteEvidence, OperationCompletion, Result as SdkRe
 use serde::Deserialize;
 use std::{collections::BTreeMap, fmt};
 
-/// Comparison of a reported expiry with one caller-supplied Unix-second value.
+/// Compare the reported expiry with a reference time in Unix seconds.
 /// This is not a verdict about signatures, scope, machine binding or revocation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LicenseExpiry {

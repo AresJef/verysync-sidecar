@@ -78,12 +78,12 @@ pub struct LdapPatch {
     search_filter: Option<String>,
 }
 impl LdapPatch {
-    /// Set or explicitly clear the native server:port string. No DNS is resolved.
+    /// Set the server and port without resolving DNS. Use `clear_address` to remove them.
     pub fn address(mut self, value: HostPort) -> Self {
         self.address = Some(value.0);
         self
     }
-    /// Empty text is the native unconfigured DN. Set the native DN template. The library does not interpret directory DNs.
+    /// Set the bind DN template. Empty text clears it. The SDK does not interpret DNs.
     pub fn bind_dn(mut self, value: impl Into<String>) -> Self {
         self.bind_dn = Some(value.into());
         self
@@ -172,20 +172,20 @@ impl LdapPatch {
     pub fn is_empty(&self) -> bool {
         self.selected_field_count() == 0
     }
-    /// Explicitly clear the selected setting.
+    /// Select an empty string for address. Omitting this field leaves it unchanged.
     pub fn clear_address(mut self) -> Self {
         self.address = Some(String::new());
         self
     }
-    /// Explicitly clear the selected setting.
+    /// Select an empty string for bind DN. Omitting this field leaves it unchanged.
     pub fn clear_bind_dn(self) -> Self {
         self.bind_dn("")
     }
-    /// Explicitly clear the selected setting.
+    /// Select an empty string for search base DN. Omitting this field leaves it unchanged.
     pub fn clear_search_base_dn(self) -> Self {
         self.search_base_dn("")
     }
-    /// Explicitly clear the selected setting.
+    /// Select an empty string for search filter. Omitting this field leaves it unchanged.
     pub fn clear_search_filter(self) -> Self {
         self.search_filter("")
     }

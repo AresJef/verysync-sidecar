@@ -13,23 +13,14 @@ and keyed collection containers remain distinct; unknown private values and
 opaque keys are preserved without ordinary Debug disclosure.
 
 ```rust,no_run
-use verysync_sidecar::{Client, admin::LicenseEntries, admin::LicenseExpiry};
+use verysync_sidecar::{admin::ProLicenseObservation, Client};
 
-async fn inspect(client: &Client, reference_unix_seconds: i64)
-    -> verysync_sidecar::Result<()>
-{
+async fn inspect(
+    client: &Client,
+    reference_unix_seconds: i64,
+) -> verysync_sidecar::Result<ProLicenseObservation> {
     let status = client.admin().license_status().await?;
-    if let Some(LicenseEntries::List(records)) = status.licenses() {
-        for record in records {
-            if record.is_pro() {
-                let expiry: Option<LicenseExpiry> =
-                    record.expiry_at(reference_unix_seconds);
-                // This compares a reported time, not actual feature rights.
-                let _ = expiry;
-            }
-        }
-    }
-    Ok(())
+    Ok(status.pro_at(reference_unix_seconds))
 }
 ```
 
@@ -59,7 +50,9 @@ before another explicit attempt after uncertainty.
 
 `admin().request_license_and_verify` also retains the license state before the
 request. Its bounded report shows the original reply and the later native
-records separately. `LicenseStatus::pro_at(reference_unix_seconds)` describes
+records separately. Check `write`, `original` and `observation_error` in
+`Ok(report)` before interpreting `current_pro`. A missing observation leaves
+entitlement unresolved. Recheck it before requesting another trial. `LicenseStatus::pro_at(reference_unix_seconds)` describes
 whether those records show a current non-trial license, a trial, or an unclear
 state. Verify the behavior of each paid feature separately.
 

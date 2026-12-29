@@ -1,4 +1,4 @@
-//! Submit a listener change or peer removal and reopen its receipt from a separate process.
+//! Use submit or remove-device once. Reopen the private receipt with observe or observe-device.
 
 use serde::Deserialize;
 use serde_json::{json, Value};
