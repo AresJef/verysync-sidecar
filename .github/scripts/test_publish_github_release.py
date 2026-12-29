@@ -113,7 +113,9 @@ assert "libtest_verify" not in sys.modules
     def test_verified_dependency_bindings_are_restored(self):
         existing = {"consumer_harness": object(), "libtest_verify": object()}
         with patch.dict(sys.modules, existing):
-            self.assertEqual(len(load(SCRIPT).engine_jobs(ROOT, "HEAD")), 29)
+            isolated = load(SCRIPT)
+            self.assertEqual(len(isolated.engine_jobs(ROOT, "HEAD")), 29)
+            self.assertEqual(isolated.compat.comparison_plan("0.3.0").baseline, "0.2.0")
             for name, previous in existing.items():
                 self.assertIs(sys.modules[name], previous)
 
@@ -232,6 +234,37 @@ class HostedEvidence(unittest.TestCase):
             "engine": 29,
         })
         return counts
+
+    def test_package_comparison_tracks_the_candidate_line(self):
+        del self.data["reuse_baseline"]
+        for lane in release.HEAVY:
+            self.data["candidate_runs"][lane]["origin"] = "fresh"
+            self.add_run(lane)
+        job, = self.jobs["package"]
+        steps = job["steps"]
+        comparison = steps[3]
+        self.assertIn("pinned 0.2.0 baseline", comparison["name"])
+        future = dict(comparison, name=comparison["name"].replace("0.2.0", "0.3.0"))
+        for version in ("0.2.1", "0.3.0"):
+            self.data["version"] = version
+            self.verify()
+            with patch.dict(comparison, future), self.assertRaisesRegex(ValueError, "required step"):
+                self.verify()
+        self.data["version"] = "0.4.0"
+        with self.assertRaisesRegex(ValueError, "stable 0.2.x or 0.3.x"):
+            self.verify()
+        self.data["version"] = "0.3.1"
+        with self.assertRaisesRegex(ValueError, "published 0.3.0 pin"):
+            self.verify()
+        with patch.dict(release.compat.BASELINES, {"0.3.0": ("a" * 40, "b" * 64, "c" * 64)}):
+            with self.assertRaisesRegex(ValueError, "required step"):
+                self.verify()
+            steps[3] = future
+            self.verify()
+            for invalid in (steps[:3] + steps[4:], steps + [future],
+                            steps[:3] + [dict(future, conclusion="skipped")] + steps[4:]):
+                with patch.dict(job, steps=invalid), self.assertRaisesRegex(ValueError, "required step"):
+                    self.verify()
 
     def test_full_attempts_and_mixed_fresh_heavy(self):
         self.data["candidate_runs"]["platform"]["origin"] = "fresh"

@@ -699,6 +699,9 @@ def candidate_job_audit(run_path, reference, source, tree, expected, catalog=Non
 
 def verify_candidate_actions(metadata, repo="."):
     runs = validate_metadata(metadata)
+    # Historical 0.1.x evidence used the original package step roster.
+    version = metadata["version"]
+    comparison = None if version.startswith("0.1.") else compat.comparison_plan(version)
     repository = f'repos/{metadata["repository"]}'
     baseline = metadata.get("reuse_baseline")
     source = metadata["source"]
@@ -731,8 +734,8 @@ def verify_candidate_actions(metadata, repo="."):
         run = github(run_path)
         validate_candidate_run(metadata, lane, workflow, reference, run, tested)
         required = engine_jobs(repo, tested) if lane == "engine" else CANDIDATE_ACTION_JOBS[lane]
-        if lane == "package" and metadata["version"].startswith("0.3."):
-            pin = compat.comparison_baseline(metadata["version"])
+        if lane == "package" and comparison:
+            pin = comparison.baseline
             required = {job: tuple(step.replace("pinned 0.2.0 baseline", f"pinned {pin} baseline")
                                    for step in steps) for job, steps in required.items()}
         tree = (baseline if origin == "reused" else metadata)["tree"]

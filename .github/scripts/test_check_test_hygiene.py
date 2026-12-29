@@ -40,7 +40,8 @@ def check_linked_helpers(case, entry, helpers, *args):
 class TestHygiene(unittest.TestCase):
     def test_linked_helpers(self):
         check_linked_helpers(self, "check-test-hygiene.py",
-                             ("check-test-inventory.py", "release_domains.py", "run-native-shard.py", "libtest_verify.py"))
+                             ("check-test-inventory.py", "release_domains.py", "run-native-shard.py", "libtest_verify.py",
+                              "check-control-candidate-compatibility.py", "consumer_harness.py"))
 
 
     def test_unsafe_code_scope(self):

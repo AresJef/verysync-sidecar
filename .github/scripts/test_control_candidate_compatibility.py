@@ -1,5 +1,6 @@
 """Exercise the offline comparison CLI with synthetic package identities."""
 from hashlib import sha256
+from importlib import import_module
 import io
 import json
 import os
@@ -9,6 +10,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parent
 LOCK = sha256(b"").hexdigest()
@@ -28,6 +30,27 @@ def package(path, version, commit, *, stamp=None, root=None, manifest_version=No
             member.size = len(text.encode())
             archive.addfile(member, io.BytesIO(text.encode()))
     return sha256(path.read_bytes()).hexdigest()
+
+
+class ComparisonPlan(unittest.TestCase):
+    def test_registered_lines_and_pins(self):
+        gate = import_module("check-control-candidate-compatibility")
+        for version in ("0.2.0", "0.2.1", "0.2.10"):
+            self.assertEqual(gate.comparison_plan(version), ("0.2.0", "patch", None, "B+C", "0.2"))
+        self.assertEqual(gate.comparison_plan("0.3.0"), ("0.2.0", "minor", gate.MIGRATION_GUIDE, "C", "0.3"))
+        with self.assertRaisesRegex(ValueError, "published 0.3.0 pin"):
+            gate.comparison_plan("0.3.1")
+        with patch.dict(gate.BASELINES, {"0.3.0": ("a" * 40, "b" * 64, LOCK)}):
+            for version in ("0.3.1", "0.3.10"):
+                self.assertEqual(gate.comparison_plan(version), ("0.3.0", "patch", None, "B+C", "0.3"))
+                self.assertEqual(gate.comparison_baseline(version), "0.3.0")
+
+    def test_invalid_or_unregistered_versions(self):
+        gate = import_module("check-control-candidate-compatibility")
+        for version in (None, 3, (), "0.3", "0.3.0-rc.1", "0.3.0+meta", "00.3.0", "0.03.0",
+                        "0.3.01", "0.3.0\n", "0.4.0", "1.0.0"):
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                gate.comparison_plan(version)
 
 
 class Comparison(unittest.TestCase):
@@ -196,6 +219,7 @@ gate.main()
         self.reject_before_checker("--baseline", self.baseline)
         self.reject_before_checker("--baseline", self.baseline, "--baseline-identity", "0.1.1",
                                    "--release-type", "major")
+        self.reject_before_checker("--baseline", self.baseline, "--release-type", "major")
         result = self.invoke("--baseline", self.baseline, "--release-type", "minor")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("migration-0.2-to-0.3.md", result.stderr)

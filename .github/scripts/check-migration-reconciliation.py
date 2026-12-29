@@ -340,11 +340,12 @@ def main():
 
 def compare(args, identity, *, control=False):
     candidate_version = identity["version"]
-    if candidate_version.startswith("0.3.") and candidate_version != "0.3.0":
+    plan = compatibility.comparison_plan(candidate_version)
+    if plan.compatibility_line == "0.3" and not plan.migration_guide:
         raise ValueError("0.3.x patch candidates require a zero-break patch comparison")
-    detailed = candidate_version == "0.3.0"
-    baseline = compatibility.comparison_baseline(candidate_version) if detailed else "0.1.1"
-    guide_path = Path(compatibility.MIGRATION_GUIDE) if control else args.guide
+    detailed = plan.migration_guide is not None
+    baseline = plan.baseline if detailed else "0.1.1"
+    guide_path = Path(plan.migration_guide) if control and detailed else args.guide
     if detailed and guide_path.resolve() != Path(compatibility.MIGRATION_GUIDE).resolve():
         raise ValueError(f"expected {compatibility.MIGRATION_GUIDE}")
     if not args.baseline.is_file():

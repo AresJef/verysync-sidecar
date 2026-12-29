@@ -311,9 +311,43 @@ class Inventory(unittest.TestCase):
         end = "          done"
         for replacement in ("", "#" + command, "          if false; then\n" + command + "\n          fi",
                             command + " || true", "          exit 0\n" + command,
-                            command.replace("--ci-baseline", "--baseline"), command.replace("1.89.0", "1.99.1")):
+                            command.replace("--candidate ", '--ci-baseline "$RUNNER_TEMP/0.2.0.crate" --candidate '),
+                            command.replace("--candidate ", '--baseline "$RUNNER_TEMP/0.2.0.crate" --candidate '),
+                            command.replace("--candidate ", "--candidate-only --candidate "),
+                            command.replace("1.89.0", "1.99.1")):
+            self.assertNotEqual(command, replacement)
             self.reject_workflow(workflow, command, replacement)
         self.reject_workflow(workflow, end + "\n" + command, command + "\n" + end)
+
+    def test_patch_requires_both_archives_and_the_matching_api_and_host_comparisons(self):
+        workflow = "package-compatibility.yml"
+        source = self.workflows[workflow]
+        self.manifest["package"]["version"] = "0.3.1"
+        with self.assertRaisesRegex(ValueError, "published 0.3.0 pin"):
+            self.check()
+        pins = guard.compatibility.BASELINES
+        digest = "b" * 64
+        self.enterContext(patch.dict(pins, {"0.3.0": ("a" * 40, digest, "c" * 64)}))
+        start = source.index("          curl ", source.index("Compare candidate API"))
+        historical = source[start:source.index('          cd "$GITHUB_WORKSPACE"', start)]
+        active = historical.replace("0.2.0", "0.3.0").replace(pins["0.2.0"][1], digest)
+        old = '--baseline "$RUNNER_TEMP/0.2.0.crate" --baseline-identity 0.2.0 --release-type minor'
+        new = old.replace("0.2.0", "0.3.0").replace("minor", "patch")
+        host = '--ci-baseline "$RUNNER_TEMP/0.3.0.crate" '
+        source = source.replace(historical, historical + active, 1).replace(old, new, 1)
+        source = source.replace("pinned 0.2.0 baseline", "pinned 0.3.0 baseline", 1)
+        self.workflows[workflow] = source.replace("--toolchain 1.89.0 --candidate ",
+                                                  "--toolchain 1.89.0 " + host + "--candidate ", 1)
+        self.check()
+        for original, replacement in (
+            (historical, ""), (active, ""), (digest, "f" * 64),
+            ("pinned 0.3.0 baseline", "pinned 0.2.0 baseline"),
+            (new, new.replace("patch", "minor")), (new, new.replace("0.3.0.crate", "0.2.0.crate")),
+            (new, new.replace("identity 0.3.0", "identity 0.2.0")),
+            (host, ""), (host, host.replace("0.3.0", "0.2.0")), (host, host.replace("--ci-", "--")),
+        ):
+            with self.subTest(original=original, replacement=replacement):
+                self.reject_workflow(workflow, original, replacement)
 
     def test_host_probe_has_one_fixed_location_and_no_tests(self):
         path = ".github/scripts/host_consumer_probe/managed_host.rs"
@@ -470,7 +504,8 @@ class Inventory(unittest.TestCase):
 
     def test_linked_helpers(self):
         check_linked_helpers(self, "check-test-inventory.py",
-                             ("release_domains.py", "run-native-shard.py", "libtest_verify.py"))
+                             ("release_domains.py", "run-native-shard.py", "libtest_verify.py",
+                              "check-control-candidate-compatibility.py", "consumer_harness.py"))
 
     def test_linked_manifest(self):
         with tempfile.TemporaryDirectory() as directory:

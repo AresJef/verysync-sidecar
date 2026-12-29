@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compare a candidate with one exact pinned prior crate in three API profiles."""
 import argparse
+from collections import namedtuple
 from importlib import import_module
 import json
 import os
@@ -38,12 +39,14 @@ CHECKER_PROFILES = {
     "default": "--default-features",
     "all": "--all-features",
 }
+STABLE_CANDIDATE = re.compile(r"0\.[23]\.(?:0|[1-9][0-9]*)")
+ComparisonPlan = namedtuple("ComparisonPlan", "baseline release_type migration_guide host_mode compatibility_line")
 
 
 def candidate_identity(args):
     identity = json.loads(args.identity.read_text(encoding="utf8"))
     version = identity.get("version")
-    if not isinstance(version, str) or not re.fullmatch(r"0\.[23]\.(?:0|[1-9][0-9]*)", version):
+    if not isinstance(version, str) or not STABLE_CANDIDATE.fullmatch(version):
         raise ValueError("expected a stable 0.2.x or 0.3.x candidate")
     if args.candidate.stat().st_size >= 2**21 or sha256(args.candidate) != identity["candidate_crate_sha256"]:
         raise ValueError("candidate package size or checksum differs")
@@ -90,26 +93,36 @@ def check_counts(output):
     return dict(total=total, passed=passed, failed=failed, warnings=warnings, skipped=skipped)
 
 
+def comparison_plan(version):
+    if not isinstance(version, str) or not STABLE_CANDIDATE.fullmatch(version):
+        raise ValueError("expected a stable 0.2.x or 0.3.x candidate")
+    _, minor, patch = map(int, version.split("."))
+    if minor == 2:
+        return ComparisonPlan("0.2.0", "patch", None, "B+C", "0.2")
+    if patch == 0:
+        return ComparisonPlan("0.2.0", "minor", MIGRATION_GUIDE, "C", "0.3")
+    if "0.3.0" not in BASELINES:
+        raise ValueError("0.3.x patches require the published 0.3.0 pin")
+    return ComparisonPlan("0.3.0", "patch", None, "B+C", "0.3")
+
+
 def comparison_baseline(version):
-    if version.startswith("0.3.") and version != "0.3.0":
-        if "0.3.0" not in BASELINES:
-            raise ValueError("0.3.x patches require the published 0.3.0 pin")
-        return "0.3.0"
-    return "0.2.0"
+    return comparison_plan(version).baseline
 
 
 def check(args):
     candidate = candidate_identity(args)
     candidate_version = candidate["version"]
-    baseline = comparison_baseline(candidate_version)
-    if candidate_version == "0.3.0":
-        if args.self_check or args.baseline_identity != baseline or args.release_type == "patch":
-            raise ValueError("0.3.0 requires an external 0.2.0 migration comparison")
+    plan = comparison_plan(candidate_version)
+    baseline = plan.baseline
+    if plan.migration_guide:
+        if args.self_check or args.baseline_identity != baseline or args.release_type != plan.release_type:
+            raise ValueError("0.3.0 requires an external 0.2.0 migration comparison with --release-type minor")
         # Run patch diagnostics even for an intentional break so every finding needs a mapping.
         results = import_module("check-migration-reconciliation").compare(args, candidate, control=True)
         write_report(args, candidate, pinned_baseline(baseline), results, migrated=True)
         return
-    if candidate_version != "0.2.0" and (args.self_check or args.release_type != "patch"):
+    if candidate_version != "0.2.0" and (args.self_check or args.release_type != plan.release_type):
         raise ValueError("patch candidates require an external patch comparison")
     if args.release_type == "patch" and args.baseline_identity != baseline:
         raise ValueError(f"patch comparisons require the published {baseline} baseline")

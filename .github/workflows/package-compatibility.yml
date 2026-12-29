@@ -138,7 +138,7 @@ jobs:
               grep -F '"case": "C-preview-only"' "$proof/output.jsonl"
             )
           done
-          python3 -B -S .github/scripts/check-host-consumers.py --toolchain 1.89.0 --ci-baseline "$RUNNER_TEMP/0.2.0.crate" --candidate "$RUNNER_TEMP/frozen/candidate.crate" --identity "$RUNNER_TEMP/frozen/package.json" --evidence "$RUNNER_TEMP/host-consumers"
+          python3 -B -S .github/scripts/check-host-consumers.py --toolchain 1.89.0 --candidate "$RUNNER_TEMP/frozen/candidate.crate" --identity "$RUNNER_TEMP/frozen/package.json" --evidence "$RUNNER_TEMP/host-consumers"
       - name: Verify packaged upgrade receipt contracts
         shell: bash
         run: |

@@ -18,7 +18,8 @@ import tomllib
 ROOT = Path(__file__).absolute().parents[2]
 SCRIPTS = ROOT / ".github/scripts"
 for helper in (SCRIPTS.parent, SCRIPTS, SCRIPTS / "release_domains.py",
-               SCRIPTS / "run-native-shard.py", SCRIPTS / "libtest_verify.py"):
+               SCRIPTS / "run-native-shard.py", SCRIPTS / "libtest_verify.py",
+               SCRIPTS / "check-control-candidate-compatibility.py", SCRIPTS / "consumer_harness.py"):
     info = helper.lstat()
     if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         sys.exit(f"{helper.relative_to(ROOT).as_posix()}:1 [link] linked guard input")
@@ -26,6 +27,7 @@ for helper in (SCRIPTS.parent, SCRIPTS, SCRIPTS / "release_domains.py",
 from release_domains import CLOSE, RESOURCE, literal, tokens
 
 native = import_module("run-native-shard")
+compatibility = import_module("check-control-candidate-compatibility")
 GITHUB = ROOT / ".github"
 HOST_PROBE = ".github/scripts/host_consumer_probe/managed_host.rs"
 WIRE = ".github/diagnostics/hyperv-wire"
@@ -758,7 +760,7 @@ def selectors(workflows, manifest, policy, crates):
     require(bindings == expected, "missing diagnostic copies")
     same(set(selected["package-compatibility.yml", "package"]),
          {"control_reliability_engine", *(target for target, _ in PACKAGE_TESTS)}, "package consumers")
-    package_consumers(jobs, policy["ignored"])
+    package_consumers(jobs, policy["ignored"], manifest["package"]["version"])
     return jobs, selected
 
 
@@ -825,14 +827,45 @@ def production_evidence(lines, expected):
     require(not stack and not pending, "missing unconditional production evidence")
 
 
-def package_consumers(jobs, entries):
+def package_consumers(jobs, entries, version):
     key = "package-compatibility.yml", "package"
     registered = {(e["target"], e["name"]) for e in entries if e["caller_kind"] == "package_consumer"}
     same(registered, PACKAGE_TESTS, "ignored package consumers")
+    plan = compatibility.comparison_plan(version)
+    step_name = f"Compare candidate API against pinned {plan.baseline} baseline and fetch migration inputs"
+    comparison = mandatory(jobs, key, step_name, [])
+    # Historical replay still consumes 0.2.0 when the active comparison advances.
+    setup = ['cd "$RUNNER_TEMP"']
+    for pin in dict.fromkeys(("0.2.0", plan.baseline)):
+        digest = compatibility.BASELINES[pin][1]
+        setup.extend([
+            'curl --fail --silent --show-error --location --max-time 40  '
+            f'https://static.crates.io/crates/verysync-sidecar/verysync-sidecar-{pin}.crate -o {pin}.crate',
+            f"echo '{digest}  {pin}.crate' | shasum -a 256 -c -",
+            f"tar -xzf {pin}.crate",
+            f"cargo +1.99.1 fetch --manifest-path verysync-sidecar-{pin}/Cargo.toml --locked",
+        ])
+    setup.append('cd "$GITHUB_WORKSPACE"')
+    checker = "python3 -B .github/scripts/check-control-candidate-compatibility.py"
+    # The step parser leaves two spaces at each continued shell line.
+    command = "  ".join([
+        checker,
+        '--candidate "$RUNNER_TEMP/frozen/candidate.crate" --identity "$RUNNER_TEMP/frozen/package.json"',
+        f'--baseline "$RUNNER_TEMP/{plan.baseline}.crate" --baseline-identity {plan.baseline} '
+        f'--release-type {plan.release_type}',
+        '--checker "$VERYSYNC_SEMVER_CHECKER"',
+        '--cargo "$(command -v cargo)" --parent "$RUNNER_TEMP" --evidence "$RUNNER_TEMP/api-baseline"',
+    ])
+    setup.append(command)
+    require(comparison[:len(setup)] == setup and sum(checker in line for line in comparison) == 1,
+            "invalid package comparison or baseline inputs")
+
     lines = mandatory(jobs, key, "Build clean MSRV consumers and exercise packaged examples", [])
-    host = (
-        'python3 -B -S .github/scripts/check-host-consumers.py --toolchain 1.89.0 '
-        '--ci-baseline "$RUNNER_TEMP/0.2.0.crate" --candidate "$RUNNER_TEMP/frozen/candidate.crate" '
+    host = 'python3 -B -S .github/scripts/check-host-consumers.py --toolchain 1.89.0 '
+    if plan.host_mode == "B+C":
+        host += f'--ci-baseline "$RUNNER_TEMP/{plan.baseline}.crate" '
+    host += (
+        '--candidate "$RUNNER_TEMP/frozen/candidate.crate" '
         '--identity "$RUNNER_TEMP/frozen/package.json" --evidence "$RUNNER_TEMP/host-consumers"'
     )
     require(lines[-1:] == [host], "missing unconditional host consumers")

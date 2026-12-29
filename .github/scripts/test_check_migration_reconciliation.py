@@ -318,7 +318,10 @@ class MigrationCandidate(unittest.TestCase):
         self.commands.side_effect = None
         self.commands.return_value = subprocess.CompletedProcess([], 100, banner + OUTPUT)
         argv = self.argv[:5] + self.argv[7:] + ["--identity", str(self.identity), "--cargo", "cargo",
-                                               "--parent", str(self.root), "--release-type", "major"]
+                                               "--parent", str(self.root), "--release-type", "minor"]
+        with patch("sys.argv", argv[:-1] + ["major"]), self.assertRaisesRegex(ValueError, "0.3.0 requires"):
+            compat.main()
+        self.commands.assert_not_called()
         with patch("sys.argv", argv):
             compat.main()
         commands = [call.args[0] for call in self.commands.call_args_list]
