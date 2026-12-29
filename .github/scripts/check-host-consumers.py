@@ -75,17 +75,18 @@ def require_external_baseline(baseline):
 
 
 def select_packages(plan, baseline, candidate_only=False):
+    require(plan is not None, "missing candidate plan")
     if candidate_only:
-        require(plan and baseline is None, "editing mode requires only a candidate")
+        require(baseline is None, "editing mode requires only a candidate")
         require(plan.host_mode == "C" or plan.compatibility_line == "0.2",
                 "patch candidate requires an external baseline")
         return ["C"]
-    if plan and plan.host_mode == "C":
+    if plan.host_mode == "C":
         require(baseline is None, "candidate-only host mode rejects a host baseline")
         return ["C"]
     require(baseline is not None, "missing external baseline archive")
     require_external_baseline(baseline)
-    return ["B", "C"] if plan else ["B"]
+    return ["B", "C"]
 
 
 def package_pins(root):
@@ -935,16 +936,16 @@ def check(args):
     if args.ci_baseline is not None:
         require(args.candidate and args.identity and not (args.baseline or args.smoke or args.candidate_only),
                 "CI baseline requires a candidate pair and no other mode")
-    require(bool(args.candidate) == bool(args.identity), "candidate and identity must be paired")
     baseline = args.ci_baseline or args.baseline
-    identity = compat.candidate_identity(args) if args.candidate and not args.smoke else None
-    plan = compat.comparison_plan(identity["version"]) if identity else None
     if args.smoke:
-        require(not (baseline or args.candidate or args.candidate_only), "smoke runs alone")
+        require(not (baseline or args.candidate or args.identity or args.candidate_only), "smoke runs alone")
+        plan = None
         labels = []
     else:
+        require(args.candidate and args.identity, "host checks require --candidate and --identity")
+        identity = compat.candidate_identity(args)
+        plan = compat.comparison_plan(identity["version"])
         labels = select_packages(plan, baseline, args.candidate_only)
-    baseline_version = plan.baseline if plan else "0.2.0"
     commit, tree = checkout()
     target = REPOSITORY / "target"
     target.mkdir(exist_ok=True)
@@ -962,7 +963,7 @@ def check(args):
             package = scratch / label
             package.mkdir(mode=0o700)
             if label == "B":
-                sources[label] = compat.unpack_baseline(baseline, package / "archive", baseline_version)
+                sources[label] = compat.unpack_baseline(baseline, package / "archive", plan.baseline)
             else:
                 sources[label] = compat.unpack_clean(args.candidate, package / "archive", identity)
         probe = build(scratch / "probe", REPOSITORY, args.toolchain)
@@ -972,7 +973,7 @@ def check(args):
         report["smoke"] = dict(commands=["version", "generate", "device-id", "serve"],
                                lock_held=True, lock_released=True, shutdown_posts=1, exit=0)
         if sources:
-            examples_from = sources.get("C") or sources["B"]
+            examples_from = sources["C"]
             document = (examples_from / "docs/public/control-preview.md").read_text(encoding="utf8")
         for label, source in sources.items():
             package = scratch / label
@@ -980,8 +981,8 @@ def check(args):
             bins = build(project, source, args.toolchain, examples_from=examples_from)
             records = matrix(package, bins, probe, markers, document)
             report["packages"][label] = dict(
-                version=baseline_version if label == "B" else identity["version"],
-                crate_sha256=compat.BASELINES[baseline_version][1] if label == "B"
+                version=plan.baseline if label == "B" else identity["version"],
+                crate_sha256=compat.BASELINES[plan.baseline][1] if label == "B"
                 else identity["candidate_crate_sha256"],
                 source_lock_sha256=sha256(source / "Cargo.lock"),
                 consumer_lock_sha256=sha256(project / "Cargo.lock"),

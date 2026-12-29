@@ -36,19 +36,21 @@ class FastChecks(unittest.TestCase):
         archive = Path("..") / "published.crate"
         for mode, flags, version in (("hosts", [], "1.89.0"), ("hosts", ["--toolchain", "1.99.1"], "1.99.1"),
                                      ("local", [], "1.89.0")):
-            argv = ["fast", mode, *flags, "--baseline", str(archive)]
+            argv = ["fast", mode, *flags, "--candidate", "candidate.crate", "--identity", "package.json",
+                    "--baseline", str(archive)]
             with self.subTest(mode=mode, flags=flags), patch.object(fast.sys, "argv", argv), \
                     patch.object(fast, "local") as local, patch.object(fast.subprocess, "run") as run:
                 fast.main()
                 run.assert_called_once_with(
                     [fast.sys.executable, "-B", "-S", fast.SCRIPTS / "check-host-consumers.py",
-                     "--toolchain", version, "--baseline", archive.absolute()], cwd=fast.ROOT, check=True)
+                     "--toolchain", version, "--candidate", Path("candidate.crate").absolute(),
+                     "--identity", Path("package.json").absolute(), "--baseline", archive.absolute()], cwd=fast.ROOT, check=True)
                 if mode == "local":
                     local.assert_called_once_with(fast.VERSIONS)
                 else:
                     local.assert_not_called()
 
-    def test_candidate_dispatch_requires_an_exclusive_pair(self):
+    def test_host_inputs_require_a_candidate_pair(self):
         candidate = ["--candidate", "candidate.crate"]
         identity = ["--identity", "package.json"]
         baseline = ["--baseline", "published.crate"]
@@ -61,7 +63,7 @@ class FastChecks(unittest.TestCase):
                     [fast.sys.executable, "-B", "-S", fast.SCRIPTS / "check-host-consumers.py",
                      "--toolchain", "1.89.0", "--candidate", Path(candidate[1]).absolute(),
                      "--identity", Path(identity[1]).absolute()], cwd=fast.ROOT, check=True)
-            for flags in (candidate, identity, baseline + identity, baseline + candidate + identity):
+            for flags in (baseline, candidate, identity, baseline + identity, baseline + candidate):
                 with self.subTest(mode=mode, flags=flags), patch.object(fast.sys, "argv", argv + flags), \
                         patch.object(fast.sys, "stderr", io.StringIO()), patch.object(fast, "local") as local, \
                         patch.object(fast.subprocess, "run") as run, self.assertRaises(SystemExit) as error:
@@ -79,13 +81,14 @@ class FastChecks(unittest.TestCase):
                 self.assertIn("cargo", call.args[0])
                 self.assertNotIn("--baseline", call.args[0])
 
-    def test_hosts_rejects_missing_or_internal_baseline(self):
+    def test_hosts_rejects_missing_pair_at_parse_time(self):
         for extra in ([], ["--baseline", str(fast.ROOT / "Cargo.toml")]):
             with self.subTest(extra=extra):
                 result = subprocess.run([fast.sys.executable, "-B", "-S", fast.__file__, "hosts", *extra],
                                         cwd=fast.ROOT, capture_output=True, timeout=20)
-                self.assertEqual(result.returncode, 1 if extra else 2)
-                self.assertIn(b"baseline", result.stderr)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(b"--candidate", result.stderr)
+                self.assertIn(b"--identity", result.stderr)
 
     def test_counts_only_explicit_cargo_targets(self):
         for command, count, doc in (

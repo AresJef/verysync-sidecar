@@ -29,7 +29,30 @@ class HostConsumers(unittest.TestCase):
         self.enterContext(patch.object(driver, "REPOSITORY", repository))
         return repository, external
 
-    def test_external_baseline_only(self):
+    def test_incomplete_candidate_rejected_before_archive_access_or_build(self):
+        repository, external = self.baseline_layout()
+        archive = external / "published.crate"
+        archive.touch()
+        baseline = ["--baseline", str(archive)]
+        candidate = ["--candidate", "candidate.crate"]
+        identity = ["--identity", "package.json"]
+        with chdir(repository), patch.object(driver.compat, "candidate_identity") as verify, \
+                patch.object(driver.compat, "unpack_baseline") as published, \
+                patch.object(driver.compat, "unpack_clean") as unpack, patch.object(driver, "build") as build:
+            for flags in ([], baseline, candidate, identity, baseline + candidate, baseline + identity):
+                with self.subTest(flags=flags), patch.object(driver.sys, "argv", ["hosts", *flags]), \
+                        redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(driver.main(), 1)
+                    reason = json.loads(errors.getvalue())["error"]
+                    self.assertIn("--candidate", reason)
+                    self.assertIn("--identity", reason)
+                    verify.assert_not_called()
+                    published.assert_not_called()
+                    unpack.assert_not_called()
+                    build.assert_not_called()
+
+    def test_external_baseline_for_paired_check(self):
+        plan = driver.compat.comparison_plan("0.2.0")
         repository, external = self.baseline_layout()
         inside = repository / "inside.crate"
         inside.touch()
@@ -37,12 +60,12 @@ class HostConsumers(unittest.TestCase):
         alias.symlink_to(inside)
         for path in (inside, alias, external / "missing"):
             with self.subTest(path=path), self.assertRaises(ValueError):
-                driver.select_packages(None, path)
+                driver.select_packages(plan, path)
         archive = external / "baseline.crate"
         archive.write_bytes(b"incorrect checksum")
-        self.assertEqual(driver.select_packages(None, archive), ["B"])
+        self.assertEqual(driver.select_packages(plan, archive), ["B", "C"])
         with chdir(repository):
-            self.assertEqual(driver.select_packages(None, Path("../published/baseline.crate")), ["B"])
+            self.assertEqual(driver.select_packages(plan, Path("../published/baseline.crate")), ["B", "C"])
         with self.assertRaises(ValueError):
             driver.compat.unpack_baseline(archive, self.root / "unpacked", "0.2.0")
 
@@ -59,7 +82,7 @@ class HostConsumers(unittest.TestCase):
         incoming.symlink_to(inside)
         for source in (inside, incoming):
             with self.subTest(source=source), self.assertRaises(driver.ContractError):
-                driver.select_packages(None, source)
+                driver.select_packages(driver.compat.comparison_plan("0.2.0"), source)
         archive = external / "published.crate"
         archive.touch()
         # The resolved file is external. Only the lexical ancestor identifies the checkout.
@@ -69,8 +92,8 @@ class HostConsumers(unittest.TestCase):
         with chdir(repository), patch.object(driver.compat, "candidate_identity", return_value={"version": "0.2.0"}), \
                 patch.object(driver, "checkout", return_value=("commit", "tree")), \
                 patch.object(driver.compat, "unpack_baseline") as unpack, patch.object(driver, "build") as build:
-            for flags in (["--baseline", str(path)],
-                          ["--ci-baseline", str(path), "--candidate", "candidate", "--identity", "id"]):
+            for option in ("--baseline", "--ci-baseline"):
+                flags = [option, str(path), "--candidate", "candidate", "--identity", "id"]
                 with self.subTest(flags=flags), patch.object(driver.sys, "argv", ["hosts", *flags]), \
                         redirect_stderr(io.StringIO()):
                     self.assertEqual(driver.main(), 1)
@@ -83,7 +106,7 @@ class HostConsumers(unittest.TestCase):
         archive.touch()
         repository.rmdir()
         with self.assertRaises(driver.ContractError):
-            driver.select_packages(None, archive)
+            driver.select_packages(driver.compat.comparison_plan("0.2.0"), archive)
 
     def test_matrix_version_policy(self):
         _, external = self.baseline_layout()

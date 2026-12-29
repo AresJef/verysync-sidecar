@@ -113,10 +113,11 @@ verifiers used by [repository hygiene](../../.github/workflows/repo-hygiene.yml)
   iteration. Complete Quality separately, including the networked audit.
 - For 0.3.0 run `python3 -B -S .github/scripts/run-fast-checks.py hosts --candidate <C.crate> --identity <package.json>`.
   Cache locked dependencies first. The offline driver defaults to Rust 1.89.0.
-  Use `--baseline <external-0.2.0.crate>` alone for a historical B-only check.
-  Either input form also runs once after the selected `local` toolchains.
-  Plain `local` needs no archive. For 0.3.1 and later 0.3.x patches, run
+  Omit `--baseline` for 0.3.0. For later 0.3.x patches, add
+  `--baseline <external-0.3.0.crate>` for
   [the paired host check](release-and-packaging.md#source-and-package-boundaries).
+  With the same inputs, `local` runs the host check once after the selected
+  toolchains. Plain `local` needs no archive.
   Do not claim 0.2.0 consumer parity without an independent B pass.
   `host_consumer_probe/managed_host.rs` simulates the managed process on loopback.
   These checks provide no evidence of official engine effects.
