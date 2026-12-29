@@ -10,7 +10,9 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import secrets
+import stat
 import shutil
 import subprocess
 import sys
@@ -40,7 +42,11 @@ class OwnedVolume:
         self.root = parent.resolve(strict=True) / ("vs-bounded-" + self.nonce)
         self.root.mkdir(mode=0o700)
         self.mount = self.root / "volume"
-        self.mount.mkdir()
+        self.letter = None
+        self.binding = None
+        self.image_identity = None
+        if sys.platform != "win32":
+            self.mount.mkdir()
         self.evidence = evidence
         self.image = self.root / ("owned.vhd" if sys.platform == "win32" else "owned.dmg")
         self.source = "verysync-owned-" + self.nonce
@@ -111,6 +117,8 @@ class OwnedVolume:
 
     def storage_command(self, operation):
         env = dict(os.environ, VERYSYNC_OWNED_VHD_QUERY=str(self.image))
+        env.update(VERYSYNC_OWNED_LETTER=self.letter or "", VERYSYNC_OWNED_DIRECTORY=str(self.mount),
+                   VERYSYNC_OWNED_BINDING=json.dumps(self.binding))
         script = ("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; "
                   + operation)
         try:
@@ -140,6 +148,143 @@ class OwnedVolume:
             raise RuntimeError(f"Cannot verify the owned VHD: {error}") from error
         return info["Attached"]
 
+    def used_letters(self):
+        output = self.storage_command(
+            "ConvertTo-Json -Compress -InputObject @([Environment]::GetLogicalDrives())"
+        )
+        drives = json.loads(output)
+        if not isinstance(drives, list) or not drives or not all(
+                isinstance(d, str) and re.fullmatch(r"[A-Za-z]:\\", d) for d in drives):
+            raise RuntimeError("unknown Windows drive inventory")
+        return {drive[0].upper() for drive in drives}
+
+    def free_letter(self):
+        used = self.used_letters()
+        for letter in "ZYXWVUTSRQPONMLKJIHGFED":
+            if letter not in used:
+                return letter
+        raise RuntimeError("no free drive letter for the owned VHD")
+
+    def windows_binding(self, assigned=True):
+        # Traverse both directions. A matching label or a small drive alone
+        # never authorizes writing to a volume or removing an access path.
+        script = r"""
+        $image = Get-DiskImage -ImagePath $env:VERYSYNC_OWNED_VHD_QUERY
+        $disk = @($image | Get-Disk)
+        $part = @($disk | Get-Partition)
+        $vol = @($part | Get-Volume)
+        if (!$image.Attached -or $disk.Count -ne 1 -or $part.Count -ne 1 -or $vol.Count -ne 1) {
+            throw 'ambiguous VHD topology'
+        }
+        $binding = @{
+            ImagePath=$image.ImagePath; Device=$image.DevicePath; Disk=$disk[0].Number
+            PartitionDisk=$part[0].DiskNumber; Partition=$part[0].PartitionNumber
+            Volume=$vol[0].UniqueId; Access=@($part[0].AccessPaths)
+            Letter=[string]$part[0].DriveLetter; Filesystem=$vol[0].FileSystem
+        }
+        """
+        if assigned:
+            script += r"""
+            $reverse = @(Get-Partition -DriveLetter $env:VERYSYNC_OWNED_LETTER)
+            $drive = @(Get-Volume -DriveLetter $env:VERYSYNC_OWNED_LETTER)
+            if ($reverse.Count -ne 1 -or $drive.Count -ne 1) { throw 'ambiguous drive' }
+            $binding.ReverseDisk=$reverse[0].DiskNumber
+            $binding.ReversePartition=$reverse[0].PartitionNumber
+            $binding.ReverseVolume=$drive[0].UniqueId
+            """
+        info = json.loads(self.storage_command(script + "ConvertTo-Json -Compress -InputObject $binding"))
+        if not isinstance(info, dict) or info.get("ImagePath") != str(self.image):
+            raise RuntimeError("unexpected VHD image")
+        disk, part, volume = info.get("Disk"), info.get("Partition"), info.get("Volume")
+        if (type(disk) is not int or disk < 0 or type(part) is not int or part <= 0
+                or info.get("Device") != rf"\\.\PhysicalDrive{disk}"
+                or type(info.get("PartitionDisk")) is not int or info["PartitionDisk"] != disk
+                or info.get("Filesystem") != "NTFS" or not isinstance(volume, str)
+                or not re.fullmatch(r"\\\\\?\\Volume\{[0-9a-fA-F-]{36}\}\\", volume)):
+            raise RuntimeError("invalid VHD disk, partition or volume")
+        paths = [volume]
+        if assigned:
+            paths.append(self.letter + ":\\")
+            if (info.get("Letter") != self.letter or info.get("ReverseVolume") != volume
+                    or type(info.get("ReverseDisk")) is not int or info["ReverseDisk"] != disk
+                    or type(info.get("ReversePartition")) is not int or info["ReversePartition"] != part):
+                raise RuntimeError("drive does not identify the owned partition")
+        elif info.get("Letter") not in ("", "\0"):
+            raise RuntimeError("unexpected drive after removal")
+        if info.get("Access") not in (paths, paths[::-1]):
+            raise RuntimeError("unexpected VHD access paths")
+        return {"disk": disk, "partition": part, "volume": volume, "letter": self.letter}
+
+    def check_windows_directory(self):
+        root = Path(self.letter + ":\\")
+        if self.mount != root / self.source:
+            raise RuntimeError("unexpected VHD fixture path")
+        for path in (root, self.mount):
+            metadata = path.lstat()
+            if not stat.S_ISDIR(metadata.st_mode) or metadata.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise RuntimeError("unsafe VHD directory")
+
+    def attach_windows(self):
+        self.letter = self.free_letter()
+        self.attach_vhd([
+            f'create vdisk file="{self.image}" maximum=32 type=expandable',
+            f'select vdisk file="{self.image}"', "attach vdisk",
+            "create partition primary", "format fs=ntfs quick label=VerySyncOwned",
+            f"assign letter={self.letter}",
+        ])
+        if not self.windows_image():
+            raise RuntimeError("owned VHD did not attach")
+        self.image_identity = self.image.stat()
+        self.binding = self.windows_binding()
+        root = Path(self.letter + ":\\")
+        self.mount = root / self.source
+        if root.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise RuntimeError("unsafe VHD root")
+        # Create with a protected owner-only DACL even on Python before 3.13.
+        self.storage_command(r"""
+            $path = $env:VERYSYNC_OWNED_DIRECTORY
+            if (Test-Path -LiteralPath $path) { throw 'fixture already exists' }
+            $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+            $acl = New-Object Security.AccessControl.DirectorySecurity
+            $acl.SetAccessRuleProtection($true,$false)
+            $acl.SetOwner($sid)
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+                $sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+            [IO.Directory]::CreateDirectory($path,$acl) | Out-Null
+            $actual = Get-Acl -LiteralPath $path
+            if (!$actual.AreAccessRulesProtected -or $actual.Access.Count -ne 1 -or
+                $actual.Access[0].IdentityReference.Translate([Security.Principal.SecurityIdentifier]) -ne $sid) {
+                throw 'unexpected fixture ACL'
+            }
+        """)
+        self.check_windows_directory()
+        if self.windows_binding() != self.binding:
+            raise RuntimeError("VHD changed during directory creation")
+
+    def release_letter(self):
+        if (not self.binding or not self.image_identity
+                or not os.path.samestat(self.image_identity, self.image.lstat())
+                or self.windows_binding() != self.binding):
+            raise RuntimeError("unconfirmed VHD assignment")
+        self.check_windows_directory()
+        marker = self.mount / "owned-volume.txt"
+        if marker.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT or marker.read_bytes() != self.nonce.encode():
+            raise RuntimeError("unexpected VHD sentinel")
+        # Select by image again at mutation time. Never remove by letter alone.
+        self.storage_command(r"""
+            $expected = $env:VERYSYNC_OWNED_BINDING | ConvertFrom-Json
+            $p = @(Get-DiskImage -ImagePath $env:VERYSYNC_OWNED_VHD_QUERY | Get-Disk | Get-Partition)
+            if ($p.Count -ne 1 -or $p[0].DiskNumber -ne $expected.disk -or
+                $p[0].PartitionNumber -ne $expected.partition -or $p[0].DriveLetter -ne $expected.letter -or
+                ($p[0] | Get-Volume).UniqueId -ne $expected.volume) { throw 'VHD changed' }
+            $p[0] | Remove-PartitionAccessPath -AccessPath ($expected.letter + ':\') -Confirm:$false
+        """)
+
+    def verify_released(self):
+        if (self.letter in self.used_letters() or self.windows_binding(assigned=False) != self.binding
+                or not os.path.samestat(self.image_identity, self.image.lstat())):
+            raise RuntimeError("VHD letter release unconfirmed")
+
     def detach_windows_image(self):
         binary = os.environ.get("VERYSYNC_TEST_BINARY")
         if not binary or not Path(binary).is_absolute() or not Path(binary).is_file():
@@ -152,12 +297,16 @@ class OwnedVolume:
             raise RuntimeError(f"Private engine inventory is not empty: {processes}. Retaining the VHD.")
 
         attached = self.windows_image()
+        if not attached:
+            raise RuntimeError("unexpected detached VHD before cleanup")
+        self.release_letter()
         first_failure = None
         for delay in (0, 1, 2, 4):
             if attached is not True:
                 break
             if delay:
                 time.sleep(delay)
+            self.verify_released()
             try:
                 self.storage_command("Dismount-DiskImage -ImagePath $env:VERYSYNC_OWNED_VHD_QUERY")
             except RuntimeError as error:
@@ -173,6 +322,9 @@ class OwnedVolume:
                 first_failure = "Dismount-DiskImage exited 0 but the VHD remained attached"
         if attached is not False:
             raise RuntimeError(f"VHD detachment is unconfirmed. First failure: {first_failure}")
+
+        if self.letter in self.used_letters():
+            raise RuntimeError("drive letter still occupied after detach")
 
     def attach(self):
         if sys.platform == "linux":
@@ -190,20 +342,17 @@ class OwnedVolume:
             if not self.mac_image():
                 raise RuntimeError("owned disk image did not attach")
         else:
-            self.attach_vhd([
-                f'create vdisk file="{self.image}" maximum=32 type=expandable',
-                f'select vdisk file="{self.image}"', "attach vdisk",
-                "create partition primary", "format fs=ntfs quick label=VerySyncOwned",
-                f'assign mount="{self.mount}"',
-            ])
-            if not self.windows_image():
-                raise RuntimeError("owned VHD did not attach")
+            self.attach_windows()
         usage = shutil.disk_usage(self.mount)
         if not 4 * 1024**2 <= usage.total <= 40 * 1024**2 or usage.free < 2 * 1024**2:
             raise RuntimeError("actual capacity is not bounded; refuse payload creation")
-        (self.mount / "owned-volume.txt").write_text(self.nonce, encoding="ascii")
+        marker = self.mount / "owned-volume.txt"
+        with marker.open("x", encoding="ascii") as output:
+            output.write(self.nonce)
+        if marker.read_bytes() != self.nonce.encode():
+            raise RuntimeError("volume marker readback failed")
         return {"capacity_bytes": usage.total, "free_bytes": usage.free,
-                "mount": str(self.mount), "image": str(self.image) if self.image.exists() else None}
+                "mount": str(self.mount), "assignment": self.binding, "image": str(self.image) if self.image.exists() else None}
 
     def cleanup(self):
         if sys.platform == "linux":
@@ -216,16 +365,13 @@ class OwnedVolume:
                 self.command(["/usr/bin/hdiutil", "detach", self.device])
             if self.mac_image():
                 raise RuntimeError("owned disk image is still attached")
-        elif self.image.exists():
+        elif self.image.exists() or self.letter is not None:
             if self.image.is_symlink() or not self.image.is_file():
                 raise RuntimeError("Cannot verify the owned VHD file. Retaining the fixture.")
             self.detach_windows_image()
         # No recursive deletion across a mount point. Failure leaves evidence
         # and the owned image for diagnosis instead of touching another volume.
-        # A detached Windows volume may leave a dangling directory mount point:
-        # exists() follows its missing target and is false, while lexists() still
-        # observes our exact entry. rmdir removes only that entry after detach.
-        if os.path.lexists(self.mount):
+        if sys.platform != "win32" and os.path.lexists(self.mount):
             self.mount.rmdir()
         children = list(self.root.iterdir())
         for child in children:
@@ -270,6 +416,8 @@ def main():
             volume.cleanup()
         finally:
             report["cleanup_verified"] = volume.cleanup_verified
+            if sys.platform == "win32":
+                report["assignment"] = volume.binding
             (args.evidence_dir / "bounded-filesystem-result.json").write_text(json.dumps(report, indent=2) + "\n")
             print(json.dumps(report))
 

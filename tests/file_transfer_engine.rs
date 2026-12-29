@@ -102,7 +102,63 @@ async fn verified_upload_native_checks_destination_bytes_without_replacing_an_ex
 #[tokio::test]
 async fn public_owned_process_failure_retains_partial_download_and_recovers_explicitly(
 ) -> TestResult {
+    check_process_failure(false).await?;
+    #[cfg(unix)]
+    check_process_failure(true).await?;
+    Ok(())
+}
+
+async fn observe_download<T>(
+    path: &Path,
+    total: u64,
+    task: &tokio::task::JoinHandle<T>,
+) -> TestResult<(std::fs::File, u64)> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            assert!(!task.is_finished(), "download ended before interruption");
+            match resource_faults::open_pattern(path) {
+                Ok(file) => {
+                    let len = file.metadata()?.len();
+                    assert!(len < total);
+                    if len > 0 {
+                        return Ok((file, len));
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await?
+}
+
+async fn verify_observation(file: std::fs::File, bytes: u64, pattern: &[u8]) -> TestResult {
+    let pattern = pattern.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let (read, _) = resource_faults::verify_reader(file.take(bytes), &pattern, bytes)?;
+        assert_eq!(read, bytes);
+        Ok(())
+    })
+    .await?
+}
+
+fn assert_removed(path: &Path) -> TestResult {
+    assert!(path.parent().unwrap().metadata()?.is_dir());
+    assert_eq!(
+        std::fs::symlink_metadata(path).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    Ok(())
+}
+
+async fn check_process_failure(shared: bool) -> TestResult {
     let root = tempfile::Builder::new().prefix("vpf-").tempdir()?.keep();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+    }
     let state = root.join("core");
     println!("native process fault phase: before_initial_start");
     let start_options = options(&state)?;
@@ -120,7 +176,15 @@ async fn public_owned_process_failure_retains_partial_download_and_recovers_expl
         tokio::task::spawn_blocking(move || resource_faults::write_pattern(&generated, total))
             .await??;
     println!("native process fault phase: synthetic_source_ready");
-    let output = root.join("interrupted-download.bin");
+    let parent = root.join("output");
+    std::fs::create_dir(&parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if shared { 0o755 } else { 0o700 };
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(mode))?;
+    }
+    let output = parent.join("interrupted-download.bin");
     let path = volume
         .child(&verysync_sidecar::files::PathSegment::parse("owned-process-source.bin").unwrap())?;
     let client = core.client().clone();
@@ -141,40 +205,39 @@ async fn public_owned_process_failure_retains_partial_download_and_recovers_expl
             )
             .await
     });
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if let Ok(metadata) = tokio::fs::metadata(&output).await {
-                if metadata.len() > 0 {
-                    assert!(
-                        metadata.len() < total,
-                        "must inject a real inflight process failure"
-                    );
-                    break;
-                }
-            }
-            assert!(
-                !download.is_finished(),
-                "download completed before the failure boundary"
-            );
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await?;
+    let (observer, observed) = observe_download(&output, total, &download).await?;
     let exit = core
         .force_stop(verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(10)).unwrap())
         .await?;
     assert!(exit.forced && exit.tree_stopped && exit.state_released);
     println!("native process fault phase: actual_owned_force_stop_verified");
     let result = tokio::time::timeout(Duration::from_secs(10), download).await??;
+    let error = result.expect_err("interrupted download completed");
     assert!(
         matches!(
-            result,
-            Err(Error::Transport { .. }) | Err(Error::PreconditionFailed { .. })
+            error,
+            Error::Transport { .. }
+                | Error::PreconditionFailed {
+                    condition: verysync_sidecar::operation::Precondition::TransferContract,
+                    ..
+                }
         ),
-        "a truncated native connection must remain a transport/integrity failure: {result:?}"
+        "unexpected interruption: {error:?}"
     );
-    let (retained, _) = verify_fault_pattern(&output, &pattern, total).await?;
-    assert!(retained > 0 && retained < total);
+    verify_observation(observer, observed, &pattern).await?;
+    let retained = if shared {
+        assert!(matches!(
+            error.secondary_error(),
+            Some(Error::LocalIo { source, .. }) if source.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        let prefix = verify_fault_pattern(&output, &pattern, total).await?;
+        assert!((observed..total).contains(&prefix.0));
+        Some(prefix)
+    } else {
+        assert!(error.secondary_error().is_none());
+        assert_removed(&output)?;
+        None
+    };
     assert_eq!(
         verify_fault_pattern(&source, &pattern, total).await?,
         (total, expected)
@@ -222,10 +285,14 @@ async fn public_owned_process_failure_retains_partial_download_and_recovers_expl
         verify_fault_pattern(&recovered, &pattern, total).await?,
         (total, expected)
     );
-    assert_eq!(
-        verify_fault_pattern(&output, &pattern, total).await?.0,
-        retained
-    );
+    if let Some(prefix) = retained {
+        assert_eq!(
+            verify_fault_pattern(&output, &pattern, total).await?,
+            prefix
+        );
+    } else {
+        assert_removed(&output)?;
+    }
     assert!(
         std::fs::read(state.join("setting.dat"))? == config,
         "private settings mismatch"
@@ -244,10 +311,11 @@ async fn public_owned_process_failure_retains_partial_download_and_recovers_expl
         "native process failure recovery evidence: {}",
         serde_json::json!({
         "actual_nonempty_inflight_download":true,"actual_exact_owned_tree_force_stop":true,
-        "actual_truncated_connection_is_error":true,"retained_prefix_bytes":retained,"source_bytes":total,
+        "actual_truncated_connection_is_error":true,"observed_prefix_bytes":observed,"retained_prefix_bytes":retained.map(|p| p.0),
+        "cleanup_refused":error.secondary_error().is_some(),"source_bytes":total,
         "actual_source_and_configuration_unchanged":true,"explicit_restart_preserved_identity":true,
         "actual_new_root_process":true,"explicit_new_destination_download_complete_and_hashed":true,
-        "old_partial_output_preserved":true,"actual_recovered_normal_tree_exit":true})
+        "old_partial_output_preserved":retained.is_some(),"actual_recovered_normal_tree_exit":true})
     );
     std::fs::remove_dir_all(root)?;
     Ok(())
@@ -1351,6 +1419,11 @@ async fn public_inflight_cancellation_retains_explicit_partial_outputs_and_owned
 {
     use std::io::Write;
     let root = tempfile::Builder::new().prefix("vfc-").tempdir()?.keep();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+    }
     let mut core = ManagedInstance::start(options(&root.join("c"))?).await?;
     let (profile, volume, _relative_base) = mount(&core).await?;
     let block: Vec<_> = (0..65536).map(|i| (i % 251) as u8).collect();
@@ -1386,24 +1459,18 @@ async fn public_inflight_cancellation_retains_explicit_partial_outputs_and_owned
             )
             .await
     });
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if let Ok(meta) = tokio::fs::metadata(&output).await {
-                if meta.len() > 0 {
-                    assert!(meta.len() < total);
-                    break;
-                }
-            }
-            assert!(
-                !download.is_finished(),
-                "download completed before inflight observation"
-            );
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await?;
+    let (observer, observed) = observe_download(&output, total, &download).await?;
     download.abort();
     assert!(download.await.unwrap_err().is_cancelled());
+    verify_observation(observer, observed, &block).await?;
+    // A submitted blocking write can still own the file after the join.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while output.try_exists()? {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_removed(&output)
+    })
+    .await??;
     core.client().system_status().await?;
     let target = volume
         .clone()
@@ -1483,7 +1550,7 @@ async fn public_inflight_cancellation_retains_explicit_partial_outputs_and_owned
 
     let exit = crate::lifecycle::shutdown(&mut core).await?;
     assert!(exit.tree_stopped && !exit.forced && exit.code == Some(0));
-    let downloaded = std::fs::read(&output)?;
+    assert_removed(&output)?;
     let uploaded = match std::fs::read(&native) {
         Ok(bytes) => Some(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -1496,14 +1563,10 @@ async fn public_inflight_cancellation_retains_explicit_partial_outputs_and_owned
     };
     // A native HTTP handler may finish already-received bytes after cancellation.
     // Report retained effects; do not equate future cancellation with rollback.
-    assert!(!downloaded.is_empty() && downloaded.len() <= total as usize);
     if let Some(bytes) = &uploaded {
         assert!(!bytes.is_empty() && bytes.len() <= total as usize);
     }
-    for bytes in std::iter::once(&downloaded)
-        .chain(uploaded.as_ref())
-        .chain(replaced.as_ref())
-    {
+    for bytes in uploaded.iter().chain(replaced.as_ref()) {
         assert!(bytes
             .iter()
             .enumerate()
@@ -1530,10 +1593,10 @@ async fn public_inflight_cancellation_retains_explicit_partial_outputs_and_owned
         serde_json::json!({
         "actual_download_cancel_after_nonempty_inflight_output":true,
         "actual_upload_cancel_after_nonempty_inflight_target":true,
-        "actual_all_three_futures_join_as_cancelled":true,"actual_download_partial_retained":true,"actual_upload_effect_reconciled_after_cancel":true,"actual_replace_cancel_after_nonempty_inflight_overwrite":true,"actual_replace_cancel_effect_reconciled_without_fake_rollback":true,
+        "actual_all_three_futures_join_as_cancelled":true,"actual_download_partial_retained":false,"actual_upload_effect_reconciled_after_cancel":true,"actual_replace_cancel_after_nonempty_inflight_overwrite":true,"actual_replace_cancel_effect_reconciled_without_fake_rollback":true,
         "actual_retained_outputs_match_source_prefix":true,"actual_sources_complete_and_unchanged":true,
         "actual_client_authentication_survives_all_three_cancels":true,"actual_normal_owned_tree_exit":true,
-        "source_bytes":total,"retained_download_bytes":downloaded.len(),"retained_upload_bytes":uploaded.as_ref().map(Vec::len),"upload_target_state_after_cancel":if uploaded.is_some(){"present"}else{"absent"},"replace_target_state_after_cancel":if replaced.is_some(){"present"}else{"absent"},"retained_replace_bytes":replaced.as_ref().map(Vec::len)})
+        "source_bytes":total,"observed_download_bytes":observed,"retained_download_bytes":null,"retained_upload_bytes":uploaded.as_ref().map(Vec::len),"upload_target_state_after_cancel":if uploaded.is_some(){"present"}else{"absent"},"replace_target_state_after_cancel":if replaced.is_some(){"present"}else{"absent"},"retained_replace_bytes":replaced.as_ref().map(Vec::len)})
     );
     std::fs::remove_dir_all(root)?;
     Ok(())

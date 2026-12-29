@@ -316,13 +316,13 @@ request timeout and buffered-response bound. Streamed payloads bypass the small
 management-body buffer without buffering the complete file. No throughput,
 process-memory or disk-durability guarantee is implied by these limits.
 
-Stopping the owned engine can interrupt a transfer independently of cancelling
-its Rust future. A native fault test explicitly force-stops the exact owned tree
-after a nonempty incomplete download, requires a connection/integrity error, and
-checks the retained bytes against the source prefix. It then explicitly restarts
-the same state, verifies identity and configuration, and downloads the complete
-source into a new destination without changing the old partial file. An earlier
-macOS run passed. The current six-profile fault evidence remains required.
+Cancelling a Rust future and force-stopping the owned engine interrupt a
+direct download in different ways. The native tests open a read-only handle
+during transfer and check the observed bytes against the source prefix.
+After a forced stop, the download must report a transport or integrity error.
+The test restarts the same state explicitly, checks identity and configuration,
+and downloads the complete source to a new destination. It also checks that the
+old output stays absent or that the retained prefix remains unchanged.
 
 If the SDK fails to receive the data or you cancel the download, it tries to remove
 the new file. On Unix, a shared parent directory or a change in its ownership can
@@ -385,16 +385,19 @@ See the release checks for the native platform and archive verification scope.
 
 ## Real disk-full boundary
 
-The interruption fixture performs large synthetic-file generation and independent
-hash verification on Tokio's blocking pool. These checks preserve the full byte
-and hash assertions while allowing the single-threaded test runtime to service
-the management connection before the final normal shutdown.
+The CI driver provisions a private Linux tmpfs, a macOS disk image or a
+Windows VHD. On Windows it checks that a free drive letter maps to the owned
+image, disk, partition and volume, then creates a private directory without
+reparse points. Both the driver and the test check the actual capacity before
+writing payloads. Engine state and sources stay outside the bounded filesystem.
 
-The explicit CI driver `.github/scripts/run-bounded-disk-full-tests.py` provisions a small owned filesystem only in the matching GitHub runner environment. It uses a private tmpfs on Linux, an owned disk image on macOS, and an owned VHD on Windows. Actual capacity is checked by both the driver and the Rust case before creating payloads. No physical disk is selected, and cleanup checks the exact mount or image identity. The driver is never invoked by Cargo builds or library calls.
+The test reserves space and streams a 64 MiB resource until the operating
+system reports a disk-full error. It verifies a nonempty, incomplete prefix
+through an open handle, checks whether the SDK removed the output and verifies
+the source, configuration, identity and volume marker. It releases the reserve
+and any remaining partial file, measures the increase in free space and checks
+a new 1 MiB download against its expected bytes and SHA-256.
 
-After verified detach, the driver removes only its exact mount-directory entry,
-including a dangling Windows volume mount point whose target no longer exists.
-Unknown siblings still cause a cleanup failure; cleanup never recursively walks
-a mounted filesystem. Native provisioning failures retain bounded diagnostics.
-
-The `disk_full_engine` case requires a real native disk-full local I/O error while streaming a 64 MiB resource to that filesystem. It verifies the nonempty retained prefix, source bytes, configuration, identity, and volume sentinel. Only the caller explicitly removes its partial output; a new 1 MiB download must then complete and match its hash. Engine state and source data remain outside the bounded filesystem. Both architectures of macOS, Linux and Windows passed this isolated test with VerySync v2.33.2. See the [six native platform results](https://github.com/AresJef/verysync-sidecar/actions/runs/45216803374).
+The driver verifies ownership before cleanup. On Windows it removes only the
+verified drive assignment and checks that the letter is free and the image
+detached. An unknown mount or conflicting identity stops cleanup.

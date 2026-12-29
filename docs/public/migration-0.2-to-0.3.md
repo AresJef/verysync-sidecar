@@ -49,6 +49,12 @@ Await `inspect_download_staging(parent, options)`,
 and `discard_download_checkpoint`. Pass a `LocalAbsolutePath` and retain
 checkpoint and ownership evidence. Use `VerifiedDownloadOptions` for a single
 operation and `ResumableDownloadOptions` for cross-process recovery.
+
+In 0.3, a failed or cancelled direct download attempts to remove its new file.
+Check the destination and any `secondary_error()` before recovery.
+A source mismatch during a single verified download can report
+`PreconditionFailed` with `TransferContract`. Checkpoint recovery can report
+`DownloadSourceChanged`.
 See [file transfers](file-transfers.md) and [program cache](program-cache.md).
 
 Keep `ManagedLifetime::CallerOwned` for an owned process and its piped core

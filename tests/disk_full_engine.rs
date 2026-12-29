@@ -49,6 +49,21 @@ fn bounded_filesystem() -> TestResult<(PathBuf, String, u64, u64)> {
     assert!(path.is_absolute() && path.is_dir());
     #[cfg(unix)]
     assert!(!std::fs::symlink_metadata(&path)?.file_type().is_symlink());
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        assert_eq!(
+            path.file_name().unwrap(),
+            std::ffi::OsStr::new(&format!("verysync-owned-{nonce}"))
+        );
+        assert!(path.parent().unwrap().parent().is_none());
+        for directory in path.ancestors() {
+            let metadata = std::fs::symlink_metadata(directory)?;
+            assert!(metadata.is_dir());
+            assert_eq!(metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT, 0);
+        }
+    }
     assert_eq!(
         std::fs::read_to_string(path.join("owned-volume.txt"))?,
         nonce
@@ -71,7 +86,10 @@ async fn public_real_disk_full_retains_prefix_and_recovers_after_explicit_releas
     let (profile, remote, _) = resource_fixture::owned_base(&core, &volumes)?;
     let source = profile.join("bounded-disk-source.bin");
     let total = 64 * 1024 * 1024;
-    let (pattern, expected) = resource_faults::write_pattern(&source, total)?;
+    let generated = source.clone();
+    let (pattern, expected) =
+        tokio::task::spawn_blocking(move || resource_faults::write_pattern(&generated, total))
+            .await??;
     let recovery_source = profile.join("bounded-disk-recovery.bin");
     let recovery_bytes = 1024 * 1024;
     let (_, recovery_hash) = resource_faults::write_pattern(&recovery_source, recovery_bytes)?;
@@ -81,18 +99,55 @@ async fn public_real_disk_full_retains_prefix_and_recovers_after_explicit_releas
         verysync_sidecar::ByteLimit::new(total).unwrap(),
         verysync_sidecar::NonZeroTimeout::new(Duration::from_secs(30)).unwrap(),
     );
-    let result = core
-        .client()
-        .files()
-        .download_resource(
-            &remote.clone().child(
-                &verysync_sidecar::files::PathSegment::parse("bounded-disk-source.bin").unwrap(),
-            )?,
-            &verysync_sidecar::LocalAbsolutePath::parse(&destination).unwrap(),
-            None,
-            &options,
-        )
-        .await;
+    // Keep an independent allocation even if the SDK removes the failed output.
+    let reserve = volume.join("recovery-reserve.bin");
+    let reserve_bytes = (free_before / 2).min(4 * 1024 * 1024);
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create_new(&reserve)?;
+        for _ in 0..reserve_bytes / pattern.len() as u64 {
+            file.write_all(&pattern)?;
+        }
+        file.sync_all()?;
+    }
+    let (reserved_capacity, free_reserved) = disk_usage(&volume)?;
+    assert_eq!(reserved_capacity, capacity);
+    let allocated = std::fs::metadata(&reserve)?.len();
+    assert!(allocated >= recovery_bytes && free_reserved >= 512 * 1024);
+    assert!(free_reserved + allocated <= free_before);
+
+    let client = core.client().clone();
+    let files = client.files();
+    let remote_source = remote
+        .clone()
+        .child(&verysync_sidecar::files::PathSegment::parse(
+            "bounded-disk-source.bin",
+        )?)?;
+    let local = verysync_sidecar::LocalAbsolutePath::parse(&destination)?;
+    let download = files.download_resource(&remote_source, &local, None, &options);
+    tokio::pin!(download);
+    // Poll the observer between transfer polls on this current-thread runtime.
+    // Never wait for the error before opening a potentially unlinked prefix.
+    let (observer, observed) = std::future::poll_fn(|cx| {
+        use std::{future::Future, task::Poll};
+        if let Poll::Ready(result) = download.as_mut().poll(cx) {
+            panic!("download ended before a nonempty write: {result:?}");
+        }
+        match resource_faults::open_pattern(&destination) {
+            Ok(file) => {
+                let len = file.metadata()?.len();
+                assert!(len < total);
+                if len > 0 {
+                    return Poll::Ready(Ok((file, len)));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Poll::Ready(Err(error)),
+        }
+        Poll::Pending
+    })
+    .await?;
+    let result = download.await;
     let code = match result {
         Err(Error::LocalIo { source, .. }) => source.raw_os_error(),
         other => panic!("real full filesystem must return its native local I/O error: {other:?}"),
@@ -104,26 +159,49 @@ async fn public_real_disk_full_retains_prefix_and_recovers_after_explicit_releas
         matches!(code, Some(39 | 112)),
         "native disk-full code: {code:?}"
     );
-    let (retained, _) = resource_faults::verify_pattern(&destination, &pattern, total)?;
-    assert!(retained > 0 && retained < total);
+    let expected_pattern = pattern.clone();
+    let prefix = tokio::task::spawn_blocking(move || {
+        resource_faults::verify_reader(observer, &expected_pattern, total)
+    })
+    .await??;
+    assert!((observed..total).contains(&prefix.0));
+    let retained = match std::fs::symlink_metadata(&destination) {
+        Ok(metadata) => {
+            assert!(metadata.is_file());
+            assert_eq!(
+                resource_faults::verify_pattern(&destination, &pattern, total)?,
+                prefix
+            );
+            Some(prefix.0)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
     let (failure_capacity, free_at_failure) = disk_usage(&volume)?;
     assert_eq!(failure_capacity, capacity);
     assert_eq!(
         std::fs::read_to_string(volume.join("owned-volume.txt"))?,
         nonce
     );
-    assert_eq!(
-        resource_faults::verify_pattern(&source, &pattern, total)?,
-        (total, expected)
-    );
+    let source_pattern = pattern.clone();
+    let source_digest = tokio::task::spawn_blocking(move || {
+        resource_faults::verify_pattern(&source, &source_pattern, total)
+    })
+    .await??;
+    assert_eq!(source_digest, (total, expected));
     assert!(
         std::fs::read(state.join("setting.dat"))? == config,
         "private settings mismatch"
     );
     assert_eq!(core.client().system_status().await?.device_id, identity);
-    // The caller deliberately releases only its partial output. The SDK never
-    // silently removes data, retries the request, or resets engine state.
-    std::fs::remove_file(&destination)?;
+    assert_eq!(
+        resource_faults::verify_pattern(&reserve, &pattern, allocated)?.0,
+        allocated
+    );
+    std::fs::remove_file(&reserve)?;
+    if retained.is_some() {
+        std::fs::remove_file(&destination)?;
+    }
     let (released_capacity, free_after_release) = disk_usage(&volume)?;
     assert_eq!(released_capacity, capacity);
     assert!(free_after_release > free_at_failure);
@@ -165,10 +243,13 @@ async fn public_real_disk_full_retains_prefix_and_recovers_after_explicit_releas
     assert!(
         normal.tree_stopped && normal.state_released && !normal.forced && normal.code == Some(0)
     );
+    assert!(!destination.try_exists()? && !reserve.try_exists()?);
     std::fs::remove_file(recovered)?;
     println!(
         "native disk-full evidence: {}",
         serde_json::json!({"capacity_bytes":capacity,"free_before_bytes":free_before,
+        "reserve_bytes":allocated,"free_reserved_bytes":free_reserved,
+        "observed_prefix_bytes":observed,"verified_prefix_bytes":prefix.0,
         "free_at_failure_bytes":free_at_failure,"free_after_explicit_release_bytes":free_after_release,
         "native_disk_full_error":code,"source_bytes":total,"retained_exact_prefix_bytes":retained,
         "actual_source_configuration_identity_preserved":true,"sentinel_preserved":true,

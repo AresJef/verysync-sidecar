@@ -21,8 +21,30 @@ pub fn write_pattern(path: &Path, bytes: u64) -> TestResult<(Vec<u8>, [u8; 32])>
     Ok((pattern, hash.finalize().into()))
 }
 
+// An observer must not prevent the writer from discarding its own file.
+pub fn open_pattern(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    }
+    options.open(path)
+}
+
 pub fn verify_pattern(path: &Path, pattern: &[u8], limit: u64) -> TestResult<(u64, [u8; 32])> {
-    let mut file = std::fs::File::open(path)?;
+    verify_reader(open_pattern(path)?, pattern, limit)
+}
+
+pub fn verify_reader(
+    mut file: impl Read,
+    pattern: &[u8],
+    limit: u64,
+) -> TestResult<(u64, [u8; 32])> {
     let mut buffer = vec![0; 65536];
     let mut total = 0_u64;
     let mut hash = Sha256::new();
