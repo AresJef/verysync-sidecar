@@ -279,6 +279,9 @@
         {
           "kind": "isolated_cargo_test",
           "target": "configuration_engine",
+          "expect_tests": [
+            "encrypted_folder_cases::peer_passwords_follow_device_identity_after_patch"
+          ],
           "windows_witnesses": [
             "native_sleep_role_cleanup_checked_after_case_outcome=2",
             "native_sleep_distinct_images_gone=true",
@@ -335,6 +338,9 @@
         {
           "kind": "isolated_cargo_test",
           "target": "file_transfer_engine",
+          "expect_tests": [
+            "public_native_paths_match_long_unicode_case_and_link_filesystem_effects"
+          ],
           "allowed_ignored_helpers": [
             "production_reliability::production_reliability_continuous"
           ]
@@ -345,7 +351,11 @@
         },
         {
           "kind": "isolated_cargo_test",
-          "target": "file_history_engine"
+          "target": "file_history_engine",
+          "expect_tests": [
+            "ftp_defaults_survive_restart_and_apply_to_new_folders",
+            "sftp_defaults_survive_restart_and_apply_to_new_folders"
+          ]
         },
         {
           "kind": "isolated_cargo_test",
@@ -391,6 +401,9 @@
         {
           "kind": "isolated_cargo_test",
           "target": "peers_engine",
+          "expect_tests": [
+            "devices::remote_zero_port_native_reply_and_connection_effect"
+          ],
           "witnesses": [
             "test devices::actual_receipt_disconnect_and_remove_preserves_files ..."
           ],

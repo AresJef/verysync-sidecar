@@ -19,6 +19,18 @@ SPEC.loader.exec_module(NATIVE)
 ACTION = NATIVE.ROOT / ".github/actions/prepare-native-shard/action.yml"
 WINDOWS = "windows-amd64-standard"
 LINUX = "linux-amd64-standard"
+PEER_PASSWORDS = "encrypted_folder_cases::peer_passwords_follow_device_identity_after_patch"
+REQUIRED_NATIVE_TESTS = {
+    ("configuration_engine", None): [PEER_PASSWORDS],
+    ("file_transfer_engine", None): [
+        "public_native_paths_match_long_unicode_case_and_link_filesystem_effects",
+    ],
+    ("file_history_engine", None): [
+        "ftp_defaults_survive_restart_and_apply_to_new_folders",
+        "sftp_defaults_survive_restart_and_apply_to_new_folders",
+    ],
+    ("peers_engine", "devices::"): ["devices::remote_zero_port_native_reply_and_connection_effect"],
+}
 
 
 def summary(passed, failed=0, ignored=0, filtered=0):
@@ -537,9 +549,33 @@ class NativeShards(unittest.TestCase):
         with self.assertRaises(ValueError):
             NATIVE.cargo_result(log, {})
 
+    def test_required_native_tests_on_all_standard_platforms(self):
+        self.assertEqual(self.data["schema_version"], 1)
+        self.assertEqual(len(NATIVE.expected_jobs(self.data)), 29)
+        for system in ("linux", "macos", "windows"):
+            for arch in ("amd64", "arm64"):
+                package = f"{system}-{arch}-standard"
+                cases = self.cases(package, "config-sync") + self.cases(package, "files-storage-p2p")
+                for (target, selector), names in REQUIRED_NATIVE_TESTS.items():
+                    with self.subTest(package=package, target=target):
+                        case, = [c for c in cases if c["target"] == target and c.get("test_filter") == selector]
+                        self.assertCountEqual(case["expect_tests"], names)
+
+    def test_same_pass_count_cannot_replace_required_native_tests(self):
+        for (target, selector), names in REQUIRED_NATIVE_TESTS.items():
+            case = {"expect_tests": names, "test_filter": selector}
+            lines = [f"test {name} ... ok" for name in names]
+            text = "\n".join([f"running {len(names)} tests", *lines, summary(len(names))])
+            NATIVE.cargo_result(text, case)
+            for name in names:
+                with self.subTest(target=target, missing=name):
+                    changed = text.replace(f"test {name} ...", f"test {name}_renamed ...")
+                    with self.assertRaisesRegex(ValueError, "expected test did not pass"):
+                        NATIVE.cargo_result(changed, case)
+
     def test_windows_sleep_multi_case_and_required_cleanup(self):
         case = self.cases(WINDOWS, "config-sync")[0]
-        lines = ["running 2 tests", "test unrelated ... ok", f"test {NATIVE.SLEEP} ... "]
+        lines = ["running 2 tests", f"test {PEER_PASSWORDS} ... ok", f"test {NATIVE.SLEEP} ... "]
         for enabled in (False, True, False):
             lines.append("native idle-sleep policy evidence: " + json.dumps({
                 "enabled": enabled, "actual_syncing_observed": True, "actual_file_bytes_transferred": True,
