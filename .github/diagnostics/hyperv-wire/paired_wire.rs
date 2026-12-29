@@ -4,16 +4,19 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+#[cfg(windows)]
+use std::net::Ipv4Addr;
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 use verysync_sidecar::{
     admin::ConfigurationSnapshot, admin::GeneralOptionsPatch, devices::CreateDeviceOptions,
     devices::DeviceAdvancedPatch, devices::DeviceCompression, devices::DevicePatch,
-    folders::FolderState, folders::JoinFolderOptions, folders::ShareKey, network::DeviceTransport,
-    network::NetworkPatch, network::PeerConnectionType, Client, DeviceId, FolderId, LocalProgram,
-    ManagedInstance, ManagedOptions, ManagementEndpoint, TargetPath,
+    folders::FolderState, folders::JoinFolderOptions, folders::ShareKey,
+    managed::ManagedBindTarget, network::DeviceTransport, network::NetworkPatch,
+    network::PeerConnectionType, Client, DeviceId, FolderId, LocalAbsolutePath, LocalProgram,
+    ManagedInstance, ManagedOptions, NonZeroTimeout, TargetPath,
 };
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -125,6 +128,7 @@ fn sample(case: (u8, i64)) -> Vec<u8> {
         .collect()
 }
 
+#[cfg(windows)]
 fn bind_loopback_excluding_default() -> Result<TcpListener> {
     for _ in 0..16 {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -136,25 +140,40 @@ fn bind_loopback_excluding_default() -> Result<TcpListener> {
 }
 
 fn managed(state: &Path, binary: &Path, sha: &str) -> Result<ManagedOptions> {
-    let program = LocalProgram::new(binary.to_path_buf())?.expected_sha256(decode_sha(sha)?);
-    if cfg!(windows) {
-        let candidate = bind_loopback_excluding_default()?;
+    let program =
+        LocalProgram::new(LocalAbsolutePath::parse(binary)?).expected_sha256(decode_sha(sha)?);
+    let state = LocalAbsolutePath::parse(state)?;
+    #[cfg(windows)]
+    let candidate = bind_loopback_excluding_default()?;
+    #[cfg(windows)]
+    let target = {
+        use verysync_sidecar::{
+            managed::{HttpLocalApiPolicy, LoopbackEndpoint},
+            ManagementEndpoint,
+        };
+
         let port = candidate.local_addr()?.port();
         ensure(port != 18886, "refuse the default management port")?;
         let endpoint = ManagementEndpoint::http(&format!("http://127.0.0.1:{port}/"))?;
-        Ok(ManagedOptions::new(program, state, endpoint)?
-            .startup_timeout(Duration::from_secs(25))?)
-    } else {
-        let endpoint = ManagementEndpoint::unix_socket(state.join("gui.sock"))?;
-        Ok(ManagedOptions::new(program, state, endpoint)?
-            .startup_timeout(Duration::from_secs(25))?)
-    }
+        ManagedBindTarget::LoopbackHttp {
+            endpoint: LoopbackEndpoint::new(endpoint)?,
+            local_api: HttpLocalApiPolicy::Preserve,
+        }
+    };
+    #[cfg(not(windows))]
+    let target = ManagedBindTarget::UnixSocket {
+        local_api: verysync_sidecar::managed::UnixLocalApiPolicy::Preserve,
+    };
+    Ok(
+        ManagedOptions::new(program, state, target)?
+            .startup_timeout(NonZeroTimeout::from_secs(25)?),
+    )
 }
 
 async fn closed(instance: &mut ManagedInstance) -> Result {
     let report = instance
         .shutdown(verysync_sidecar::OperationOptions::new(
-            Duration::from_secs(10),
+            NonZeroTimeout::from_secs(10)?,
         ))
         .await?
         .original?;
@@ -193,7 +212,7 @@ async fn preconfigure(client: &Client, listener: Option<SocketAddr>) -> Result {
             .admin()
             .change_preferences(
                 verysync_sidecar::admin::PreferenceChange::Network(&network),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(NonZeroTimeout::from_secs(30)?),
             )
             .await?,
     )?;
@@ -204,7 +223,7 @@ async fn preconfigure(client: &Client, listener: Option<SocketAddr>) -> Result {
                 verysync_sidecar::admin::PreferenceChange::General(
                     &GeneralOptionsPatch::default().disable_system_sleep_on_sync(false),
                 ),
-                verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+                verysync_sidecar::OperationOptions::new(NonZeroTimeout::from_secs(30)?),
             )
             .await?,
     )?;
@@ -235,7 +254,7 @@ async fn add_peer(client: &Client, peer: &DeviceId, address: String) -> Result {
             .addresses(vec![address])
             .compression(DeviceCompression::Never)
             .allowed_transports(vec![DeviceTransport::Tcp])
-            .advanced_configuration(DeviceAdvancedPatch::default().num_connections(1))?,
+            .advanced_configuration(DeviceAdvancedPatch::default().num_connections(1)),
     );
     client.devices().create(&options).await?;
     Ok(())
@@ -379,7 +398,7 @@ async fn inspect_guest(
     guest
         .restart(
             None,
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(25)),
+            verysync_sidecar::OperationOptions::new(NonZeroTimeout::from_secs(25)?),
         )
         .await?
         .transition
@@ -396,7 +415,13 @@ async fn inspect_guest(
     let authorized = client.folders().validate_share_key(&key).await?;
     let folder = client
         .folders()
-        .join(&JoinFolderOptions::new(authorized, TargetPath::local(target)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                authorized,
+                TargetPath::local(LocalAbsolutePath::parse(target)?),
+            )
+            .paused(true),
+        )
         .await?
         .configuration
         .id;
@@ -501,7 +526,7 @@ async fn inspect_sender(
             verysync_sidecar::admin::PreferenceChange::General(
                 &GeneralOptionsPatch::default().traffic_class(case.1),
             ),
-            verysync_sidecar::OperationOptions::new(std::time::Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(NonZeroTimeout::from_secs(30)?),
         )
         .await?;
     ensure(
@@ -512,7 +537,7 @@ async fn inspect_sender(
     sender
         .restart(
             None,
-            verysync_sidecar::OperationOptions::new(Duration::from_secs(30)),
+            verysync_sidecar::OperationOptions::new(NonZeroTimeout::from_secs(30)?),
         )
         .await?
         .transition
@@ -529,7 +554,13 @@ async fn inspect_sender(
         .await?;
     let folder = client
         .folders()
-        .join(&JoinFolderOptions::new(write_key, TargetPath::local(source)).paused(true))
+        .join(
+            &JoinFolderOptions::new(
+                write_key,
+                TargetPath::local(LocalAbsolutePath::parse(source)?),
+            )
+            .paused(true),
+        )
         .await?
         .configuration
         .id;

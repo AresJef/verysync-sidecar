@@ -262,7 +262,7 @@ fn configure_and_restart(nodes: &mut Nodes, case: (u8, i64), backend: SocketAddr
             .admin()
             .change_preferences(
                 PreferenceChange::General(&patch),
-                OperationOptions::new(Duration::from_secs(30)),
+                OperationOptions::new(NonZeroTimeout::from_secs(30)?),
             )
             .await?;
         ensure(
@@ -273,7 +273,10 @@ fn configure_and_restart(nodes: &mut Nodes, case: (u8, i64), backend: SocketAddr
         milestone(case, "preferences_applied")?;
         for (instance, seconds) in [(&mut *a, 30), (&mut *b, 25)] {
             instance
-                .restart(None, OperationOptions::new(Duration::from_secs(seconds)))
+                .restart(
+                    None,
+                    OperationOptions::new(NonZeroTimeout::from_secs(seconds)?),
+                )
                 .await?
                 .transition
                 .expect("restart must reach authenticated readiness");
@@ -312,14 +315,26 @@ fn transfer<'a>(
         let af = a
             .client()
             .folders()
-            .join(&JoinFolderOptions::new(write, TargetPath::local(source)).paused(true))
+            .join(
+                &JoinFolderOptions::new(
+                    write,
+                    TargetPath::local(LocalAbsolutePath::parse(source)?),
+                )
+                .paused(true),
+            )
             .await?
             .configuration
             .id;
         let bf = b
             .client()
             .folders()
-            .join(&JoinFolderOptions::new(read, TargetPath::local(received)).paused(true))
+            .join(
+                &JoinFolderOptions::new(
+                    read,
+                    TargetPath::local(LocalAbsolutePath::parse(received)?),
+                )
+                .paused(true),
+            )
             .await?
             .configuration
             .id;
