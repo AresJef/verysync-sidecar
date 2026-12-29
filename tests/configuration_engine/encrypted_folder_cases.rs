@@ -561,10 +561,27 @@ async fn native_receive_encrypted_group_keeps_registration_and_peer_setting() ->
 #[path = "../common/setting_dat.rs"]
 mod setting_dat;
 
-#[tokio::test]
-async fn peer_passwords_follow_device_identity_after_patch() -> TestResult {
-    let root = tempfile::Builder::new().prefix("vp-").tempdir()?.keep();
-    let mut core = ManagedInstance::start(options(&root.join("a"))?).await?;
+#[test]
+fn peer_passwords_follow_device_identity_after_patch() -> TestResult {
+    let root = tempfile::Builder::new().prefix("vp-").tempdir()?;
+    let primary = options(&root.path().join("a"));
+    let first = options(&root.path().join("b"));
+    let replacement = options(&root.path().join("c"));
+    run_pair(
+        root,
+        || Ok([primary?, first?, replacement?]),
+        check_core,
+        stop_instance,
+    )
+}
+
+async fn check_core(
+    [settings, first, replacement]: [verysync_sidecar::ManagedOptions; 3],
+    root: &std::path::Path,
+    primary: &mut Slot<ManagedInstance>,
+    secondary: &mut Slot<ManagedInstance>,
+) -> TestResult {
+    let core = primary.start(ManagedInstance::start(settings)).await?;
     let folder = FolderId::parse("903369745331104675")?;
     let path = root.join("f");
     fs::create_dir(&path)?;
@@ -579,11 +596,11 @@ async fn peer_passwords_follow_device_identity_after_patch() -> TestResult {
         )
         .await?;
     let mut peers = Vec::new();
-    for settings in [options(&root.join("b"))?, options(&root.join("c"))?] {
-        let mut peer = ManagedInstance::start(settings).await?;
+    for settings in [first, replacement] {
+        let peer = secondary.start(ManagedInstance::start(settings)).await?;
         let id = peer.client().instance().device_id.clone();
-        let exit = crate::lifecycle::shutdown(&mut peer).await?;
-        assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
+        let state = peer.state_directory().to_owned();
+        secondary.release(stop_instance).await?;
         assert!(
             core.client()
                 .devices()
@@ -603,7 +620,7 @@ async fn peer_passwords_follow_device_identity_after_patch() -> TestResult {
         );
         let password = set_fresh_password(core.client(), &folder, &id).await?;
         // Each fresh peer has just its own binary device ID in setting.dat.
-        let settings = setting_dat::read(peer.state_directory())?;
+        let settings = setting_dat::read(&state)?;
         let devices = settings["3"].as_array().ok_or("missing device records")?;
         assert!(devices.len() == 1);
         let binary = devices[0]["1"]
@@ -615,7 +632,7 @@ async fn peer_passwords_follow_device_identity_after_patch() -> TestResult {
     assert!(peers[0].1 != peers[1].1 && peers[0].2 != peers[1].2);
     let client = core.client();
     // The second typed write must retain the first peer's password as well.
-    assert!(password_classes(&core, &folder, &peers)? == ["own", "own"]);
+    assert!(password_classes(core, &folder, &peers)? == ["own", "own"]);
     println!("ordered typed SDK writes retained both passwords by identity=true");
     let baseline = password_rows(client, &folder).await?;
     assert_eq!(baseline.len(), 3);
@@ -652,10 +669,10 @@ async fn peer_passwords_follow_device_identity_after_patch() -> TestResult {
             patch_password_rows(client, &folder, &baseline, &peers).await?;
         }
         assert!(password_rows(client, &folder).await? == baseline);
-        assert!(password_classes(&core, &folder, &peers)? == ["own", "own"]);
+        assert!(password_classes(core, &folder, &peers)? == ["own", "own"]);
         patch_password_rows(client, &folder, &rows, &peers).await?;
         let after = password_rows(client, &folder).await?;
-        let classes = password_classes(&core, &folder, &peers)?;
+        let classes = password_classes(core, &folder, &peers)?;
         assert_eq!(after.len(), rows.len());
         for row in &rows {
             assert_eq!(
@@ -677,16 +694,13 @@ async fn peer_passwords_follow_device_identity_after_patch() -> TestResult {
 
     patch_password_rows(client, &folder, &baseline, &peers).await?;
     assert!(password_rows(client, &folder).await? == baseline);
-    assert!(password_classes(&core, &folder, &peers)? == ["own", "own"]);
+    assert!(password_classes(core, &folder, &peers)? == ["own", "own"]);
     let replacement = set_fresh_password(client, &folder, &peers[0].0).await?;
     assert!(peers.iter().all(|peer| peer.2 != replacement));
     peers[0].2 = replacement;
-    assert!(password_classes(&core, &folder, &peers)? == ["own", "own"]);
+    assert!(password_classes(core, &folder, &peers)? == ["own", "own"]);
     println!("typed SDK replacement after baseline restore preserved both peer identities=true");
 
-    let exit = crate::lifecycle::shutdown(&mut core).await?;
-    assert!(exit.tree_stopped && exit.state_released && !exit.forced && exit.code == Some(0));
-    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -781,4 +795,193 @@ fn password_classes(
         classes.push(class);
     }
     Ok(classes)
+}
+
+// A pending handoff or interrupted shutdown must never authorize deletion.
+enum Slot<T> {
+    Idle,
+    Pending,
+    Live(T),
+}
+
+impl<T> Slot<T> {
+    async fn start<E>(
+        &mut self,
+        start: impl std::future::Future<Output = std::result::Result<T, E>>,
+    ) -> std::result::Result<&T, E> {
+        assert!(matches!(self, Self::Idle));
+        *self = Self::Pending;
+        *self = Self::Live(start.await?);
+        let Self::Live(owner) = self else {
+            unreachable!()
+        };
+        Ok(owner)
+    }
+
+    async fn release(&mut self, stop: impl AsyncFnOnce(T) -> TestResult) -> TestResult {
+        match std::mem::replace(self, Self::Pending) {
+            Self::Idle => (),
+            Self::Pending => return Err("unconfirmed handoff".into()),
+            Self::Live(owner) => stop(owner).await?,
+        }
+        *self = Self::Idle;
+        Ok(())
+    }
+}
+
+async fn stop_instance(mut owner: ManagedInstance) -> TestResult {
+    let exit = crate::lifecycle::shutdown(&mut owner).await?;
+    if !exit.tree_stopped || !exit.state_released || exit.forced || exit.code != Some(0) {
+        return Err("normal tree exit and state release unconfirmed".into());
+    }
+    let lease = owner.state_directory().join(".verysync-sidecar-lease");
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lease)?
+        .try_lock()?;
+    Ok(())
+}
+
+fn run_pair<T, Settings>(
+    mut root: tempfile::TempDir,
+    prepare: impl FnOnce() -> TestResult<Settings>,
+    work: impl AsyncFnOnce(Settings, &std::path::Path, &mut Slot<T>, &mut Slot<T>) -> TestResult,
+    stop: impl AsyncFn(T) -> TestResult,
+) -> TestResult {
+    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let settings = prepare()?;
+    let mut primary = Slot::Idle;
+    let mut secondary = Slot::Idle;
+    root.disable_cleanup(true);
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        runtime.block_on(work(settings, root.path(), &mut primary, &mut secondary))
+    }));
+    // Attempt both independently, even if the first shutdown fails or unwinds.
+    let mut released = true;
+    for slot in [&mut secondary, &mut primary] {
+        let result = catch_unwind(AssertUnwindSafe(|| runtime.block_on(slot.release(&stop))));
+        released &= matches!(result, Ok(Ok(())));
+    }
+    let cleanup = if !released {
+        Err("handoff or release unconfirmed, retaining fixture")
+    } else {
+        root.close().map_err(|_| "fixture removal failed")
+    };
+    match (outcome, cleanup) {
+        (Ok(result), Ok(())) => result,
+        (Ok(Ok(())), Err(reason)) => Err(reason.into()),
+        (Ok(Err(first)), Err(reason)) => Err(format!("{first}; cleanup error: {reason}").into()),
+        (Err(payload), cleanup) => {
+            if let Err(reason) = cleanup {
+                eprintln!("cleanup error: {reason}");
+            }
+            resume_unwind(payload)
+        }
+    }
+}
+
+mod pair_cleanup {
+    use super::*;
+
+    #[test]
+    fn preparation_error_removes_root() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let path = root.path().to_owned();
+        let result = run_pair(
+            root,
+            || Err("prepare".into()),
+            async |(): (), _, _, _| unreachable!(),
+            async |(): ()| unreachable!(),
+        );
+        assert!(result.is_err());
+        assert!(!path.try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_secondary_handoff_retains_root_and_stops_primary() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let path = root.path().to_owned();
+        let stopped = std::cell::Cell::new(false);
+        let result = run_pair(
+            root,
+            || Ok(()),
+            async |(), _, primary, secondary| {
+                primary.start(async { TestResult::Ok(()) }).await?;
+                secondary
+                    .start(async { TestResult::Err("startup".into()) })
+                    .await?;
+                Ok(())
+            },
+            async |()| {
+                stopped.set(true);
+                Ok(())
+            },
+        );
+        let message = result.unwrap_err().to_string();
+        assert!(message.starts_with("startup") && message.contains("unconfirmed"));
+        assert!(stopped.get() && path.is_dir());
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn both_owners_are_stopped_on_error_and_unwind() -> TestResult {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        struct First;
+        for failed in [None, Some(1), Some(2)] {
+            let confirmed = failed.is_none();
+            for action in ["error", "panic", "success"] {
+                let root = tempfile::tempdir()?;
+                let path = root.path().to_owned();
+                let stopped = std::cell::RefCell::new(Vec::new());
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    run_pair(
+                        root,
+                        || Ok(()),
+                        async |(), _, primary, secondary| {
+                            primary.start(async { TestResult::Ok(1) }).await?;
+                            secondary.start(async { TestResult::Ok(2) }).await?;
+                            match action {
+                                "error" => Err(std::io::Error::other("first").into()),
+                                "panic" => std::panic::panic_any(First),
+                                _ => Ok(()),
+                            }
+                        },
+                        async |id| {
+                            stopped.borrow_mut().push(id);
+                            if Some(id) == failed {
+                                return Err("private sentinel".into());
+                            }
+                            Ok(())
+                        },
+                    )
+                }));
+                assert_eq!(stopped.into_inner(), [2, 1]);
+                assert_eq!(path.try_exists()?, !confirmed);
+                if !confirmed {
+                    std::fs::remove_dir_all(path)?;
+                }
+                match action {
+                    "panic" => assert!(outcome.unwrap_err().is::<First>()),
+                    "success" if confirmed => outcome.unwrap()?,
+                    "error" if confirmed => {
+                        assert!(outcome.unwrap().unwrap_err().is::<std::io::Error>())
+                    }
+                    _ => {
+                        let message = outcome.unwrap().unwrap_err().to_string();
+                        assert!(message.contains("unconfirmed"));
+                        assert!(!message.contains("private sentinel"));
+                        assert_eq!(message.starts_with("first"), action == "error");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }

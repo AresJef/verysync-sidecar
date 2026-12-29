@@ -363,29 +363,50 @@ fn run_path_case<Owner, T>(
     start: impl FnOnce(&Path) -> TestResult<Owner>,
     work: impl FnOnce(&Owner, &Path) -> TestResult<T>,
     stop: impl FnOnce(Owner) -> TestResult<PathExit>,
+    report_cleanup: impl FnOnce(&'static str),
 ) -> TestResult<T> {
     #[cfg(unix)]
-    let identity = || -> TestResult<_> {
+    let identity = |path: &Path| -> TestResult<_> {
         use std::os::unix::fs::MetadataExt;
-        let metadata = std::fs::symlink_metadata(root.path())?;
+        let metadata = std::fs::symlink_metadata(path)?;
         if !metadata.is_dir() || metadata.mode() & 0o777 != 0o700 {
             return Err("expected a private path fixture directory".into());
         }
         Ok((metadata.dev(), metadata.ino(), metadata.uid()))
     };
     #[cfg(unix)]
-    let original = identity()?;
+    let original = identity(root.path())?;
     let owner = start(root.path())?;
     // The owner is never reused for work after unwind, only for shutdown.
     let outcome =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&owner, root.path())));
-    let exit = stop(owner)?;
-    #[cfg(unix)]
-    if identity()? != original {
-        return Err("path fixture directory changed ownership or identity".into());
+    let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let exit = stop(owner).map_err(|_| "shutdown failed")?;
+        #[cfg(unix)]
+        if identity(root.path()).ok() != Some(original) {
+            return Err("path fixture identity unconfirmed");
+        }
+        let graceful = exit.graceful;
+        close_path_root(root, exit).map_err(|_| {
+            if graceful {
+                "path fixture release or removal failed"
+            } else {
+                "normal exit unconfirmed"
+            }
+        })
+    }))
+    .unwrap_or(Err("path cleanup panicked"));
+    match (outcome, cleanup) {
+        (Ok(result), Ok(())) => result,
+        (Ok(Ok(_)), Err(reason)) => Err(reason.into()),
+        (Ok(Err(first)), Err(reason)) => Err(format!("{first}; cleanup error: {reason}").into()),
+        (Err(payload), cleanup) => {
+            if let Err(reason) = cleanup {
+                report_cleanup(reason);
+            }
+            std::panic::resume_unwind(payload)
+        }
     }
-    close_path_root(root, exit)?;
-    outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 #[test]
@@ -406,6 +427,7 @@ fn public_native_paths_match_long_unicode_case_and_link_filesystem_effects() -> 
                 graceful: !exit.forced && exit.code == Some(0),
             })
         },
+        |reason| eprintln!("cleanup error: {reason}"),
     )?;
     println!("native path boundary evidence: {evidence}");
     Ok(())
@@ -748,6 +770,7 @@ mod path_cleanup {
             |_| Ok(()),
             |_, _| Err(std::io::Error::other("controlled").into()),
             stopped,
+            |_| unreachable!(),
         );
         assert!(result.unwrap_err().is::<std::io::Error>());
         assert!(!path.try_exists()?);
@@ -765,6 +788,7 @@ mod path_cleanup {
                 |_| Ok(()),
                 |_, _| -> TestResult { std::panic::panic_any(ControlledPanic) },
                 stopped,
+                |_| unreachable!(),
             )
         });
         assert!(result.unwrap_err().is::<ControlledPanic>());
@@ -788,12 +812,59 @@ mod path_cleanup {
                         graceful: true,
                     })
                 },
+                |_| unreachable!(),
             );
             assert!(result.is_err());
             assert!(path.join("core/.verysync-sidecar-lease").is_file());
             std::fs::remove_dir_all(&path)?;
             assert!(!path.try_exists()?);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn work_error_precedes_redacted_shutdown_failure() -> TestResult {
+        let root = fixture()?;
+        let path = root.path().to_owned();
+        let result: TestResult = run_path_case(
+            root,
+            |_| Ok(()),
+            |_, _| Err("first".into()),
+            |_| Err("private sentinel".into()),
+            |_| unreachable!(),
+        );
+        let message = result.unwrap_err().to_string();
+        assert!(message.starts_with("first") && message.contains("shutdown"));
+        assert!(!message.contains("private sentinel"));
+        assert!(path.join("core/.verysync-sidecar-lease").is_file());
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn unwind_reports_unconfirmed_release_and_preserves_payload() -> TestResult {
+        let root = fixture()?;
+        let path = root.path().to_owned();
+        struct First;
+        let mut reported = None;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_path_case(
+                root,
+                |_| Ok(()),
+                |_, _| -> TestResult { std::panic::panic_any(First) },
+                |_| {
+                    Ok(PathExit {
+                        state_released: false,
+                        ..stopped(())?
+                    })
+                },
+                |reason| reported = Some(reason),
+            )
+        }));
+        assert!(result.unwrap_err().is::<First>());
+        assert!(reported.is_some_and(|reason| reason.contains("release")));
+        assert!(path.join("core/.verysync-sidecar-lease").is_file());
+        std::fs::remove_dir_all(path)?;
         Ok(())
     }
 }
