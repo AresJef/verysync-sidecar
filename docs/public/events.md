@@ -92,7 +92,9 @@ async fn wait_once(
 }
 ```
 
-An outer `Err(Error::Timeout { .. })` ends only this wait. You can wait again
+For this shared reader, an outer `Err(Error::Timeout { .. })` ends only
+the wait. A [single-folder watch](control-observation.md) can also return
+a terminal timeout as an outer error. With the shared reader, you can wait again
 without losing your position. An inner `Ok(Some(Err(cause)))` delivers the
 group's terminal `Arc<Error>` once, even when the cause is itself a timeout.
 Paused readers can inspect `group.terminal_error()` directly.
@@ -160,7 +162,8 @@ names, commas, whitespace and controls are rejected before network reads. Names
 are sorted and deduplicated, so reordered or duplicate input has the same
 `EventSource::Filtered(filter)` cursor identity. Names serialize as one canonical
 comma-separated string; deserialization revalidates the same bounds. Debug
-shows only the number of selected names; inspect `filter.names()` explicitly.
+prints `EventFilter([REDACTED])`. Use `filter.names().count()` to count the
+distinct names. The example selects two.
 Known `EventKind` variants map to their verified native spellings. Explicit
 `EventKind::Unknown(name)` values preserve other spellings, without claiming that
 the fixed engine recognizes them. Native unknown-name behavior is not converted

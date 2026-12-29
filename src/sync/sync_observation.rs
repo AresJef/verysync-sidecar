@@ -270,7 +270,8 @@ impl Default for IndexBrowseOptions {
 }
 impl IndexBrowseOptions {
     /// Select a strictly relative prefix using the target's path syntax.
-    /// Local callers construct it with native Path/PathBuf operations.
+    /// Use `TargetPath::remote(style, value)` even for a local engine.
+    /// `TargetPath::local` requires an absolute path.
     /// The default root scope sends no prefix and touches no controller files.
     pub fn prefix(mut self, prefix: crate::TargetPath) -> Self {
         self.prefix = Some(prefix);

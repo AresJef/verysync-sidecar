@@ -578,7 +578,10 @@ pub struct EventSubscription {
     cursor: EventCursor,
 }
 impl EventSubscription {
-    /// Receive the next item or terminal error; `None` means the task has ended.
+    /// Receive the next item or terminal error. `None` means the task has ended.
+    /// Dropping a pending wait lets you poll again. A timeout delivered as
+    /// `Some(Err(error))` ends the stream. Resume from the last processed cursor
+    /// and refresh current state before relying on new events.
     ///
     /// # Errors
     ///

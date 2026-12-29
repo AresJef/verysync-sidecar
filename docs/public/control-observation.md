@@ -19,7 +19,21 @@ async fn wait_once(watch: &mut FolderObservation) -> Result<Option<FolderObserva
 }
 ```
 
-A timeout leaves the watch open. `Ok(None)` ends the stream. For
+For a single folder, `next_within` can return `Err(Error::Timeout { .. })`
+both when your wait expires and when the event stream fails. Keep the error
+and inspect `error.location().entry()` before deciding how to continue.
+
+- `FolderObservation::next_within` identifies the caller's wait deadline.
+  The delivered position stays put. Wait again on the same watch.
+- A terminal request timeout can instead identify `FoldersClient::observe`.
+  An interruption gap can precede it. The next read returns `Ok(None)`.
+  Stop relying on the old snapshot. Reopen from the last position you
+  processed and verify current state before using later events.
+
+A [shared reader](events.md#share-standard-events-across-folders) returns
+terminal errors inside a nested result. A single watch does not.
+
+`Ok(None)` means the stream ended. For
 `Ok(Some(update))`, handle `item` and inspect `refresh` before saving
 `watch.position()`. Call `watch.close().await` when finished.
 
@@ -32,7 +46,7 @@ reporting the new engine's state.
 
 Save `FolderObservationPosition` in a private location after you handle an update. It supports Serde and contains the selected folder, optional peer, and consumed event cursor. It carries no endpoint or credential. At restart, reconnect with the intended address, trust settings, and fresh credentials, then pass that position to `client.folders().resume_observation` with a new event policy. Resume checks the stored source and device against the connection. The first notice explains why the history since the saved position remains uncertain.
 
-Use `next_within` to give one wait a deadline. If it times out while handling a pending update, the delivered position stays put. Call `next_within` again to continue that update, or `close` to end reads from this watch. Closing or dropping the watch leaves the program and any existing synchronization work running. If you close before handling a buffered update, save the last delivered position.
+Closing or dropping the watch leaves the program and any existing synchronization work running. If you close before handling a buffered update, save the last delivered position.
 
 The `observe_control` example opens a watch, waits for one update and saves a position. In the 0.3.0 checkout run `cargo run --locked --example observe_control -- --help` for both forms. New consumers can use the compatible 0.3.x dependency in the [quick start](../../README.md#quick-start). Give each run a new position file in a directory you control. Send the host's private JSON on standard input to keep the API key out of command-line arguments. A second process can continue with the saved position and newly supplied credentials.
 

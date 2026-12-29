@@ -51,10 +51,21 @@ sends `selected=false&removefromall=true`. It can affect other nodes; never
 infer retained files from an acknowledgement. Mutations recheck identity and
 configured scope, share the Client clone lock and are never retried.
 
-`folders().set_selective_path_and_verify` checks the requested path's selection after
-one change. Pass `None` to check selection alone or `Some(true)` or
-`Some(false)` to also check index presence or absence. Inspect `original`
-for a refusal inside `Ok(report)` and `observation_error` for a failed read.
+`folders().set_selective_path_and_verify` needs a matching entry for the
+requested path. Pass `None` to check only its `selected` flag. With
+`Some(true)` or `Some(false)`, the SDK also compares that entry's
+`exists_locally` flag with the requested value. Neither a false flag nor a
+missing entry proves the file was deleted from disk.
+
+For `Deselect` with `Some(false)`, compare two preflight results.
+
+| What the engine returns | What you get without a write |
+| --- | --- |
+| A matching row with both flags false | `AlreadyMatched` and `expected_index_presence_observed = Some(true)` |
+| No matching row | `Ok(report)` with `NotSubmitted`, a `PreconditionFailed` error in `original` and no presence result |
+
+If the row disappears during verification, check `observation_error`.
+The missing row cannot satisfy either goal.
 After interruption, read the selection and destination before another write.
 Check the intended recipient's file when you need to verify the delivered
 bytes.

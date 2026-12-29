@@ -341,10 +341,16 @@ impl crate::folders::FoldersClient<'_> {
 
     /// Request selection or deselection for one exact indexed path and verify
     /// the native flags on the selected device. The mode must already be
-    /// enabled. The optional existence goal refers to the engine's index,
-    /// and actual files or effects on other devices require independent proof.
-    /// Pass `None` to check selection alone. `Some(true)` also asks for index
-    /// presence and `Some(false)` asks for absence.
+    /// enabled. Pass `None` to check only `selected`. With `Some(true)` or
+    /// `Some(false)`, the matching row's `exists_locally` must also equal that
+    /// value. A false flag cannot prove deletion from disk.
+    ///
+    /// With `Deselect` and `Some(false)`, a row with both flags false yields
+    /// `AlreadyMatched` and `expected_index_presence_observed = Some(true)`.
+    /// A missing row at preflight yields `Ok(report)` with `NotSubmitted`,
+    /// `PreconditionFailed` in `original` and no presence result. A missing row
+    /// during verification fails the check in `observation_error`.
+    ///
     /// An explicit `RemoveFromAll` request is never skipped based on this
     /// device's selection flag. It can affect every participating device.
     ///

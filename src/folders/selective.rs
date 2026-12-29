@@ -303,7 +303,10 @@ pub struct SelectivePathReport {
     pub original: Option<Result<SelectiveAcknowledgement>>,
     /// Selected path's last observed flags, if available.
     pub observed: Option<SelectiveEntry>,
-    /// Whether the engine reported the caller's optional existence condition.
+    /// `Some(true)` means the matching entry's `exists_locally` equaled the
+    /// requested value, including when both were false. `Some(false)` means
+    /// they differed. `None` means no comparison was requested or made.
+    /// Check `observation_error` if a later read could not find the entry.
     pub expected_index_presence_observed: Option<bool>,
     /// Reason the optional verification could not finish.
     pub observation_error: Option<Error>,

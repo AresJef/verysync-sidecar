@@ -117,8 +117,10 @@ The protocol fixture uses thirty seconds for this SFTP observation and ten for
 the other peers, recording the selected limit separately from actual duration.
 The SDK adds no retry. SFTP private-key paths use
 `SftpPrivateKey::File(target_path)` and the target's path syntax; the controller opens
-no key file. `insecure_tls: Some(true)` explicitly disables native peer verification
-for SFTP/WebDAV and should be limited to deliberately trusted test endpoints.
+no key file. For SFTP, even `insecure_tls: Some(false)` cannot confirm the
+[SSH host key](#check-sftp-server-identity-separately) on v2.33.2.
+For HTTPS WebDAV, `Some(true)` disables certificate verification. Keep that
+override confined to trusted test endpoints.
 `domain` and `guest` select the native SMB authentication settings;
 positive domain/guest effects retain separate acceptance requirements.
 
@@ -203,7 +205,7 @@ Choosing a missing side can plan deletion. Review the replacement actions and
 explicitly execute that exact new preview. No old data backup or rollback is
 provided by the SDK.
 
-The direct call returns a `LocalSyncRun`. For a reopenable
+`local_sync().run_preview()` returns a `LocalSyncRun`. For a reopenable
 `LocalSyncRunReceipt`, use `execute_preview` and keep its `receipt` field. Observe `local_sync().run()` and compare
 its exact run ID before interpreting finish time, counters and result pages.
 The native zero finish timestamp means unfinished. Even a finished run can have
@@ -309,7 +311,9 @@ warns that continuity is unverified; an upstream start-time string is not a
 durable generation token. Changed before/after generations discard the batch.
 Reported resets, missing events and interior sequence holes produce explicit
 gaps. Refresh affected state after a gap. A transport/protocol error produces a
-gap and terminal error, with no automatic retry. Explicitly create a new
+gap and terminal error, with no automatic retry. A request timeout
+ends the subscription. If only your own wait expires and drops the pending
+`next()` future, you can poll again without advancing the cursor. Explicitly create a new
 subscription to resume. An independent cancellation handle aborts a pending read
 without sending a job or engine command. Native waits range from zero to 55
 seconds; the caller's management deadline remains independently enforced.

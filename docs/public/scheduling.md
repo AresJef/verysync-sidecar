@@ -37,7 +37,9 @@ and empty patches are rejected before I/O. Unknown settings are preserved and
 hidden from Debug.
 
 For a global upload cap of 256 KiB/s including LAN peers, pass a nonzero
-`rate` of 256. This leaves the download cap and peer settings alone.
+`rate` of 256. The download rate value and peer settings stay unchanged.
+However, `limit_in_lan(true)` applies both global limits to LAN connections,
+so an existing download cap can start affecting local peers too.
 
 ```rust,no_run
 use std::num::NonZeroU32;

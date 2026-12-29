@@ -119,8 +119,9 @@ additional descendant levels; `levels(None)` explicitly selects the native
 unbounded-depth default. Existing byte, deadline and JSON decoding bounds still
 apply. The SDK never fetches another level automatically. The default omits prefix
 for the root scope; `prefix(TargetPath)` selects a nonempty strictly relative
-path in the target's syntax. Local callers build Path/PathBuf values with native
-path operations, and remote callers explicitly select the target style. No
+path in the target's syntax. Use `TargetPath::remote(style, value)` with the target
+style even when the engine runs locally. `TargetPath::local` requires an
+absolute path and cannot represent this prefix. No
 controller filesystem lookup, string path joining or host expansion occurs.
 
 `directories_only(false)` omits dirsonly. This matters because the fixed handler

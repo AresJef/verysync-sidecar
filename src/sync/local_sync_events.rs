@@ -602,7 +602,9 @@ impl LocalSyncEventSubscription {
     }
     /// Read one actual event, continuity warning or terminal error. Reads are
     /// performed only while this future is polled. Cancellation drops the pending
-    /// read; transport/protocol errors end observation without automatic retries.
+    /// read. Dropping just this future lets you poll again. A request timeout
+    /// delivered by the stream is terminal. Open a new subscription from the
+    /// last processed cursor and refresh the affected jobs.
     ///
     /// # Errors
     ///

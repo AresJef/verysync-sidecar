@@ -65,8 +65,10 @@ async fn repair_marker(
 ```
 
 For `repair_marker_and_verify`, read `original`, `marker_present` and
-`folder_status` separately. A marker check can fail in `observation_error`
-while a status read fails in `status_error`. For `recover_and_verify`, compare
+`folder_status` separately. If the marker check fails, inspect
+`observation_error`. Only when `marker_present` is `Some(true)` or
+`Some(false)` does the SDK check folder activity. A failure at this later
+step appears in `status_error`. For `recover_and_verify`, compare
 `before` and `current` even when `original` contains a submission error.
 The file list limits verification. Recovery still targets the entire folder.
 

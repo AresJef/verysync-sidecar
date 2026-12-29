@@ -3,9 +3,9 @@ use crate::{DiskFreeRequirement, Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
 
-/// Read the folder settings that VerySync returned. `None` means the engine
-/// omitted a value. Preserve that distinction from an explicit `false` or zero
-/// when choosing fields for a patch.
+/// Read the folder settings that VerySync returned. `None` means no usable value
+/// was reported, whether the field was missing or null. Distinguish this from
+/// an explicit `false` or zero when choosing fields for a patch.
 #[derive(Clone, Deserialize)]
 pub struct FolderAdvancedConfig {
     /// Actual native folder type, independent of sharing-key permission.
@@ -215,42 +215,42 @@ impl FolderAdvancedPatch {
         self.extended_attribute_filter = Some(value);
         self
     }
-    /// Native permission-bit ignore selection.
+    /// Choose whether to ignore permission bits.
     pub fn ignore_permissions(mut self, value: bool) -> Self {
         self.ignore_permissions = Some(value);
         self
     }
-    /// Native filename normalization selection.
+    /// Choose whether to normalize filenames.
     pub fn auto_normalize(mut self, value: bool) -> Self {
         self.auto_normalize = Some(value);
         self
     }
-    /// Minimum free space on the target folder volume; does not reserve space.
+    /// Set the free-space threshold on the target volume without reserving space.
     pub fn minimum_disk_free(mut self, value: DiskFreeRequirement) -> Self {
         self.minimum_disk_free = Some(value);
         self
     }
-    /// Native copier worker selection; zero retains native policy.
+    /// Set the copier worker count. Zero uses engine policy.
     pub fn copiers(mut self, value: u32) -> Self {
         self.copiers = Some(value);
         self
     }
-    /// Native hashing worker selection; zero retains native policy.
+    /// Set the hashing worker count. Zero uses engine policy.
     pub fn hashers(mut self, value: u32) -> Self {
         self.hashers = Some(value);
         self
     }
-    /// Whether this folder is configured to ignore deletions announced by peers.
+    /// Choose whether to ignore deletions announced by peers.
     pub fn ignore_delete(mut self, value: bool) -> Self {
         self.ignore_delete = Some(value);
         self
     }
-    /// Native pull retry pause in whole seconds.
+    /// Set the pause before retrying a pull in whole seconds.
     pub fn puller_pause_seconds(mut self, value: u32) -> Self {
         self.puller_pause_seconds = Some(value);
         self
     }
-    /// Native pull delay in whole seconds.
+    /// Set the pull delay in whole seconds.
     pub fn puller_delay_seconds(mut self, value: u32) -> Self {
         self.puller_delay_seconds = Some(value);
         self
@@ -260,92 +260,92 @@ impl FolderAdvancedPatch {
         self.max_conflicts = Some(value);
         self
     }
-    /// Whether the engine was asked to disable sparse files.
+    /// Choose whether to disable sparse files.
     pub fn disable_sparse_files(mut self, value: bool) -> Self {
         self.disable_sparse_files = Some(value);
         self
     }
-    /// Native parent-ownership selection; OS effects require separate verification.
+    /// Choose whether to copy ownership from the parent directory.
     pub fn copy_ownership_from_parent(mut self, value: bool) -> Self {
         self.copy_ownership_from_parent = Some(value);
         self
     }
-    /// Signed native modification-time comparison window in seconds.
+    /// Set the signed comparison window for modification times in seconds.
     pub fn modification_time_window_seconds(mut self, value: i32) -> Self {
         self.modification_time_window_seconds = Some(value);
         self
     }
-    /// Native concurrent-write selection; zero retains native policy.
+    /// Limit concurrent writes. Zero uses engine policy.
     pub fn max_concurrent_writes(mut self, value: u32) -> Self {
         self.max_concurrent_writes = Some(value);
         self
     }
-    /// Native fsync disable selection; enabling can affect durability.
+    /// Pass `true` to disable fsync, which can reduce durability.
     pub fn disable_fsync(mut self, value: bool) -> Self {
         self.disable_fsync = Some(value);
         self
     }
-    /// Native case-sensitivity selection; does not inspect the controller filesystem.
+    /// Specify whether the target filesystem is case-sensitive.
     pub fn case_sensitive_filesystem(mut self, value: bool) -> Self {
         self.case_sensitive_filesystem = Some(value);
         self
     }
-    /// Native directory-junction traversal selection.
+    /// Choose whether to traverse junctions as directories.
     pub fn junctions_as_directories(mut self, value: bool) -> Self {
         self.junctions_as_directories = Some(value);
         self
     }
-    /// Native ownership synchronization selection.
+    /// Choose whether to synchronize ownership.
     pub fn sync_ownership(mut self, value: bool) -> Self {
         self.sync_ownership = Some(value);
         self
     }
-    /// Native ownership publication selection.
+    /// Choose whether to publish ownership information.
     pub fn send_ownership(mut self, value: bool) -> Self {
         self.send_ownership = Some(value);
         self
     }
-    /// Native extended-attribute synchronization selection.
+    /// Choose whether to synchronize extended attributes.
     pub fn sync_extended_attributes(mut self, value: bool) -> Self {
         self.sync_extended_attributes = Some(value);
         self
     }
-    /// Native extended-attribute publication selection.
+    /// Choose whether to publish extended attributes.
     pub fn send_extended_attributes(mut self, value: bool) -> Self {
         self.send_extended_attributes = Some(value);
         self
     }
-    /// Native block-indexing selection.
+    /// Choose whether to index blocks.
     pub fn block_indexing(mut self, value: bool) -> Self {
         self.block_indexing = Some(value);
         self
     }
-    /// Native backup-only selection, distinct from the folder type.
+    /// Set backup-only mode independently of the folder type.
     pub fn backup_only(mut self, value: bool) -> Self {
         self.backup_only = Some(value);
         self
     }
-    /// Native automatic marker-repair selection; the wire spelling is intentional.
+    /// Choose whether to repair the folder marker automatically.
     pub fn auto_repair_marker(mut self, value: bool) -> Self {
         self.auto_repair_marker = Some(value);
         self
     }
-    /// Native puller-session selection.
+    /// Enable or disable puller sessions.
     pub fn puller_session_enabled(mut self, value: bool) -> Self {
         self.puller_session_enabled = Some(value);
         self
     }
-    /// Native alternate-puller selection.
+    /// Enable or disable the alternate puller.
     pub fn ants_puller_enabled(mut self, value: bool) -> Self {
         self.ants_puller_enabled = Some(value);
         self
     }
-    /// Native Live Photo ignore selection.
+    /// Choose whether to ignore Live Photos.
     pub fn ignore_live_photos(mut self, value: bool) -> Self {
         self.ignore_live_photos = Some(value);
         self
     }
-    /// Explicit target labels; values are omitted from Debug.
+    /// Replace the target labels. Debug omits their values.
     pub fn tags(mut self, value: Vec<String>) -> Self {
         self.tags = Some(value);
         self

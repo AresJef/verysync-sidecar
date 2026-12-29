@@ -53,20 +53,23 @@ pub struct DeviceAdvancedConfig {
     /// Expected native certificate-name selection; empty retains native policy.
     #[serde(rename = "certName")]
     pub certificate_name: Option<String>,
-    /// Trust this peer as a native introducer; actual introductions are separate.
+    /// Whether this peer is configured as an introducer.
     #[serde(rename = "introducer")]
     pub introducer: Option<bool>,
-    /// Select native introduction-removal behavior.
+    /// Whether the engine is configured to skip introduction removals.
     #[serde(rename = "skipIntroductionRemovals")]
     pub skip_introduction_removals: Option<bool>,
-    /// Set the introduction source with `Some(id)` or clear it with `None`.
-    /// Omit this setter to leave the source unchanged.
+    /// Missing or null gives `None`. An empty string gives
+    /// `Some(IntroductionSource::None)`, meaning explicitly no source.
+    /// A valid ID gives `Some(IntroductionSource::Device(id))`. Other nonempty
+    /// text gives `Some(IntroductionSource::Unknown(text))`.
+    /// To change the source, use [`DeviceAdvancedPatch::introduced_by`].
     #[serde(rename = "introducedBy")]
     pub introduced_by: Option<IntroductionSource>,
     /// Native peer network rules; not controller routes or firewall rules.
     #[serde(rename = "allowedNetworks")]
     pub allowed_networks: Option<Vec<String>>,
-    /// Select native automatic folder acceptance; enabling may register future offers.
+    /// Whether the engine can accept future folder offers automatically.
     #[serde(rename = "autoAcceptFolders")]
     pub auto_accept_folders: Option<bool>,
     /// Native outstanding request budget in KiB; zero retains native policy.
@@ -149,17 +152,17 @@ impl DeviceAdvancedPatch {
         self.self_classification = Some(value);
         self
     }
-    /// Expected native certificate-name selection; empty retains native policy.
+    /// Set the expected certificate name. An empty name retains engine policy.
     pub fn certificate_name(mut self, value: impl Into<String>) -> Self {
         self.certificate_name = Some(value.into());
         self
     }
-    /// Trust this peer as a native introducer; actual introductions are separate.
+    /// Choose whether to trust this peer as an introducer.
     pub fn introducer(mut self, value: bool) -> Self {
         self.introducer = Some(value);
         self
     }
-    /// Select native introduction-removal behavior.
+    /// Choose whether to skip introduction removals.
     pub fn skip_introduction_removals(mut self, value: bool) -> Self {
         self.skip_introduction_removals = Some(value);
         self
@@ -171,37 +174,37 @@ impl DeviceAdvancedPatch {
             Some(value.map_or(IntroductionSource::None, IntroductionSource::Device));
         self
     }
-    /// Native peer network rules; not controller routes or firewall rules.
+    /// Replace this peer's network rules without changing controller routes.
     pub fn allowed_networks(mut self, value: Vec<String>) -> Self {
         self.allowed_networks = Some(value);
         self
     }
-    /// Select native automatic folder acceptance; enabling may register future offers.
+    /// Allow or prevent automatic registration of future folder offers.
     pub fn auto_accept_folders(mut self, value: bool) -> Self {
         self.auto_accept_folders = Some(value);
         self
     }
-    /// Native outstanding request budget in KiB; zero retains native policy.
+    /// Set the outstanding request budget in KiB. Zero uses engine policy.
     pub fn max_request_kib(mut self, value: u32) -> Self {
         self.max_request_kib = Some(value);
         self
     }
-    /// Native untrusted-peer selection; does not establish encryption.
+    /// Mark this peer trusted or untrusted. Verify encryption separately.
     pub fn untrusted(mut self, value: bool) -> Self {
         self.untrusted = Some(value);
         self
     }
-    /// Native desired connection count; zero retains native policy.
+    /// Request a connection count. Zero uses engine policy.
     pub fn num_connections(mut self, value: u32) -> Self {
         self.num_connections = Some(value);
         self
     }
-    /// Native peer-specific remote-name adoption selection.
+    /// Choose whether to adopt remote device names on connection.
     pub fn overwrite_remote_device_names_on_connect(mut self, value: bool) -> Self {
         self.overwrite_remote_device_names_on_connect = Some(value);
         self
     }
-    /// Explicit complete ignored-folder list for this peer or template.
+    /// Replace the complete ignored-folder list for this peer or template.
     pub fn ignored_folders(mut self, value: Vec<IgnoredFolder>) -> Self {
         self.ignored_folders = Some(value);
         self
