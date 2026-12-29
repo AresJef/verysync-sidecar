@@ -20,8 +20,15 @@ device, authorization and operation inputs when you make a change.
 
 For a pinned archive, select `UpgradePreflightSource::FixedArchive` with the
 exact version, operating system, architecture and build variant. A listed
-artifact gives you its recorded length and checksum. The preflight does not
-open an archive or URL. The fixed artifact and explicit URL routes have their
+artifact gives you its recorded length and checksum. Inspect
+`report.upgrade_source` even when the call returns `Ok(report)`.
+`FixedArchiveListed` identifies the catalog entry. For `FixedArchiveUnlisted`,
+`version_listed: false` means the version is missing and `true` means only
+the requested build is missing for that version. Check `report.observation`
+for selected read failures. With no reads it remains `None`.
+
+The preflight does not open an archive or URL.
+The fixed artifact and explicit URL routes have their
 own requirements. The previously observed official v2.33.2 provider feed
 omitted Windows ARM64. That historical result applies to the provider path
 and the observed feed. A live provider report can supply current metadata or

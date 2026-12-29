@@ -123,8 +123,12 @@ impl crate::managed::UpgradesClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `UnlistedProgramVersion` or `UnsupportedProgramTarget` if the requested fixed
-    /// build cannot be selected. Inspect the report for read failures.
+    /// Inspect `report.upgrade_source` even on success. Where `OfficialProgram::select`
+    /// returns `UnlistedProgramVersion` or `UnsupportedProgramTarget`, this preflight
+    /// returns `Ok(report)` with `FixedArchiveUnlisted`. A false `version_listed` means
+    /// the version is absent. True means the version exists without this target build.
+    /// Other catalog errors propagate. Selected read failures stay in `report.observation`,
+    /// which is absent when you request no reads.
     pub async fn preflight_upgrade(
         self,
         source: UpgradePreflightSource<'_>,

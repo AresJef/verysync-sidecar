@@ -306,9 +306,14 @@ impl ManagedInstance {
     /// can occur as part of the accepted upload. Inspect the report before
     /// making another installation decision.
     ///
+    /// Choose a supported standard build matching the owned OS and architecture.
+    /// An already matching executable can satisfy the goal without an upload.
+    /// Without a checkpoint callback, save the returned installation receipt yourself.
+    ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if the upgrade cannot be initialized. Inspect `Ok(report)` for
+    /// Deadline setup can return `InvalidInput`. Failure to generate an attempt ID
+    /// returns `RuntimeUnavailable`. Inspect `Ok(report)` for
     /// failed verification, uncertain installation and checkpoint errors such as `CallbackFailed`
     /// or `CallbackPanicked`.
     pub async fn install_kernel_upgrade(
@@ -347,7 +352,8 @@ impl ManagedInstance {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if the upgrade cannot be initialized. Inspect `Ok(report)` for
+    /// Deadline setup can return `InvalidInput`. Failure to generate an attempt ID
+    /// returns `RuntimeUnavailable`. Inspect `Ok(report)` for
     /// failed verification, uncertain installation and checkpoint errors such as `CallbackFailed`
     /// or `CallbackPanicked`.
     pub async fn upgrade_kernel_and_wait_ready(

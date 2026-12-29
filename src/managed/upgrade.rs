@@ -56,13 +56,18 @@ impl ManagedInstance {
     /// retains locks until cleanup ends. A mutation may already have occurred.
     /// This invalidates the old clean-generation backup claim even for checks;
     /// successfully start and normally stop again before taking a new snapshot.
-    /// Record a stopped CLI attempt and bind a trusted target executable
-    /// before it can modify the caller's dedicated program copy.
     ///
-    /// Use the same stopped owner and its receipt with
-    /// [ManagedInstance::observe_upgrade_program] after an uncertain result.
-    /// The target identifies a program for later comparison. It does not
-    /// control which archive the explicit CLI command obtains.
+    /// Pass `None` for `Check`. Passing `Some` produces a `QueryFailed` receipt
+    /// with an inner `InvalidInput` before the helper starts.
+    ///
+    /// For `Provider` and `FromUrl`, pass `Some(&target)` before launch to compare
+    /// the executable later with [`ManagedInstance::observe_upgrade_program`].
+    /// Choose a supported standard v2.33.2 build matching the engine OS and
+    /// architecture with a digest different from the original. Failed binding
+    /// prevents launch. The target neither selects nor verifies the CLI download.
+    ///
+    /// With `None`, a modifying command can still run. Its receipt cannot be
+    /// bound later. Expect `Unconfirmed(NoTrustedTarget)` after an uncertain write.
     ///
     /// # Errors
     ///

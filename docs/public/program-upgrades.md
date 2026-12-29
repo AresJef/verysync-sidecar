@@ -17,7 +17,9 @@ establish compatibility with every previous database format.
 
 ## Install and verify a fixed kernel
 
-Select a locally available official archive and its matching catalog entry.
+Select a local official archive and a supported standard v2.33.2 build
+matching the owned engine’s OS and architecture. A catalog entry alone
+does not guarantee a trusted executable digest for installation.
 The archive must stay unchanged while the SDK reads it. Use a dedicated
 managed executable and keep a normal stopped-state backup before upgrading.
 
@@ -48,20 +50,21 @@ async fn install(
     core: &verysync_sidecar::ManagedInstance,
     archive: std::path::PathBuf,
     target: &verysync_sidecar::OfficialProgram,
-) -> verysync_sidecar::Result<()> {
-    use verysync_sidecar::OperationOptions;
-
-    let report = core
-        .install_kernel_upgrade(
-            verysync_sidecar::LocalAbsolutePath::new(archive)?,
-            target,
-            OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(45)?),
-        )
-        .await?;
-    println!("{report}");
-    Ok(())
+) -> verysync_sidecar::Result<verysync_sidecar::managed::KernelInstallationReport> {
+    let archive = verysync_sidecar::LocalAbsolutePath::new(archive)?;
+    let timeout = verysync_sidecar::NonZeroTimeout::from_secs(45)?;
+    core.install_kernel_upgrade(archive, target, verysync_sidecar::OperationOptions::new(timeout))
+        .await
 }
 ```
+
+`install(...).await?` returns a report. Save `report.installation.receipt`
+privately and inspect `report.installation.result` separately from
+`report.outcome` and `report.completion()`. For example, a missing archive
+can produce `NotInstalled`, a `NotSubmitted` receipt and an inner error.
+For `Unconfirmed`, keep the receipt and check the disk observation and
+`verification_error` before deciding what to do. Check `persistence_error`
+even after a verified installation. A matching file cannot recover a lost reply.
 
 Set one total timeout with `OperationOptions`. Add
 `ManagedOptions::with_transient_read_retries` to permit one extra read of the
@@ -76,7 +79,9 @@ pass a cancellation channel with `cancel_wait_on` and send `true`. The
 returned report says how far the SDK got. The native operation may continue
 after an upload was dispatched, so inspect the report before trying again.
 
-To keep request evidence across application restarts, configure
+The example uses no checkpoint callback. If the application exits before
+saving the returned receipt, it can lose the request evidence. To persist
+checkpoints during the operation, configure
 `OperationOptions::save_upgrade_checkpoints`. Save the before-upload and
 request-finished receipts in separate private slots for the same operation ID.
 Use the finished slot when present. A before-upload receipt by itself leaves
@@ -107,7 +112,8 @@ retries the new selection instead of silently opening a possibly migrated
 database with the old executable. Cleanup may still be ending when an immediate
 retry reports the state busy.
 
-Supply a `save_pin` callback that durably stores the manifest digest separately
+Use `record_stop` to capture the original shutdown result and any later
+observation before checking exit. Supply a `save_pin` callback that durably stores the manifest digest separately
 from the backup. If it fails, the function leaves the owner stopped. Check the
 restart report for a transition before using the new generation.
 
@@ -116,15 +122,17 @@ async fn change(
     core: &mut verysync_sidecar::ManagedInstance,
     destination: std::path::PathBuf,
     next: verysync_sidecar::LocalProgram,
+    record_stop: impl FnOnce(&verysync_sidecar::managed::ManagedShutdownReport),
     save_pin: impl FnOnce([u8; 32]) -> verysync_sidecar::Result<()>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<verysync_sidecar::managed::ManagedRestartReport, Box<dyn std::error::Error>> {
     use verysync_sidecar::managed::StateBackupOptions;
-    let stopped = core
+    let shutdown = core
         .shutdown(verysync_sidecar::OperationOptions::new(
             verysync_sidecar::NonZeroTimeout::from_secs(10)?,
         ))
-        .await?
-        .original?;
+        .await?;
+    record_stop(&shutdown);
+    let stopped = shutdown.confirmed_exit().ok_or("Exit is still uncertain")?;
     if !stopped.tree_stopped || !stopped.state_released || stopped.forced || stopped.code != Some(0) {
         return Err("Check the exit report before taking a backup".into());
     }
@@ -142,10 +150,7 @@ async fn change(
             )?),
         )
         .await?;
-    if report.transition.is_none() {
-        return Err(report.to_string().into());
-    }
-    Ok(())
+    Ok(report)
 }
 ```
 
@@ -216,7 +221,8 @@ review.
 
 ### Inspect cached programs
 
-`ProgramCache::inventory(references, limit).await` takes an `InventoryLimit` and reads an existing cache. It lists the current
+Enable `download` and open a [program cache](program-cache.md).
+On that handle, `cache.inventory(references, limit).await` takes an `InventoryLimit` and reads an existing cache. It lists the current
 indexed generation, retained generations with verified provenance, and
 unknown directories. It reports measured executable hashes and logical bytes
 where available. You can supply a running observation from a managed handle
@@ -291,7 +297,18 @@ check. The SDK performs no automatic fallback from a missing provider release.
 requires a normally stopped owner. `Check`, `Provider` and `FromUrl` map to the actual native
 `upgrade --check-only`, `upgrade` and `upgrade --from URL` forms with an explicit
 private `--home`. URLs require HTTP(S), a host and no credentials/fragment.
-The kernel handles provider/URL transport, not the SDK's pinned downloader.
+Choose the second argument before calling the CLI.
+
+| Command | Target argument | What you can recover |
+| --- | --- | --- |
+| `Check` | `None` | A query receipt. Supplying `Some` yields `QueryFailed` and inner `InvalidInput` before launch. |
+| `Provider` or `FromUrl` | `Some(&target)` | Successful binding records the original and target digests for later comparison. A binding failure prevents launch. |
+| `Provider` or `FromUrl` | `None` | The command can modify the executable. The receipt has no trusted comparison target and cannot acquire one later. |
+
+For comparison, choose a supported standard v2.33.2 build matching the
+engine’s OS and architecture with a digest different from the current file.
+The target neither selects nor verifies the kernel’s download. The kernel
+handles the provider or URL transport and extraction.
 
 The SDK lease remains held, and the upstream lock is checked then released for
 the CLI to acquire. The child has exact process-group/Job containment, bounded
@@ -343,17 +360,19 @@ Pass a total time allowance. Each HTTP request also keeps the deadline
 configured on the connection.
 
 ```rust,no_run
-async fn check(client: &verysync_sidecar::Client) -> verysync_sidecar::Result<()> {
-    let attempt = client
-        .upgrades()
+use verysync_sidecar::managed::{KernelUpgradeCheck, UpgradeOperationResult};
+
+async fn check(
+    client: &verysync_sidecar::Client,
+) -> verysync_sidecar::Result<UpgradeOperationResult<KernelUpgradeCheck>> {
+    client.upgrades()
         .query_provider_once(verysync_sidecar::NonZeroTimeout::from_secs(12)?)
-        .await?;
-    eprintln!("Upgrade check: {:?}", attempt.receipt.outcome());
-    let check = attempt.result?;
-    println!("Provider reports a newer release: {}", check.newer);
-    Ok(())
+        .await
 }
 ```
+
+Save `attempt.receipt` before reading `attempt.result`. On a successful
+query, `newer` reflects the provider’s answer at that time.
 
 The outer result reports whether the SDK could start recording the attempt.
 The inner result retains the original operation's error and its cause. The
@@ -377,10 +396,10 @@ selected program before deciding whether to continue.
 
 ## Check a dedicated executable after an uncertain upgrade
 
-Use `ManagedInstance::upload_kernel_upgrade` for a running
-owned instance or `run_cli_upgrade` with a modifying
-stopped-state command. These methods check the original executable and bind the
-trusted digest of the matching standard v2.33.2 executable before it can change.
+For a running owner, pass the trusted target to `ManagedInstance::upload_kernel_upgrade`.
+For a stopped owner, pass `Some(&target)` to a modifying
+[CLI command](#explicit-contained-cli-operation) before dispatch. With `None`,
+a later comparison can only report `Unconfirmed(NoTrustedTarget)`.
 Keep the owning handle and the returned receipt together. Use your own
 writable copy of the program. Keep other applications from changing it.
 

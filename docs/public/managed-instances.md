@@ -32,6 +32,10 @@ async fn open_dedicated(
 }
 ```
 
+Both startup examples convert `ManagedStartError` to the underlying SDK error.
+If you need to know whether launch was attempted, inspect `dispatch()` before
+conversion as in [owned_service](../../examples/owned_service.rs).
+
 ## Choose paths and a management address
 
 Fresh instances use a separate loopback tunnel address. Existing marked state
@@ -352,17 +356,20 @@ finish. A successful HTTP response is only acknowledgement. Inspect the confirme
 returned without a second request.
 
 ```rust
-use verysync_sidecar::{managed::ManagedExit, ManagedInstance};
+use verysync_sidecar::{managed::ManagedShutdownReport, ManagedInstance};
 
-async fn close_dedicated(instance: &mut ManagedInstance) -> verysync_sidecar::Result<ManagedExit> {
+async fn close_dedicated(instance: &mut ManagedInstance) -> verysync_sidecar::Result<ManagedShutdownReport> {
     instance
         .shutdown(verysync_sidecar::OperationOptions::new(
             verysync_sidecar::NonZeroTimeout::from_secs(10)?,
         ))
         .await
-        .and_then(|report| report.original)
 }
 ```
+
+Keep `original` and `later` together. Use `report.confirmed_exit()` to include
+a later confirmed exit even if the original wait failed. If it returns `None`,
+keep observing the same generation before touching its files.
 
 The deadline covers the identity check, API request and exit wait together.
 Authentication/business failures retain the normal typed errors; a possible
@@ -403,23 +410,13 @@ and any expected SHA-256 before execution.
 ```rust
 use verysync_sidecar::ManagedInstance;
 
+// Check report.transition before using the new client. If absent, inspect
+// report.shutdown and report.startup_error before taking another action.
 async fn restart_dedicated(
     instance: &mut ManagedInstance,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let report = instance
-        .restart(
-            None,
-            verysync_sidecar::OperationOptions::new(verysync_sidecar::NonZeroTimeout::from_secs(
-                30,
-            )?),
-        )
-        .await?;
-    if report.transition.is_none() {
-        return Err(report.to_string().into());
-    }
-    let _fresh = instance.client().system_status().await?;
-    println!("Restarted and read system status.");
-    Ok(())
+) -> verysync_sidecar::Result<verysync_sidecar::managed::ManagedRestartReport> {
+    let timeout = verysync_sidecar::NonZeroTimeout::from_secs(30)?;
+    instance.restart(None, verysync_sidecar::OperationOptions::new(timeout)).await
 }
 ```
 

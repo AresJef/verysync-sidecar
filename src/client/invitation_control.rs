@@ -320,7 +320,8 @@ impl crate::folders::FoldersClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if operation setup fails validation. Inspect `Ok(report)` for the
+    /// A local peer ID returns `LocalDeviceProtected` before the workflow starts.
+    /// Invalid deadline setup returns `InvalidInput`. Inspect `Ok(report)` for the
     /// original result and subsequent evidence.
     /// Distinguish preflight failures and explicit refusals from a reported
     /// [`MutationOutcomeUnknown`](crate::Error::MutationOutcomeUnknown) after dispatch.

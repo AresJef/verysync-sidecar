@@ -25,7 +25,7 @@ Return false to leave the folder unchanged.
 
 ```rust,no_run
 use verysync_sidecar::{
-    folders::FolderPatch, operation::SettingsChange, operation::SettingsFieldState, Client,
+    folders::FolderPatch, operation::SettingsChange, operation::SettingsCommit, Client,
     FolderId,
 };
 
@@ -33,22 +33,24 @@ async fn apply_reviewed_preview(
     client: &Client,
     id: &FolderId,
     approve: impl FnOnce(&verysync_sidecar::operation::SettingsPreview) -> bool,
-) -> verysync_sidecar::Result<()> {
+) -> verysync_sidecar::Result<Option<SettingsCommit>> {
     let patch = FolderPatch::default().label("Shared reports").paused(true);
     let preview = client
         .preview_settings(&[SettingsChange::Folder { id, patch: &patch }])
         .await?;
-    if approve(&preview) {
-        let result = client.commit_settings_preview(preview).await;
-        for field in result.steps.iter().flat_map(|step| &step.fields) {
-            if field.state == SettingsFieldState::Confirmed {
-                println!("Confirmed a selected field.");
-            }
-        }
+    if !approve(&preview) {
+        return Ok(None);
     }
-    Ok(())
+    Ok(Some(client.commit_settings_preview(preview).await))
 }
 ```
+
+A preview failure returns an error. `Ok(None)` means the reviewer declined.
+`Ok(Some(commit))` gives you the report even if the device refused the change.
+Keep each step’s `submission`, `error` and `fields` together. A conflict can
+prevent submission. A lost reply can leave submission uncertain even when
+the requested values are visible. Read current settings before considering
+another write. Never replay the patch automatically.
 
 Each step keeps the original submission evidence alongside the field results.
 A device can acknowledge a request while one or more fields still differ.

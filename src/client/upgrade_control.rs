@@ -366,7 +366,8 @@ impl crate::managed::UpgradesClient<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if the deadline cannot be established. Provider failures remain in
+    /// Returns `InvalidInput` for an invalid deadline or `RuntimeUnavailable` if
+    /// attempt ID generation fails. Provider failures remain in
     /// `Ok(report)`.
     pub async fn query_provider(self, options: OperationOptions) -> Result<UpgradeQueryReport> {
         crate::error::at_entry!("UpgradesClient::query_provider", async move {

@@ -49,7 +49,8 @@ async fn connect(
 `trusted_certificates_pem()` adds the certificates in a PEM bundle to the normal
 platform roots. `trusted_certificate_der()` adds one DER certificate. Each input
 is nonempty and at most one MiB; a PEM bundle must contain certificates, and a
-transport accepts at most 64 additional roots across calls. PEM decoding is not
+transport accepts at most 64 additional roots and 16 MiB of total certificate
+input across calls. PEM decoding is not
 full X.509 validation: malformed DER can fail when the HTTP client constructs its
 trust store. Successful decoding also does not prove a server's certificate,
 name, validity interval or actual handshake will be accepted. The methods do
