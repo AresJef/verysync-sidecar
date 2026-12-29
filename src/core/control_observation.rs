@@ -314,12 +314,19 @@ impl FolderObservation {
 
     /// Wait up to a caller-selected duration without consuming undelivered updates.
     ///
-    /// A timeout ends this wait only. Call [Self::close] to stop reading.
+    /// Call [Self::close] to stop reading. Inspect each update for a failed snapshot refresh.
     ///
     /// # Errors
     ///
-    /// Returns `Timeout` if no update arrives in time. Stream failures propagate as errors.
-    /// Inspect each update for a failed snapshot refresh.
+    /// Stream failures propagate as errors. For `Err(Error::Timeout { .. })`,
+    /// check `error.location().entry()` before deciding whether to wait again.
+    ///
+    /// - `"FolderObservation::next_within"` means only this wait expired. The subscription
+    ///   stays open and the delivered position stays unchanged. Wait again on this watch.
+    /// - `"FoldersClient::observe"` or `"FoldersClient::resume_observation"` means a request
+    ///   timed out and ended the stream. An interruption gap may precede the error.
+    ///   The next read returns `Ok(None)`. Stop relying on the old snapshot. Reopen
+    ///   from the last position you processed and refresh the current state.
     pub async fn next_within(
         &mut self,
         limit: crate::NonZeroTimeout,

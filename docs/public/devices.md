@@ -134,9 +134,11 @@ evidence; deletion alone is not a promise of disconnection or key revocation.
 
 `DeviceConfig::advanced_configuration()` and
 `DeviceDefaults::advanced_configuration()` decode additional native settings
-without another request. Missing fields remain absent. `IntroductionSource`
-distinguishes an explicit empty source, a parsed device identity and an unknown
-native value; an outer `None` means the field was absent. Debug hides identities,
+without another request. For `introduced_by`, an outer `None` means the field
+was absent or `null`. An empty string gives `Some(IntroductionSource::None)`,
+meaning explicitly no source. Other strings identify a device or preserve an
+unknown native value. Omit `DeviceAdvancedPatch::introduced_by` to keep the
+current source or pass `None` to clear it. Debug hides identities,
 unknown text and other private values.
 
 Pass a `DeviceAdvancedPatch` to `DevicePatch::advanced_configuration` to select
@@ -182,7 +184,7 @@ remained present when the receiver configured the address.
 `Capability::DeviceIntroduction` records this scope in `library_capabilities()`.
 [Native workflow](https://github.com/AresJef/verysync-sidecar/actions/runs/44292513846)
 
-```no_run
+```rust,no_run
 use verysync_sidecar::{Client, devices::DeviceAdvancedPatch, DeviceId, devices::DevicePatch};
 
 async fn choose_peer_preferences(

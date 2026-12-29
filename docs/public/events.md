@@ -10,11 +10,14 @@ Subscribe to watch changes on the selected VerySync v2.33.2 instance. A
 subscription belongs to the caller. Closing it leaves the program running.
 See [desktop event handling](host-integration.md#h2-desktop-events) for a host example.
 
-If events 2 and 4 arrive after the saved position 1, you receive event 2, a
-notice that event 3 is missing, then event 4. Your position moves to 2, 3 and 4
+On an open subscription at position 1, if events 2 and 4 arrive, you receive
+event 2, a notice that event 3 is missing, then event 4. Your position moves to 2, 3 and 4
 as you receive those items. On the gap, read the current state you need before
 relying on later updates. Store the position only after your application has
 processed the item and any required refresh.
+
+When you resume from a saved position, you first receive a
+`ResumedContinuityUnverified` gap before the stream replays available events.
 
 ```rust,no_run
 use verysync_sidecar::{Client, Result};

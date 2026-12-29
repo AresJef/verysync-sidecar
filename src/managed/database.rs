@@ -155,15 +155,22 @@ impl ManagedInstance {
     /// inspection invalidates a prior clean-generation backup claim: explicitly
     /// start and normally stop again before taking a fresh snapshot.
     ///
-    /// ```rust,no_run
-    /// use verysync_sidecar::{FolderId, ManagedInstance, NonZeroTimeout, managed::DatabaseCommand};
+    /// Check `outcome` before reading `counts`. A missing row does not imply a zero count.
     ///
-    /// async fn inspect(core: &mut ManagedInstance, folder: FolderId) -> verysync_sidecar::Result<()> {
-    ///     let result = core.run_database_command(
-    ///         DatabaseCommand::Counts(folder), NonZeroTimeout::from_secs(10)?,
-    ///     ).await?;
-    ///     println!("Database helper tree stopped: {}", result.tree_stopped);
-    ///     Ok(())
+    /// ```rust,no_run
+    /// use verysync_sidecar::{
+    ///     managed::{DatabaseCommand, DatabaseCommandExit},
+    ///     FolderId, ManagedInstance, NonZeroTimeout,
+    /// };
+    ///
+    /// async fn inspect(
+    ///     core: &mut ManagedInstance,
+    ///     folder: FolderId,
+    /// ) -> verysync_sidecar::Result<DatabaseCommandExit> {
+    ///     core.run_database_command(
+    ///         DatabaseCommand::Counts(folder),
+    ///         NonZeroTimeout::from_secs(10)?,
+    ///     ).await
     /// }
     /// ```
     ///

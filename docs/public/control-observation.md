@@ -23,9 +23,11 @@ For a single folder, `next_within` can return `Err(Error::Timeout { .. })`
 both when your wait expires and when the event stream fails. Keep the error
 and inspect `error.location().entry()` before deciding how to continue.
 
-- `FolderObservation::next_within` identifies the caller's wait deadline.
-  The delivered position stays put. Wait again on the same watch.
-- A terminal request timeout can instead identify `FoldersClient::observe`.
+- If `error.location().entry() == "FolderObservation::next_within"`, only
+  this wait expired. The subscription stays open and the delivered position
+  stays unchanged. Wait again on the same watch.
+- If the entry is `"FoldersClient::observe"` or
+  `"FoldersClient::resume_observation"`, a request timeout ended the stream.
   An interruption gap can precede it. The next read returns `Ok(None)`.
   Stop relying on the old snapshot. Reopen from the last position you
   processed and verify current state before using later events.

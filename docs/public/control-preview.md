@@ -61,8 +61,14 @@ write. Later steps are `NotExecuted` when an earlier step stops the sequence.
 If a step was attempted but the result is uncertain, read the current settings
 before requesting another change. Earlier writes are retained.
 
-A listener step keeps its operation receipt. Use
-`SettingsStepResult::observe_listener` with a management endpoint, credentials
+Check `submission`, `error` and `listener_receipt` on each listener step.
+Only an attempted submission leaves a receipt. If a conflict or an earlier
+step prevented submission, `listener_receipt` is `None` and `observe_listener`
+returns `InvalidInput` before sending a request. Read the current configuration
+again and preview a new change if needed.
+
+When you have a receipt, call `SettingsStepResult::observe_listener`
+with a management endpoint, credentials
 and HTTPS trust selected by your application. The original acknowledgement
 stays in the result when readback later succeeds. Save the receipt privately
 if you need to check it again. When your application must keep a checkpoint

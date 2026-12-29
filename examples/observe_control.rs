@@ -166,7 +166,7 @@ async fn observe(old: Option<PathBuf>, new: PathBuf) -> Result<(), Box<dyn std::
         Err(Error::Timeout { .. }) => println!("The wait ended before another update was ready."),
         Err(_) => (),
     }
-    // A timeout leaves this at the last delivered update, even with work queued.
+    // This example treats both timeouts alike. In production, only error.location().entry() == "FolderObservation::next_within" means the wait expired. A request timeout ends the stream.
     let position = observation.position().clone();
     observation.close().await?;
     if !matches!(result, Err(Error::Timeout { .. })) {

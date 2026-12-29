@@ -310,8 +310,9 @@ impl SettingsStepResult {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` for incompatible connection settings or propagates a failure to
-    /// reconnect and verify the listener.
+    /// If submission was never attempted, `listener_receipt` is `None` and this method
+    /// returns `InvalidInput` before sending a request. Incompatible connection settings
+    /// also return `InvalidInput`. Failures to reconnect or verify the listener propagate.
     pub async fn observe_listener(&mut self, options: ConnectOptions) -> Result<()> {
         crate::error::at_entry!("SettingsStepResult::observe_listener", async move {
             let receipt = self.listener_receipt.as_ref().ok_or(Error::InvalidInput {

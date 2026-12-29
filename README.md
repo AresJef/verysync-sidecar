@@ -118,8 +118,8 @@ cannot establish support for your OS, transport or license.
 
 For a specific deployment, compare [program sources](docs/public/program-sources.md)
 and [transport settings](docs/public/transports.md). The
-[three-node relay example](docs/public/three-node-relay.md) shows how to
-verify the route and received bytes in a controlled setup.
+[read-only source handoff example](docs/public/three-node-relay.md) shows how
+a read-only peer served files after the original source stopped.
 
 ## API stability
 
