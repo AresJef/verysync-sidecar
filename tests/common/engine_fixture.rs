@@ -668,8 +668,57 @@ impl EngineFixture {
     }
 
     #[cfg(unix)]
-    pub fn set_probe_active(&mut self, active: bool) {
-        self.state.probe_active = active;
+    pub fn begin_probe(&mut self) {
+        self.state.probe_active = true;
+    }
+
+    #[cfg(unix)]
+    pub fn check_probe_timeout(
+        &self,
+        host: u32,
+        report: &mut Json,
+        artifact: &mut File,
+        field: &'static str,
+    ) -> TestResult {
+        let marker = self.state_dir().join(format!("owner-{host}.timeout"));
+        let failure = match marker.try_exists() {
+            Ok(false) => {
+                report[field] = Json::Bool(false);
+                return Ok(());
+            }
+            Ok(true) => {
+                report[field] = Json::Bool(true);
+                "probe host timed out"
+            }
+            Err(_) => {
+                report[field] = Json::Null;
+                "probe timeout marker unconfirmed"
+            }
+        };
+        // Keep the failure evidence even though the probe cannot hand off its state.
+        if report
+            .get("native_entire_group_stopped_before_any_fallback")
+            .is_some()
+        {
+            report["native_entire_group_stopped_before_any_fallback"] = Json::Bool(false);
+            report["external_fallback_needed"] = Json::Bool(true);
+        }
+        report["probe_failure"] = Json::from(failure);
+        writeln!(artifact, "{}", serde_json::to_string_pretty(report)?)?;
+        Err(failure.into())
+    }
+
+    #[cfg(unix)]
+    pub fn finish_probe(
+        &mut self,
+        host: u32,
+        report: &mut Json,
+        artifact: &mut File,
+    ) -> TestResult {
+        self.check_probe_timeout(host, report, artifact, "probe_host_fallback_timeout")?;
+        writeln!(artifact, "{}", serde_json::to_string_pretty(report)?)?;
+        self.state.probe_active = false;
+        Ok(())
     }
 
     pub fn state_dir(&self) -> &Path {

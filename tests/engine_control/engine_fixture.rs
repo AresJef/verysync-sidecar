@@ -121,9 +121,17 @@ sys.exit(runner["finish_fixtures"](root, identity, os.environ, 0))
         #[test]
         fn external_release_requires_confirmed_cleanup_and_both_free_locks() -> TestResult {
             let root = parent()?;
-            let mut fixture = synthetic(Some(root.path()), "exit 0")?;
+            // Force the child to run first and keep its stdin open until stop.
+            let mut fixture = synthetic(Some(root.path()), ": > ready; read stop")?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !fixture.state_dir().join("ready").try_exists()? {
+                if Instant::now() >= deadline {
+                    return Err("synthetic child did not become ready".into());
+                }
+                std::thread::yield_now();
+            }
             fixture.child.stop()?;
-            fixture.set_probe_active(true);
+            fixture.begin_probe();
             let released = fixture.state.home.with_extension("released");
             let error = fixture
                 .state
@@ -131,7 +139,11 @@ sys.exit(runner["finish_fixtures"](root, identity, os.environ, 0))
                 .expect_err("unconfirmed probe cleanup");
             assert!(error.to_string().contains("stage=probe_cleanup"));
             assert!(fixture.state.pending.is_file() && !released.try_exists()?);
-            fixture.set_probe_active(false);
+            fixture.finish_probe(
+                fixture.pid,
+                &mut serde_json::json!({}),
+                &mut tempfile::tempfile()?,
+            )?;
             let state = &mut fixture.state;
             for (name, class) in [
                 (".verysync-sidecar-lease", "lease"),
@@ -159,6 +171,56 @@ sys.exit(runner["finish_fixtures"](root, identity, os.environ, 0))
             assert!(!pending.try_exists()?);
             assert!(fs::read(released)? == record.as_bytes());
             assert_eq!(finish(root.path())?, 0);
+            Ok(())
+        }
+
+        #[test]
+        fn probe_handoff_requires_confirmed_absence_of_timeout() -> TestResult {
+            for case in ["timeout", "unreadable", "clear"] {
+                let root = parent()?;
+                let mut fixture = synthetic(Some(root.path()), "read stop")?;
+                fixture.begin_probe();
+                let home = fixture.state_dir().to_owned();
+                let marker = home.join(format!("owner-{}.timeout", fixture.pid));
+                match case {
+                    "timeout" => fs::write(&marker, "synthetic-private-timeout")?,
+                    "unreadable" => symlink(&marker, &marker)?,
+                    _ => {}
+                }
+                let pending = fixture.state.pending.clone();
+                let original = fs::read(&pending)?;
+                let released = home.with_extension("released");
+                let mut report = serde_json::json!({"external_fallback_needed": true});
+                let mut artifact = tempfile::tempfile()?;
+                fixture.child.stop()?;
+                let result = fixture.finish_probe(fixture.pid, &mut report, &mut artifact);
+                drop(fixture);
+                artifact.rewind()?;
+                let saved: Json = serde_json::from_reader(artifact)?;
+                assert!(saved == report);
+                assert_eq!(saved["external_fallback_needed"], true);
+                if case == "clear" {
+                    result?;
+                    assert_eq!(saved["probe_host_fallback_timeout"], false);
+                    assert!(!pending.try_exists()? && fs::read(released)? == original);
+                    assert_eq!(finish(root.path())?, 0);
+                    assert!(!root.path().try_exists()?);
+                } else {
+                    let error = result.expect_err("unconfirmed timeout status");
+                    assert!(!error.to_string().contains('/'));
+                    assert!(saved["probe_failure"].is_string());
+                    let expected = if case == "timeout" {
+                        Json::Bool(true)
+                    } else {
+                        Json::Null
+                    };
+                    assert_eq!(saved["probe_host_fallback_timeout"], expected);
+                    assert!(fs::read(&pending)? == original && !released.try_exists()?);
+                    assert_eq!(finish(root.path())?, 1);
+                    assert!(root.path().is_dir() && fs::read(&pending)? == original);
+                    assert!(!released.try_exists()?);
+                }
+            }
             Ok(())
         }
 

@@ -254,6 +254,9 @@ mod unix {
                         }
                     }
                 }
+                if Instant::now() >= deadline {
+                    return Err("private group observation exceeded deadline".into());
+                }
             }
             Ok(())
         }
@@ -410,12 +413,18 @@ mod unix {
                 "standalone Rust probe host failed compilation; no engine launched by it".into(),
             );
         }
-        fixture.set_probe_active(true);
+        fixture.begin_probe();
         #[cfg(target_os = "linux")]
         if ["install-race", "exec-fork"].contains(&case.as_str()) {
-            linux_primitives(&case, &helper, &source, &binary, &fixture, &mut artifact).await?;
-            fixture.set_probe_active(false);
-            return Ok(());
+            return linux_primitives(
+                &case,
+                &helper,
+                &source,
+                &binary,
+                &mut fixture,
+                &mut artifact,
+            )
+            .await;
         }
         let mode = match case.as_str() {
             "pdeath-hup" | "pdeath-kill" | "thread-pdeath" | "thread-pty" => case.as_str(),
@@ -445,6 +454,7 @@ mod unix {
             );
         }
         drop(connected);
+        let mut final_host = owner.child.id();
         if case == "conflict" {
             let mut second = ProbeOwner::start(
                 &helper,
@@ -455,10 +465,6 @@ mod unix {
             .await?;
             second.instruction("wait")?;
             second.wait().await?;
-            let timeout = fixture
-                .state_dir()
-                .join(format!("owner-{}.timeout", second.child.id()))
-                .exists();
             let child_exit = second.exit_metadata().unwrap_or(Value::Null);
             let log = fs::read_to_string(
                 fixture
@@ -486,15 +492,12 @@ mod unix {
                 })
                 .collect();
             report["second_child_exit"] = child_exit.clone();
-            let challenger_rejected =
-                !timeout && child_exit["code"].as_i64().is_some_and(|code| code != 0);
-            report["second_failed_without_probe_timeout"] = json!(challenger_rejected);
+            let challenger_rejected = child_exit["code"].as_i64().is_some_and(|code| code != 0);
             report["upstream_lock_message_observed"] =
                 json!(lower.contains("lock") || lower.contains("another verysync"));
             report["address_conflict_message_observed"] =
                 json!(lower.contains("address already in use") || lower.contains("bind:"));
             report["bounded_rejection_context"] = json!(rejection_lines);
-            report["probe_guard_timeout"] = json!(timeout);
             report["first_process_group_still_live"] = json!(!owner.live_group()?.is_empty());
             report["first_authenticated_endpoint_still_ready"] =
                 json!(ready(&fixture).await.is_ok());
@@ -507,19 +510,38 @@ mod unix {
                 .is_success();
             owner.wait().await?;
             report["first_shutdown_acknowledged"] = json!(acknowledged);
+            second.fallback_cleanup()?;
+            assert!(second.fallback_cleanup().is_err());
+            owner.fallback_cleanup()?;
+            fixture.check_probe_timeout(
+                second.child.id(),
+                &mut report,
+                &mut artifact,
+                "probe_guard_timeout",
+            )?;
+            fixture.check_probe_timeout(
+                owner.child.id(),
+                &mut report,
+                &mut artifact,
+                "probe_host_fallback_timeout",
+            )?;
+            report["second_failed_without_probe_timeout"] = json!(challenger_rejected);
             report["first_child_exit"] = owner.exit_metadata()?;
             if !challenger_rejected {
                 return Err("challenger exit unconfirmed".into());
             }
-            second.fallback_cleanup()?;
-            assert!(second.fallback_cleanup().is_err());
-            owner.fallback_cleanup()?;
         } else if case == "normal" {
             owner.instruction("return")?;
             owner.wait().await?;
             report["normal_rust_guard_child_stopped"] = json!(!owner.engine_live()?);
             report["normal_rust_guard_live_group_members"] = json!(owner.live_group()?);
             owner.fallback_cleanup()?;
+            fixture.check_probe_timeout(
+                owner.child.id(),
+                &mut report,
+                &mut artifact,
+                "initial_host_timeout",
+            )?;
             let mut restarted =
                 ProbeOwner::start(&helper, binary.path(), fixture.state_dir(), "base").await?;
             let connection = ready(&fixture).await?;
@@ -534,10 +556,17 @@ mod unix {
                 .is_success();
             restarted.wait().await?;
             report["explicit_shutdown_acknowledged"] = json!(acknowledged);
-            report["explicit_shutdown_child_exit"] = restarted.exit_metadata()?;
             report["explicit_shutdown_child_stopped"] = json!(!restarted.engine_live()?);
             report["explicit_shutdown_live_group_members"] = json!(restarted.live_group()?);
             restarted.fallback_cleanup()?;
+            final_host = restarted.child.id();
+            fixture.check_probe_timeout(
+                final_host,
+                &mut report,
+                &mut artifact,
+                "probe_host_fallback_timeout",
+            )?;
+            report["explicit_shutdown_child_exit"] = restarted.exit_metadata()?;
         } else {
             if case == "thread-pty" {
                 owner.instruction("thread-exit")?;
@@ -585,23 +614,17 @@ mod unix {
             }
             let alive = owner.engine_live()?;
             let group = owner.live_group()?;
-            let probe_timeout = fixture
-                .state_dir()
-                .join(format!("owner-{}.timeout", owner.child.id()))
-                .exists();
             report["native_child_stopped_before_external_cleanup"] = json!(!alive);
             report["native_live_group_members_before_cleanup"] = json!(group);
-            report["probe_host_fallback_timeout"] = json!(probe_timeout);
             report["native_entire_group_stopped_before_any_fallback"] =
-                json!(!alive && group.is_empty() && !probe_timeout);
-            report["external_fallback_needed"] = json!(alive || !group.is_empty() || probe_timeout);
+                json!(!alive && group.is_empty());
+            report["external_fallback_needed"] = json!(alive || !group.is_empty());
             report["after_before_fallback"] = json!(owner.native_snapshot()?);
             owner.fallback_cleanup()?;
         }
-        fixture.set_probe_active(false);
         report["identity_key_unchanged"] =
             json!(Sha256::digest(fs::read(fixture.state_dir().join("key.pem"))?) == key_hash);
-        writeln!(artifact, "{}", serde_json::to_string_pretty(&report)?)?;
+        fixture.finish_probe(final_host, &mut report, &mut artifact)?;
         println!("recorded native lifetime investigation case {case}; mechanism result is in the explicit evidence file");
         Ok(())
     }
@@ -611,19 +634,23 @@ mod unix {
         helper: &Path,
         source: &Path,
         binary: &TestBinary,
-        fixture: &EngineFixture,
+        fixture: &mut EngineFixture,
         artifact: &mut File,
     ) -> TestResult {
         let mut report = json!({"scope":"Linux primitive investigation, not product managed-runtime acceptance","case":case,"helper_source_sha256":format!("{:x}",Sha256::digest(fs::read(source)?))});
-        if case == "exec-fork" {
-            let result = Command::new(helper)
+        let host = if case == "exec-fork" {
+            let mut child = Command::new(helper)
                 .args([binary.path(), fixture.state_dir(), Path::new("primitive")])
-                .output()?;
-            if !result.status.success() {
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            if !child.wait()?.success() {
                 return Err("explicit exec/fork primitive failed".into());
             }
             report["primitive"] =
                 serde_json::from_slice(&fs::read(fixture.state_dir().join("primitive.json"))?)?;
+            child.id()
         } else {
             let child = Command::new(helper)
                 .args([binary.path(), fixture.state_dir(), Path::new("race")])
@@ -679,9 +706,9 @@ mod unix {
                 return Err("pre-install child exit unconfirmed".into());
             }
             owner.fallback_cleanup()?;
-        }
-        writeln!(artifact, "{}", serde_json::to_string_pretty(&report)?)?;
-        Ok(())
+            owner.child.id()
+        };
+        fixture.finish_probe(host, &mut report, artifact)
     }
 }
 
