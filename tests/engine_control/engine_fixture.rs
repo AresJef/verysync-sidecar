@@ -118,6 +118,50 @@ sys.exit(runner["finish_fixtures"](root, identity, os.environ, 0))
             Ok(())
         }
 
+        #[test]
+        fn external_release_requires_confirmed_cleanup_and_both_free_locks() -> TestResult {
+            let root = parent()?;
+            let mut fixture = synthetic(Some(root.path()), "exit 0")?;
+            fixture.child.stop()?;
+            fixture.set_probe_active(true);
+            let released = fixture.state.home.with_extension("released");
+            let error = fixture
+                .state
+                .release()
+                .expect_err("unconfirmed probe cleanup");
+            assert!(error.to_string().contains("stage=probe_cleanup"));
+            assert!(fixture.state.pending.is_file() && !released.try_exists()?);
+            fixture.set_probe_active(false);
+            let state = &mut fixture.state;
+            for (name, class) in [
+                (".verysync-sidecar-lease", "lease"),
+                ("verysync.lock", "engine_lock"),
+            ] {
+                let holder = File::create_new(state.home.join(name))?;
+                holder.try_lock()?;
+                let error = state.release().expect_err("held lock");
+                let diagnostic = error.to_string();
+                assert!(diagnostic.contains(&format!("stage=lock lock={class} kind=WouldBlock")));
+                assert!(!diagnostic.contains('/') && !diagnostic.contains(name));
+                assert!(!diagnostic.contains(
+                    state
+                        .home
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .ok_or("missing leaf")?
+                ));
+                assert!(fs::read(&state.pending)? == state.record.as_bytes());
+                assert!(!released.try_exists()?);
+            }
+            let record = state.record.clone();
+            let pending = state.pending.clone();
+            drop(fixture);
+            assert!(!pending.try_exists()?);
+            assert!(fs::read(released)? == record.as_bytes());
+            assert_eq!(finish(root.path())?, 0);
+            Ok(())
+        }
+
         #[tokio::test]
         async fn shutdown_keeps_reusable_state_until_drop() -> TestResult {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};

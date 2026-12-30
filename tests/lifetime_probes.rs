@@ -39,16 +39,12 @@ mod unix {
     use sha2::{Digest, Sha256};
     use verysync_sidecar::{ApiKey, Client, ConnectOptions, DeviceId, ManagementEndpoint};
 
-    unsafe extern "C" {
-        fn kill(pid: i32, signal: i32) -> i32;
-    }
-
     struct ProbeOwner {
         child: Child,
         state: PathBuf,
         engine: Option<u32>,
         binary: PathBuf,
-        #[cfg(target_os = "linux")]
+        cleanup_started: bool,
         state_cleanup_allowed: bool,
     }
     impl ProbeOwner {
@@ -71,7 +67,7 @@ mod unix {
                 state: state.to_owned(),
                 engine: None,
                 binary: binary.to_owned(),
-                #[cfg(target_os = "linux")]
+                cleanup_started: false,
                 state_cleanup_allowed,
             };
             let marker = state.join(format!("owner-{}.pid", owner.child.id()));
@@ -197,70 +193,76 @@ mod unix {
                     .join(format!("owner-{}.exit.json", self.child.id())),
             )?)?)
         }
-        fn fallback_cleanup(&mut self) {
-            if matches!(self.child.try_wait(), Ok(None)) {
+        fn fallback_cleanup(&mut self) -> TestResult {
+            if self.cleanup_started {
+                return Err("probe cleanup already attempted".into());
+            }
+            self.cleanup_started = true;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            if self.child.try_wait()?.is_none() {
+                // A closed command pipe can race host exit. Always reap the host.
                 let _ = self.instruction("return");
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                while self.child.try_wait()?.is_none() && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                if matches!(self.child.try_wait(), Ok(None)) {
-                    let _ = self.child.kill();
+                if self.child.try_wait()?.is_none() {
+                    self.child.kill()?;
                 }
             }
-            let _ = self.child.wait();
+            self.child.wait()?;
+            // A challenger can reap its host but must never target shared state.
+            if !self.state_cleanup_allowed {
+                return Ok(());
+            }
             #[cfg(target_os = "linux")]
-            if self.state_cleanup_allowed {
-                if let Err(error) =
-                    super::linux_process_ownership::terminate_owned(&self.binary, &self.state)
-                {
-                    eprintln!("exact private Linux instance fallback failed: {error}");
-                }
-                return;
-            }
+            super::linux_process_ownership::terminate_owned(&self.binary, &self.state)?;
+            #[cfg(target_os = "macos")]
             if let Some(pid) = self.engine {
-                // A fallback is reported separately. Verify every surviving
-                // member's explicit binary/state before signalling this group.
-                if let Ok(members) = self.live_group() {
-                    let mut verified = false;
-                    for member in members
-                        .iter()
-                        .filter_map(|line| line.split_whitespace().next())
+                let members = self.live_group()?;
+                for row in &members {
+                    let member = row
+                        .split_whitespace()
+                        .next()
+                        .ok_or("missing group member")?;
+                    let output = Command::new("/bin/ps")
+                        .args(["-ww", "-p", member, "-o", "command="])
+                        .output()?;
+                    let command = String::from_utf8(output.stdout)?;
+                    let binary = self.binary.to_str().ok_or("invalid probe binary")?;
+                    let state = self.state.to_str().ok_or("invalid probe state")?;
+                    if !output.status.success()
+                        || !command.trim_start().starts_with(binary)
+                        || !command.contains(state)
                     {
-                        let Ok(output) = Command::new("/bin/ps")
-                            .args(["-ww", "-p", member, "-o", "command="])
-                            .output()
-                        else {
-                            return;
-                        };
-                        let Ok(command) = String::from_utf8(output.stdout) else {
-                            return;
-                        };
-                        let Some(binary) = self.binary.to_str() else {
-                            return;
-                        };
-                        let Some(state) = self.state.to_str() else {
-                            return;
-                        };
-                        if !command.trim_start().starts_with(binary) || !command.contains(state) {
-                            return;
-                        }
-                        verified = true;
+                        return Err("unverified private group member".into());
                     }
-                    if verified {
-                        // SAFETY: The group was created in the test child's own
-                        // session; every currently present member was checked.
-                        unsafe {
-                            kill(-(pid as i32), 9);
+                }
+                if !members.is_empty() {
+                    // SAFETY: the private session and all observed group members
+                    // were checked above. No pointers are passed to kill.
+                    if unsafe { libc::kill(-(pid as i32), libc::SIGKILL) } != 0 {
+                        let error = std::io::Error::last_os_error();
+                        if error.raw_os_error() != Some(libc::ESRCH) {
+                            return Err(error.into());
+                        }
+                    }
+                    // Signal delivery precedes descriptor teardown on Darwin too.
+                    // Observe the group without re-signalling or resetting the host budget.
+                    while !self.live_group()?.is_empty() {
+                        if Instant::now() >= deadline {
+                            return Err("private group exit unconfirmed".into());
                         }
                     }
                 }
             }
+            Ok(())
         }
     }
     impl Drop for ProbeOwner {
         fn drop(&mut self) {
-            self.fallback_cleanup();
+            if !self.cleanup_started && self.fallback_cleanup().is_err() {
+                let _ = writeln!(std::io::stderr(), "Private probe fallback failed.");
+            }
         }
     }
 
@@ -373,6 +375,10 @@ mod unix {
         if !rustc.is_absolute() || !evidence.is_absolute() {
             return Err("probe compiler and evidence paths must be absolute".into());
         }
+        #[cfg(target_os = "linux")]
+        if case == "forced-base" {
+            super::linux_process_ownership::verify_pidfd_exit_notification()?;
+        }
         let mut artifact = File::options()
             .write(true)
             .create_new(true)
@@ -404,10 +410,12 @@ mod unix {
                 "standalone Rust probe host failed compilation; no engine launched by it".into(),
             );
         }
+        fixture.set_probe_active(true);
         #[cfg(target_os = "linux")]
         if ["install-race", "exec-fork"].contains(&case.as_str()) {
-            return linux_primitives(&case, &helper, &source, &binary, &fixture, &mut artifact)
-                .await;
+            linux_primitives(&case, &helper, &source, &binary, &fixture, &mut artifact).await?;
+            fixture.set_probe_active(false);
+            return Ok(());
         }
         let mode = match case.as_str() {
             "pdeath-hup" | "pdeath-kill" | "thread-pdeath" | "thread-pty" => case.as_str(),
@@ -478,8 +486,9 @@ mod unix {
                 })
                 .collect();
             report["second_child_exit"] = child_exit.clone();
-            report["second_failed_without_probe_timeout"] =
-                json!(!timeout && child_exit["code"].as_i64().is_some_and(|code| code != 0));
+            let challenger_rejected =
+                !timeout && child_exit["code"].as_i64().is_some_and(|code| code != 0);
+            report["second_failed_without_probe_timeout"] = json!(challenger_rejected);
             report["upstream_lock_message_observed"] =
                 json!(lower.contains("lock") || lower.contains("another verysync"));
             report["address_conflict_message_observed"] =
@@ -499,12 +508,18 @@ mod unix {
             owner.wait().await?;
             report["first_shutdown_acknowledged"] = json!(acknowledged);
             report["first_child_exit"] = owner.exit_metadata()?;
+            if !challenger_rejected {
+                return Err("challenger exit unconfirmed".into());
+            }
+            second.fallback_cleanup()?;
+            assert!(second.fallback_cleanup().is_err());
+            owner.fallback_cleanup()?;
         } else if case == "normal" {
             owner.instruction("return")?;
             owner.wait().await?;
             report["normal_rust_guard_child_stopped"] = json!(!owner.engine_live()?);
             report["normal_rust_guard_live_group_members"] = json!(owner.live_group()?);
-            owner.fallback_cleanup();
+            owner.fallback_cleanup()?;
             let mut restarted =
                 ProbeOwner::start(&helper, binary.path(), fixture.state_dir(), "base").await?;
             let connection = ready(&fixture).await?;
@@ -522,6 +537,7 @@ mod unix {
             report["explicit_shutdown_child_exit"] = restarted.exit_metadata()?;
             report["explicit_shutdown_child_stopped"] = json!(!restarted.engine_live()?);
             report["explicit_shutdown_live_group_members"] = json!(restarted.live_group()?);
+            restarted.fallback_cleanup()?;
         } else {
             if case == "thread-pty" {
                 owner.instruction("thread-exit")?;
@@ -580,8 +596,9 @@ mod unix {
                 json!(!alive && group.is_empty() && !probe_timeout);
             report["external_fallback_needed"] = json!(alive || !group.is_empty() || probe_timeout);
             report["after_before_fallback"] = json!(owner.native_snapshot()?);
-            owner.fallback_cleanup();
+            owner.fallback_cleanup()?;
         }
+        fixture.set_probe_active(false);
         report["identity_key_unchanged"] =
             json!(Sha256::digest(fs::read(fixture.state_dir().join("key.pem"))?) == key_hash);
         writeln!(artifact, "{}", serde_json::to_string_pretty(&report)?)?;
@@ -619,6 +636,7 @@ mod unix {
                 state: fixture.state_dir().to_owned(),
                 engine: None,
                 binary: helper.to_owned(),
+                cleanup_started: false,
                 state_cleanup_allowed: false,
             };
             let marker = fixture.state_dir().join("race-child.pid.bin");
@@ -657,7 +675,10 @@ mod unix {
             report["child_stopped_before_external_cleanup"] =
                 json!(!owner.engine_live()? && owner.live_group()?.is_empty());
             report["live_group_before_cleanup"] = json!(owner.live_group()?);
-            owner.fallback_cleanup();
+            if owner.engine_live()? || !owner.live_group()?.is_empty() {
+                return Err("pre-install child exit unconfirmed".into());
+            }
+            owner.fallback_cleanup()?;
         }
         writeln!(artifact, "{}", serde_json::to_string_pretty(&report)?)?;
         Ok(())

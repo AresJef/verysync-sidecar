@@ -310,6 +310,7 @@ struct FixtureState {
     pending: PathBuf,
     record: String,
     external: bool,
+    probe_active: bool,
     #[cfg(windows)]
     sid: String,
 }
@@ -394,6 +395,7 @@ impl FixtureState {
             pending,
             record,
             external,
+            probe_active: false,
             #[cfg(windows)]
             sid: windows_sid()?,
         })
@@ -421,6 +423,23 @@ impl FixtureState {
     }
 
     fn release(&mut self) -> TestResult {
+        let mut stage = "identity";
+        let mut lock = "none";
+        self.release_checked(&mut stage, &mut lock)
+            .map_err(|error| {
+                let io = error.downcast_ref::<io::Error>();
+                let kind = io.map_or(io::ErrorKind::InvalidData, io::Error::kind);
+                let raw_os_error = io.and_then(io::Error::raw_os_error);
+                format!("stage={stage} lock={lock} kind={kind:?} raw_os_error={raw_os_error:?}")
+                    .into()
+            })
+    }
+
+    fn release_checked(&mut self, stage: &mut &'static str, lock: &mut &'static str) -> TestResult {
+        if self.probe_active {
+            *stage = "probe_cleanup";
+            return Err("probe cleanup unconfirmed".into());
+        }
         let root = self.home.parent().ok_or("missing fixture parent")?;
         for (path, original) in [(root, &self.parent), (&self.home, &self.directory)] {
             let original = original.as_ref().ok_or("fixture directory handle closed")?;
@@ -429,6 +448,7 @@ impl FixtureState {
                 return Err("fixture directory replaced".into());
             }
         }
+        *stage = "record";
         let pending = open_entry(&self.pending, false)?;
         self.verify_entry(&self.pending, &pending, false)?;
         let mut bytes = Vec::new();
@@ -438,30 +458,51 @@ impl FixtureState {
             return Err("fixture handoff changed".into());
         }
         let mut locks = Vec::new();
-        for name in [".verysync-sidecar-lease", "verysync.lock"] {
+        *stage = "lock";
+        for (name, class) in [
+            (".verysync-sidecar-lease", "lease"),
+            ("verysync.lock", "engine_lock"),
+        ] {
+            *lock = class;
             let path = self.home.join(name);
             let file = match open_entry(&path, false) {
                 Ok(file) => file,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error.into()),
             };
-            self.verify_entry(&path, &file, false)?;
-            file.try_lock()?;
+            let original = self.verify_entry(&path, &file, false)?;
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(fs::TryLockError::WouldBlock) => {
+                    // One nonblocking recheck on the same handle, with no added wait budget.
+                    std::thread::yield_now();
+                    file.try_lock().map_err(io::Error::from)?;
+                    if self.verify_entry(&path, &open_entry(&path, false)?, false)? != original {
+                        return Err("fixture lock replaced".into());
+                    }
+                }
+                Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+            }
             locks.push(file);
         }
+        *lock = "none";
         if self.external {
+            *stage = "publish";
             // Publish a complete record without overwriting an existing verdict.
             // A crash between link and unlink leaves both, which fails closed.
             fs::hard_link(&self.pending, self.home.with_extension("released"))?;
         } else {
             // Windows can defer deletion until the last handle closes.
+            *stage = "remove_home";
             drop(locks);
             self.directory.take();
             fs::remove_dir_all(&self.home)?;
             drop(pending);
         }
+        *stage = "remove_pending";
         fs::remove_file(&self.pending)?;
         if !self.external {
+            *stage = "remove_root";
             self.parent.take();
             fs::remove_dir(root)?;
         }
@@ -471,16 +512,13 @@ impl FixtureState {
 
 impl Drop for EngineFixture {
     fn drop(&mut self) {
-        if self
-            .child
-            .stop()
-            .and_then(|()| self.state.release())
-            .is_err()
-        {
+        if self.child.stop().is_err() {
             let _ = writeln!(
                 io::stderr(),
-                "Private engine fixture retained. Cleanup was not confirmed."
+                "Private engine fixture retained. stage=child_stop"
             );
+        } else if let Err(error) = self.state.release() {
+            let _ = writeln!(io::stderr(), "Private engine fixture retained. {error}");
         }
     }
 }
@@ -627,6 +665,11 @@ impl EngineFixture {
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
         Ok(fixture)
+    }
+
+    #[cfg(unix)]
+    pub fn set_probe_active(&mut self, active: bool) {
+        self.state.probe_active = active;
     }
 
     pub fn state_dir(&self) -> &Path {
