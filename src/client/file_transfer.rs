@@ -49,6 +49,29 @@ async fn output_io<T: Send + 'static>(
         .map_err(|e| local("write or clean up the resource output", e))
 }
 
+async fn write_direct_batch(
+    output: &mut Option<DirectOutput>,
+    batch: &mut Vec<u8>,
+    bytes: &mut u64,
+    hash: &mut Sha256,
+) -> Result<()> {
+    let mut owner = output
+        .take()
+        .ok_or_else(|| rejected("missing resource output owner"))?;
+    let block = std::mem::take(batch);
+    let (owner, block) = output_io(move || {
+        owner.write(&block)?;
+        Ok((owner, block))
+    })
+    .await?;
+    *output = Some(owner);
+    *bytes += block.len() as u64;
+    hash.update(&block);
+    *batch = block;
+    batch.clear();
+    Ok(())
+}
+
 async fn finish_output(output: Option<DirectOutput>, received: Result<()>) -> Result<()> {
     let Some(mut owner) = output else {
         return received;
@@ -177,35 +200,75 @@ impl Client {
             let mut bytes = 0u64;
             let mut hash = Sha256::new();
             let received = async {
-                while let Some(chunk) = response
-                    .chunk()
-                    .await
-                    .map_err(|e| crate::internal::http::body_error(operation, e, status))?
-                {
-                    if chunk.len() as u64 > options.max_bytes.saturating_sub(bytes) {
-                        return Err(transfer_limit(
-                            options.max_bytes,
-                            crate::ErrorContext::request(
-                                "download resource",
-                                crate::ErrorStage::Receive,
-                            ),
-                        )
-                        .observed(Some(status), false));
+                const READY_BATCH: usize = 512 * 1024;
+                let batch_cap = usize::try_from(
+                    expected.map_or(options.max_bytes, |len| len.min(options.max_bytes)),
+                )
+                .unwrap_or(READY_BATCH)
+                .clamp(1, READY_BATCH);
+                let mut batch = Vec::new();
+                loop {
+                    // Write an accepted prefix before waiting for more network data.
+                    let next = tokio::select! {
+                        biased;
+                        chunk = response.chunk() => Some(chunk),
+                        _ = std::future::ready(()), if !batch.is_empty() => None,
+                    };
+                    if let Some(Ok(Some(chunk))) = &next {
+                        let accepted = bytes.saturating_add(batch.len() as u64);
+                        if chunk.len() as u64 <= options.max_bytes.saturating_sub(accepted) {
+                            let mut remaining = &chunk[..];
+                            while !remaining.is_empty() {
+                                let count = remaining.len().min(batch_cap - batch.len());
+                                let needed = batch.len() + count;
+                                if needed > batch.capacity() {
+                                    // Reserve once for known lengths. Grow unknown bodies only
+                                    // as data arrives, without rounding past the batch limit.
+                                    let target = if expected.is_some() {
+                                        batch_cap
+                                    } else {
+                                        batch
+                                            .capacity()
+                                            .saturating_mul(2)
+                                            .max(needed)
+                                            .min(batch_cap)
+                                    };
+                                    batch.reserve_exact(target - batch.len());
+                                }
+                                batch.extend_from_slice(&remaining[..count]);
+                                remaining = &remaining[count..];
+                                if batch.len() == batch_cap {
+                                    write_direct_batch(
+                                        &mut output,
+                                        &mut batch,
+                                        &mut bytes,
+                                        &mut hash,
+                                    )
+                                    .await?;
+                                }
+                            }
+                            continue;
+                        }
                     }
-                    for block in chunk.chunks(65536) {
-                        let mut owner = output
-                            .take()
-                            .ok_or_else(|| rejected("missing resource output owner"))?;
-                        let data = block.to_owned();
-                        output = Some(
-                            output_io(move || {
-                                owner.write(&data)?;
-                                Ok(owner)
-                            })
-                            .await?,
-                        );
-                        bytes += block.len() as u64;
-                        hash.update(block);
+                    if !batch.is_empty() {
+                        write_direct_batch(&mut output, &mut batch, &mut bytes, &mut hash).await?;
+                    }
+                    match next {
+                        None => continue,
+                        Some(Ok(None)) => break,
+                        Some(Ok(Some(_))) => {
+                            return Err(transfer_limit(
+                                options.max_bytes,
+                                crate::ErrorContext::request(
+                                    "download resource",
+                                    crate::ErrorStage::Receive,
+                                ),
+                            )
+                            .observed(Some(status), false));
+                        }
+                        Some(Err(err)) => {
+                            return Err(crate::internal::http::body_error(operation, err, status));
+                        }
                     }
                 }
                 crate::internal::http::note_complete();

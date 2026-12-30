@@ -310,6 +310,210 @@ async fn resource_upload_keeps_unknown_ack_or_digest_outcomes_and_preflight_time
     Ok(())
 }
 
+async fn observe_short_prefix(observed: &std::path::Path) -> TestResult {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match options.open(observed).await {
+                Ok(mut file) => {
+                    let len = file.metadata().await?.len();
+                    assert!(len <= 3);
+                    if len == 3 {
+                        let mut prefix = [0; 3];
+                        file.read_exact(&mut prefix).await?;
+                        assert_eq!(&prefix, b"abc");
+                        return Ok(());
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_download_exposes_the_prefix_before_the_server_continues() -> TestResult {
+    use sha2::{Digest, Sha256};
+    use verysync_sidecar::{
+        files::{PathSegment, ResourcePath, ResourceTransferOptions, ResourceVolumeId},
+        ByteLimit, LocalAbsolutePath, NonZeroTimeout, PathStyle,
+    };
+    let root = tempfile::tempdir()?;
+    let output = LocalAbsolutePath::parse(root.path().join("file"))?;
+    let (ready, prefix) = tokio::sync::oneshot::channel();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let mut reply = Reply::status(200);
+    reply.body = b"abcdef".to_vec();
+    let server = ScriptedServer::with_controls(
+        vec![linux_version(), identity(), identity(), reply],
+        None,
+        Some((4, ready, wait)),
+    )
+    .await?;
+    let client = Client::connect(server.options()?).await?;
+    let remote = ResourcePath::root(ResourceVolumeId::parse("volume")?, PathStyle::Unix)
+        .child(&PathSegment::parse("file")?)?;
+    let options = ResourceTransferOptions::new(ByteLimit::new(6)?, NonZeroTimeout::from_secs(5)?);
+    let files = client.files();
+    let (result, observed) = tokio::join!(
+        files.download_resource(&remote, &output, None, &options),
+        async {
+            tokio::time::timeout(Duration::from_secs(3), prefix).await??;
+            observe_short_prefix(output.as_path()).await?;
+            release.send(()).map_err(|_| "server exited early")?;
+            TestResult::Ok(())
+        }
+    );
+    observed?;
+    let receipt = result?;
+    assert_eq!(receipt.bytes, 6);
+    assert_eq!(receipt.sha256, <[u8; 32]>::from(Sha256::digest(b"abcdef")));
+    assert_eq!(std::fs::read(output.as_path())?, b"abcdef");
+    assert_eq!(server.finish().await?.len(), 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_download_preserves_unaligned_large_bodies() -> TestResult {
+    use sha2::{Digest, Sha256};
+    use verysync_sidecar::{
+        files::{PathSegment, ResourcePath, ResourceTransferOptions, ResourceVolumeId},
+        ByteLimit, LocalAbsolutePath, NonZeroTimeout, PathStyle,
+    };
+    let body: Vec<u8> = (0..1024 * 1024 + 137).map(|i| (i % 251) as u8).collect();
+    let mut reply = Reply::status(200);
+    reply.body = body.clone();
+    let server =
+        ScriptedServer::start(vec![linux_version(), identity(), identity(), reply]).await?;
+    let client = Client::connect(server.options()?).await?;
+    let root = tempfile::tempdir()?;
+    let output = LocalAbsolutePath::parse(root.path().join("file"))?;
+    let remote = ResourcePath::root(ResourceVolumeId::parse("volume")?, PathStyle::Unix)
+        .child(&PathSegment::parse("file")?)?;
+    let options = ResourceTransferOptions::new(
+        ByteLimit::new(body.len() as u64)?,
+        NonZeroTimeout::from_secs(5)?,
+    );
+    let receipt = client
+        .files()
+        .download_resource(&remote, &output, None, &options)
+        .await?;
+    assert_eq!(receipt.bytes, body.len() as u64);
+    assert_eq!(receipt.sha256, <[u8; 32]>::from(Sha256::digest(&body)));
+    assert_eq!(std::fs::read(output.as_path())?, body);
+    assert_eq!(server.finish().await?.len(), 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_download_rejects_the_entire_excess_chunk() -> TestResult {
+    let mut reply = Reply::status(200);
+    reply.headers = "Transfer-Encoding: chunked\r\n".into();
+    reply.body = b"3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n".to_vec();
+    check_failed_stream(reply, b"abc", 5, true).await
+}
+
+#[tokio::test]
+async fn direct_download_keeps_accepted_bytes_on_interrupted_large_bodies() -> TestResult {
+    let prefix = vec![0x5a; 1024 * 1024 + 137];
+    let mut short = Reply::status(200);
+    short.headers = format!("Content-Length: {}\r\n", prefix.len() + 1);
+    short.body = prefix.clone();
+    let mut interrupted = Reply::status(200);
+    interrupted.headers = "Transfer-Encoding: chunked\r\n".into();
+    interrupted.body = format!("{:x}\r\n", prefix.len()).into_bytes();
+    interrupted.body.extend_from_slice(&prefix);
+    interrupted.body.extend_from_slice(b"\r\n");
+    for reply in [short, interrupted] {
+        check_failed_stream(reply, &prefix, prefix.len() as u64 + 1, false).await?;
+    }
+    Ok(())
+}
+
+async fn check_failed_stream(
+    reply: Reply,
+    prefix: &[u8],
+    limit: u64,
+    exceeded: bool,
+) -> TestResult {
+    use verysync_sidecar::{
+        files::{PathSegment, ResourcePath, ResourceTransferOptions, ResourceVolumeId},
+        operation::{LimitResource, OperationReply},
+        ByteLimit, LocalAbsolutePath, NonZeroTimeout, PathStyle,
+    };
+    let remote = ResourcePath::root(ResourceVolumeId::parse("volume")?, PathStyle::Unix)
+        .child(&PathSegment::parse("file")?)?;
+    let options =
+        ResourceTransferOptions::new(ByteLimit::new(limit)?, NonZeroTimeout::from_secs(5)?);
+    for shared in [false, true]
+        .into_iter()
+        .take(if cfg!(unix) { 2 } else { 1 })
+    {
+        let root = tempfile::tempdir()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if shared { 0o755 } else { 0o700 };
+            std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(mode))?;
+        }
+        let output = LocalAbsolutePath::parse(root.path().join("file"))?;
+        let response = Reply {
+            headers: reply.headers.clone(),
+            body: reply.body.clone(),
+            ..Reply::status(200)
+        };
+        let server =
+            ScriptedServer::start(vec![linux_version(), identity(), identity(), response]).await?;
+        let client = Client::connect(server.options()?).await?;
+        let error = client
+            .files()
+            .download_resource(&remote, &output, None, &options)
+            .await
+            .unwrap_err();
+        assert_eq!(error.location().entry(), "FilesClient::download_resource");
+        assert_eq!(
+            error.reply(),
+            Some(OperationReply::HttpHeaders { status: 200 })
+        );
+        if exceeded {
+            assert!(matches!(
+                error,
+                Error::LimitExceeded {
+                    resource: LimitResource::TransferBytes,
+                    limit: 5,
+                    ..
+                }
+            ));
+        } else {
+            assert!(matches!(error, Error::Transport { .. }));
+        }
+        if shared {
+            assert!(matches!(
+                error.secondary_error(),
+                Some(Error::LocalIo { .. })
+            ));
+            assert_eq!(std::fs::read(output.as_path())?, prefix);
+        } else {
+            assert!(error.secondary_error().is_none());
+            assert!(std::fs::read_dir(root.path())?.next().is_none());
+        }
+        assert_eq!(server.finish().await?.len(), 4);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn streamed_download_checks_partial_output_cleanup_after_limit_and_transport_failure(
 ) -> TestResult {
@@ -349,35 +553,7 @@ async fn streamed_download_checks_partial_output_cleanup_after_limit_and_transpo
                     stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nabc").await?;
                 }
 
-                let mut options = tokio::fs::OpenOptions::new();
-                options.read(true);
-                #[cfg(windows)]
-                {
-                    use windows_sys::Win32::Storage::FileSystem::{
-                        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-                    };
-                    options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
-                }
-                tokio::time::timeout(Duration::from_secs(2), async {
-                    loop {
-                        match options.open(&observed).await {
-                            Ok(mut file) => {
-                                let len = file.metadata().await?.len();
-                                assert!(len <= 3);
-                                if len == 3 {
-                                    let mut prefix = [0; 3];
-                                    file.read_exact(&mut prefix).await?;
-                                    assert_eq!(&prefix, b"abc");
-                                    return Ok(());
-                                }
-                            }
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(error) => return Err(error),
-                        }
-                        tokio::time::sleep(Duration::from_millis(1)).await;
-                    }
-                })
-                .await??;
+                observe_short_prefix(&observed).await?;
                 if chunked {
                     stream.write_all(b"3\r\ndef\r\n0\r\n\r\n").await?;
                 }
