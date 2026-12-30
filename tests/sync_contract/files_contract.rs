@@ -311,7 +311,7 @@ async fn resource_upload_keeps_unknown_ack_or_digest_outcomes_and_preflight_time
 }
 
 #[tokio::test]
-async fn streamed_download_retains_real_partial_files_after_chunk_limit_and_transport_failure(
+async fn streamed_download_checks_partial_output_cleanup_after_limit_and_transport_failure(
 ) -> TestResult {
     use verysync_sidecar::{
         files::ResourcePath, files::ResourceTransferOptions, files::ResourceVolumeId, PathStyle,
@@ -341,23 +341,45 @@ async fn streamed_download_retains_real_partial_files_after_chunk_limit_and_tran
                     let bytes = serde_json::to_vec(&body)?;
                     stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",bytes.len()).as_bytes()).await?;
                     stream.write_all(&bytes).await?;
-                } else if chunked {
+                    continue;
+                }
+                if chunked {
                     stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n").await?;
-                    tokio::time::timeout(Duration::from_secs(2), async {
-                        loop {
-                            if tokio::fs::metadata(&observed)
-                                .await
-                                .is_ok_and(|m| m.len() == 3)
-                            {
-                                break;
-                            }
-                            tokio::time::sleep(Duration::from_millis(1)).await;
-                        }
-                    })
-                    .await?;
-                    let _ = stream.write_all(b"3\r\ndef\r\n0\r\n\r\n").await;
                 } else {
                     stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nabc").await?;
+                }
+
+                let mut options = tokio::fs::OpenOptions::new();
+                options.read(true);
+                #[cfg(windows)]
+                {
+                    use windows_sys::Win32::Storage::FileSystem::{
+                        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+                    };
+                    options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+                }
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        match options.open(&observed).await {
+                            Ok(mut file) => {
+                                let len = file.metadata().await?.len();
+                                assert!(len <= 3);
+                                if len == 3 {
+                                    let mut prefix = [0; 3];
+                                    file.read_exact(&mut prefix).await?;
+                                    assert_eq!(&prefix, b"abc");
+                                    return Ok(());
+                                }
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(error) => return Err(error),
+                        }
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await??;
+                if chunked {
+                    stream.write_all(b"3\r\ndef\r\n0\r\n\r\n").await?;
                 }
             }
             Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
@@ -395,8 +417,27 @@ async fn streamed_download_retains_real_partial_files_after_chunk_limit_and_tran
         } else {
             assert!(matches!(error, Error::Transport { .. }));
         }
-        assert_eq!(tokio::fs::read(&output).await?, b"abc");
         server.await??;
+        #[cfg(unix)]
+        {
+            assert!(matches!(
+                error.secondary_error(),
+                Some(Error::LocalIo { .. })
+            ));
+            assert_eq!(tokio::fs::read(&output).await?, b"abc");
+        }
+        #[cfg(windows)]
+        {
+            assert!(error.secondary_error().is_none());
+            assert!(tokio::fs::metadata(root.path()).await?.is_dir());
+            assert_eq!(
+                tokio::fs::symlink_metadata(&output)
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::NotFound
+            );
+        }
     }
     Ok(())
 }
