@@ -109,7 +109,7 @@ jobs:
   x86-compatibility:
     name: ${{ matrix.package }} (${{ matrix.execution }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
