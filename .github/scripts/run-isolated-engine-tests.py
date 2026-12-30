@@ -675,66 +675,230 @@ def validate_unix_socket_tmpdir(env=None):
 FIXTURE_ROOT = "VERYSYNC_FIXTURE_ROOT"
 
 
-def windows_fixture_acl(path, *, initialize=False):
-    shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    script = r"""
-$ErrorActionPreference = 'Stop'
-$path = $env:FIXTURE_ENTRY
-$user = [Security.Principal.WindowsIdentity]::GetCurrent().User
-$system = [Security.Principal.SecurityIdentifier]'S-1-5-18'
-if ($env:FIXTURE_INITIALIZE -eq '1') {
-    $acl = New-Object Security.AccessControl.DirectorySecurity
-    $acl.SetAccessRuleProtection($true, $false)
-    $acl.SetOwner($user)
-    foreach ($sid in @($user, $system)) {
-        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-            $sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
-    }
-    Set-Acl -LiteralPath $path -AclObject $acl
-}
-$acl = Get-Acl -LiteralPath $path
-if ((Test-Path -LiteralPath $path -PathType Container) -and !$acl.AreAccessRulesProtected) { exit 1 }
-$rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
-if ($rules.Count -ne 2) { exit 1 }
-foreach ($sid in @($user, $system)) {
-    $matchesSid = @($rules | Where-Object {
-        $_.IdentityReference -eq $sid -and $_.AccessControlType -eq 'Allow' -and
-        $_.FileSystemRights -eq 'FullControl' -and $_.PropagationFlags -eq 'None'
-    })
-    if ($matchesSid.Count -ne 1) { exit 1 }
-}
-"""
-    subprocess.run([str(shell), "-NoProfile", "-NonInteractive", "-Command", script],
-                   env=dict(os.environ, FIXTURE_ENTRY=str(path), FIXTURE_INITIALIZE=str(int(initialize))),
-                   check=True, timeout=15, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-
-def fixture_identity(path, *, directory=True, initialize=False):
+def fixture_entry(path, directory):
     info = path.lstat()
     if not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)):
         raise ValueError("Unexpected fixture entry type")
     if not directory and info.st_nlink != 1:
         raise ValueError("Unexpected fixture hard link")
+    if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError("Unexpected fixture reparse point")
+    if not info.st_ino:
+        raise ValueError("Missing fixture identity")
+    return info
+
+
+@contextmanager
+def windows_fixture_handle(path, identity, directory, access):
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32")
+    open_file = kernel.CreateFileW
+    open_file.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                          wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    open_file.restype = wintypes.HANDLE
+    # Deny delete sharing. Open the entry itself, including directories and reparse points.
+    handle = wintypes.HANDLE(open_file(str(path), access | 0x80, 3, None, 3, 0x02200000, None))
+    if handle.value in (None, ctypes.c_void_p(-1).value):
+        raise OSError("Fixture open failed")
+    try:
+        # FileAttributeTagInfo and FileStandardInfo describe the pinned entry.
+        attributes = (ctypes.c_uint32 * 2)()
+        standard = (ctypes.c_uint64 * 3)()
+        if not kernel.GetFileInformationByHandleEx(handle, 9, ctypes.byref(attributes), ctypes.sizeof(attributes)):
+            raise OSError("Fixture attributes unavailable")
+        if not kernel.GetFileInformationByHandleEx(handle, 1, ctypes.byref(standard), ctypes.sizeof(standard)):
+            raise OSError("Fixture link information unavailable")
+        links, deleting, is_directory = struct.unpack_from("<IBB", standard, 16)
+        if (attributes[0] & stat.FILE_ATTRIBUTE_REPARSE_POINT or deleting
+                or bool(is_directory) != directory or (not directory and links != 1)):
+            raise ValueError("Unexpected fixture handle")
+        # FileIdInfo preserves the entire 64-bit volume and 128-bit file identifier.
+        record = (ctypes.c_ulonglong * 3)()
+        if not kernel.GetFileInformationByHandleEx(handle, 18, ctypes.byref(record), ctypes.sizeof(record)):
+            raise OSError("Fixture identity unavailable")
+        info = fixture_entry(path, directory)
+        if (record[0], record[1] | record[2] << 64) != identity or (info.st_dev, info.st_ino) != identity:
+            raise ValueError("Fixture changed during open")
+        yield handle
+    finally:
+        if not kernel.CloseHandle(handle):
+            raise OSError("Fixture close failed")
+
+
+SYSTEM_SID = bytes.fromhex("010100000000000512000000")
+
+
+def fixture_ace(sid, flags):
+    # ACCESS_ALLOWED_ACE, FILE_ALL_ACCESS, followed by the complete binary SID.
+    return struct.pack("<BBHI", 0, flags, 8 + len(sid), 0x001f01ff) + sid
+
+
+def verify_fixture_dacl(acl, protected, directory, user):
+    # Rust creates the release marker under the protected root. Its two file
+    # ACEs can be inherited, but no inherited ACE is allowed on a directory.
+    if directory and not protected:
+        raise ValueError("Unprotected fixture directory")
+    count = struct.unpack_from("<H", acl, 4)[0]
+    if count != 2 or user == SYSTEM_SID:
+        raise ValueError("Unexpected fixture principals")
+    flags = 3 if directory else 0
+    if not directory and not protected and acl[9:10] == b"\x10":
+        flags = 0x10
+    first = fixture_ace(user, flags)
+    second = fixture_ace(SYSTEM_SID, flags)
+    if acl[8:8 + len(first) + len(second)] not in (first + second, second + first):
+        raise ValueError("Unexpected fixture permissions")
+
+
+def acl_diagnostic(stage, started, outcome, finished=None):
+    elapsed = ((finished or time.monotonic_ns()) - started) // 1_000_000
+    print(f"fixture_acl stage={stage} outcome={outcome} elapsed_ms={elapsed}",
+          file=sys.stderr, flush=True)
+
+
+def windows_acl_worker():
+    # Isolate synchronous Win32 calls in a bounded, single-purpose interpreter.
+    # It never launches descendants. Only static timings may reach stderr.
+    import ctypes
+    from ctypes import byref, c_void_p
+
+    try:
+        path, identity, directory, initialize = json.loads(os.environ.pop("FIXTURE_ACL_REQUEST"))
+        security = ctypes.WinDLL("advapi32")
+        kernel = ctypes.WinDLL("kernel32")
+        token_user = ctypes.create_string_buffer(256)  # TOKEN_USER plus SECURITY_MAX_SID_SIZE
+        size = ctypes.c_uint32()
+        # GetCurrentProcessToken pseudo-handle, TokenUser.
+        if not security.GetTokenInformation(c_void_p(-4), 1, token_user, len(token_user), byref(size)):
+            raise OSError
+        sid = c_void_p.from_buffer(token_user)
+        user = ctypes.string_at(sid, security.GetLengthSid(sid))
+        print("startup", time.monotonic_ns(), flush=True)
+        # READ_CONTROL, plus WRITE_DAC and WRITE_OWNER only for new directories.
+        access = 0x20000 | (0xc0000 if initialize else 0)
+        with windows_fixture_handle(Path(path), tuple(identity), directory, access) as handle:
+            if initialize:
+                if not directory or any(Path(path).iterdir()):
+                    raise ValueError
+                entries = fixture_ace(user, 3) + fixture_ace(SYSTEM_SID, 3)
+                acl = ctypes.create_string_buffer(struct.pack("<BBHHH", 2, 0, 8 + len(entries), 2, 0) + entries)
+                # SE_FILE_OBJECT, OWNER | DACL | PROTECTED_DACL_SECURITY_INFORMATION.
+                if security.SetSecurityInfo(handle, 1, ctypes.c_uint32(0x80000005), sid, None, acl, None):
+                    raise OSError
+                print("initialize", time.monotonic_ns(), flush=True)
+            owner, dacl, descriptor = c_void_p(), c_void_p(), c_void_p()
+            if security.GetSecurityInfo(handle, 1, 5, byref(owner), None, byref(dacl), None, byref(descriptor)):
+                raise OSError
+            try:
+                control = ctypes.c_ushort()
+                if not dacl or not owner or not security.EqualSid(owner, sid):
+                    raise ValueError
+                if not security.GetSecurityDescriptorControl(descriptor, byref(control), byref(size)):
+                    raise OSError
+                length = ctypes.c_ushort.from_address(dacl.value + 2).value
+                verify_fixture_dacl(ctypes.string_at(dacl, length), control.value & 0x1000, directory, user)
+            finally:
+                kernel.LocalFree(descriptor)
+        print("readback", time.monotonic_ns(), flush=True)
+        return 0
+    except Exception:
+        return 1
+
+
+def windows_fixture_acl(path, identity, directory, initialize):
+    started = time.monotonic_ns()
+    request = json.dumps([str(path), identity, directory, initialize])
+    stages = ["startup", "initialize", "readback"] if initialize else ["startup", "readback"]
+    timed_out = False
+    try:
+        with subprocess.Popen([sys.executable, "-I", "-S", "-B", __file__, "--fixture-acl"],
+                              env=dict(os.environ, FIXTURE_ACL_REQUEST=request),
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as worker:
+            try:
+                remaining = 15 - (time.monotonic_ns() - started) / 1e9
+                worker.wait(timeout=max(0, remaining))
+            except subprocess.TimeoutExpired:
+                timed_out = True
+            finally:
+                if worker.returncode is None:
+                    worker.kill()
+                    worker.wait()
+            # The worker writes at most three short records, well below pipe capacity.
+            records = worker.stdout.read(256).splitlines()
+    except OSError:
+        acl_diagnostic("startup", started, "failed")
+        raise ValueError("Fixture ACL helper unavailable") from None
+    for stage in stages:
+        if not records:
+            break
+        fields = records.pop(0).split()
+        if len(fields) != 2 or fields[0] != stage.encode() or not fields[1].isdigit():
+            raise ValueError("Invalid fixture ACL response")
+        acl_diagnostic(stage, started, "ok", int(fields[1]))
+    else:
+        if not timed_out and worker.returncode == 0 and not records:
+            return
+    acl_diagnostic(stage, started, "timeout" if timed_out else "failed")
+    raise ValueError("Fixture ACL verification failed")
+
+
+def fixture_identity(path, *, directory=True, initialize=False, expected=None):
+    info = fixture_entry(path, directory)
+    identity = info.st_dev, info.st_ino
+    if expected is not None and identity != expected:
+        raise ValueError("Fixture changed before initialization")
     if os.name == "nt":
-        if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            raise ValueError("Unexpected fixture reparse point")
-        windows_fixture_acl(path, initialize=initialize)
+        windows_fixture_acl(path, identity, directory, initialize)
+        current = fixture_entry(path, directory)
+        if (current.st_dev, current.st_ino) != identity:
+            raise ValueError("Fixture changed during ACL verification")
     elif info.st_uid != os.geteuid() or info.st_mode & 0o077:
         raise ValueError("Unexpected fixture permissions")
-    return info.st_dev, info.st_ino
+    return identity
+
+
+def rollback_fixture_root(root, original):
+    try:
+        if os.name == "nt":
+            import ctypes
+            # DELETE, FileDispositionInfo. The kernel refuses a nonempty directory.
+            with windows_fixture_handle(root, original, True, 0x10000) as handle:
+                delete = ctypes.c_ubyte(1)
+                if not ctypes.WinDLL("kernel32").SetFileInformationByHandle(handle, 4, ctypes.byref(delete), 1):
+                    raise OSError
+        elif fixture_identity(root) == original:
+            root.rmdir()
+        else:
+            raise ValueError
+    except (OSError, ValueError):
+        fixture_diagnostic("rollback_unconfirmed")
 
 
 def create_fixture_root(env, evidence):
     # Never nest retained state under the workflow's unconditional TMPDIR
     # cleanup or under the evidence directory uploaded by the runner.
     root = Path(tempfile.mkdtemp(prefix="vs-run-", dir=None if os.name == "nt" else "/tmp"))
-    resolved = root.resolve(strict=True)
-    for other in (evidence, env.get("VERYSYNC_SHORT_TMPDIR")):
-        if other and resolved.is_relative_to(Path(other).resolve()):
-            root.rmdir()
-            raise ValueError("Fixture root overlaps a cleanup or upload directory")
-    validate_unix_socket_tmpdir({"TMPDIR": str(root)})
-    original = fixture_identity(root, initialize=True)
+    try:
+        info = fixture_entry(root, True)
+    except (OSError, ValueError):
+        fixture_diagnostic("creation_identity_unconfirmed")
+        raise ValueError("New fixture identity unavailable") from None
+    original = info.st_dev, info.st_ino
+    try:
+        resolved = root.resolve(strict=True)
+        for other in (evidence, env.get("VERYSYNC_SHORT_TMPDIR")):
+            if other and resolved.is_relative_to(Path(other).resolve()):
+                raise ValueError("Fixture root overlaps a cleanup or upload directory")
+        validate_unix_socket_tmpdir({"TMPDIR": str(root)})
+        fixture_identity(root, initialize=True, expected=original)
+    except OSError:
+        rollback_fixture_root(root, original)
+        raise ValueError("Fixture initialization failed") from None
+    except BaseException:
+        rollback_fixture_root(root, original)
+        raise
     env[FIXTURE_ROOT] = str(root)
     return root, original
 
@@ -807,6 +971,9 @@ def finish_fixtures(root, original, env, returncode):
             stage = "recheck_home"
             if fixture_identity(home) != (device, inode):
                 raise ValueError("Fixture changed before removal")
+            stage = "recheck_marker"
+            if fixture_identity(marker, directory=False) != marker_id:
+                raise ValueError("Fixture marker changed before removal")
             stage = "remove_home"
             shutil.rmtree(home)
             stage = "remove_marker"
@@ -1117,4 +1284,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--fixture-acl"]:
+        raise SystemExit(windows_acl_worker())
     raise SystemExit(main())

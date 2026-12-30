@@ -183,7 +183,15 @@ jobs:
           python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/platform.log" --expect-runs 7 "${helpers[@]}" "${ignored[@]}"
           if [[ "$RUNNER_OS" == Windows ]]; then
             cargo +"$TEST_TOOLCHAIN" test --locked --offline --features download --lib managed::native::windows::preparation -- --test-threads=1 | tee "$RUNNER_TEMP/wow64-preparation.log"
-            python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/wow64-preparation.log" --filter managed::native::windows::preparation --expect-passed 7
+            python -B -S .github/scripts/run-native-shard.py --verify-libtest-log "$RUNNER_TEMP/wow64-preparation.log" --filter managed::native::windows::preparation --expect-passed 8 \
+              --expect-test managed::native::windows::preparation::registry_reuses_live_pins_refuses_overflow_and_shrinks \
+              --expect-test managed::native::windows::preparation::tests::volume_roots_keep_their_prefix \
+              --expect-test managed::native::windows::preparation::tests::cache_index_publication_with_independent_walk \
+              --expect-test managed::native::windows::preparation::tests::concurrent_slots_publish_and_cancel_independently \
+              --expect-test managed::native::windows::preparation::tests::cache_commit_restores_pins_and_rolls_back \
+              --expect-test managed::native::windows::preparation::tests::retain_archive_beside_executable \
+              --expect-test managed::native::windows::preparation::tests::retain_archive_in_pinned_parent \
+              --expect-test managed::native::windows::preparation::tests::strict_components_survive_publication_and_reject_junctions
           fi
       - name: Explicitly build every required controller example
         run: >-

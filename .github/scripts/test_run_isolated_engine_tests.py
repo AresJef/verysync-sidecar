@@ -381,6 +381,154 @@ class SocketContracts(unittest.TestCase):
                         self.assertFalse(evidence.exists())
 
 
+class WindowsFixtureAcl(unittest.TestCase):
+    user = bytes.fromhex("01020000000000051500000001000000")
+    system = bytes.fromhex("010100000000000512000000")
+
+    @staticmethod
+    def acl(*entries):
+        body = b"".join(entries)
+        return struct.pack("<BBHHH", 2, 0, 8 + len(body), len(entries), 0) + body
+
+    def test_only_two_full_control_grants_survive_readback(self):
+        owner = HELPER.fixture_ace(self.user, 3)
+        system = HELPER.fixture_ace(self.system, 3)
+        HELPER.verify_fixture_dacl(self.acl(system, owner), True, True, self.user)
+        for protected, entries in (
+            (False, (owner, system)),
+            (True, (owner, system, HELPER.fixture_ace(b"other", 3))),
+            (True, (owner, owner)),
+            (True, (owner, HELPER.fixture_ace(self.system, 0x13))),
+            (True, (owner, HELPER.fixture_ace(self.system, 0x0b))),
+            (True, (owner, b"\x01" + system[1:])),
+            (True, (owner, system[:4] + bytes(4) + system[8:])),
+        ):
+            with self.subTest(protected=protected, count=len(entries)), self.assertRaises(ValueError):
+                HELPER.verify_fixture_dacl(self.acl(*entries), protected, True, self.user)
+
+    def test_marker_inherits_only_private_file_grants(self):
+        grants = [HELPER.fixture_ace(sid, 0x10) for sid in (self.system, self.user)]
+        HELPER.verify_fixture_dacl(self.acl(*grants), False, False, self.user)
+        with self.assertRaises(ValueError):
+            HELPER.verify_fixture_dacl(self.acl(*grants, grants[0]), False, False, self.user)
+        with self.assertRaises(ValueError):
+            HELPER.verify_fixture_dacl(self.acl(*grants), True, True, self.user)
+
+    def test_native_initialization_reads_back_the_descriptor_before_success(self):
+        import ctypes
+        from contextlib import nullcontext
+
+        security = MagicMock()
+        kernel = MagicMock()
+        sid = ctypes.create_string_buffer(self.user)
+        acl = ctypes.create_string_buffer(256)
+
+        def token_info(token, kind, buffer, capacity, size):
+            ctypes.c_void_p.from_buffer(buffer).value = ctypes.addressof(sid)
+            return 1
+
+        def set_security(handle, kind, flags, owner, group, grants, sacl):
+            acl.raw = grants.raw
+            return 0
+
+        def read_security(handle, kind, flags, owner, group, grants, sacl, descriptor):
+            owner._obj.value = ctypes.addressof(sid)
+            grants._obj.value = ctypes.addressof(acl)
+            descriptor._obj.value = 1
+            return 0
+
+        def protected(descriptor, control, revision):
+            control._obj.value = 0x1000
+            return 1
+
+        security.GetTokenInformation.side_effect = token_info
+        security.GetLengthSid.return_value = len(self.user)
+        security.SetSecurityInfo.side_effect = set_security
+        security.GetSecurityInfo.side_effect = read_security
+        security.GetSecurityDescriptorControl.side_effect = protected
+        security.EqualSid.return_value = 1
+        libraries = {"advapi32": security, "kernel32": kernel}
+        with patch.object(ctypes, "WinDLL", side_effect=libraries.__getitem__, create=True), \
+                patch.object(HELPER, "windows_fixture_handle", return_value=nullcontext(1)), \
+                patch.object(Path, "iterdir", return_value=()), \
+                patch.object(sys, "stdout", io.StringIO()):
+            for initialize, expected in ((True, 0), (False, 0), (False, 1)):
+                if expected:
+                    acl[4] = 3
+                request = json.dumps(["synthetic", [2, 3], True, initialize])
+                with patch.dict(os.environ, FIXTURE_ACL_REQUEST=request):
+                    self.assertEqual(HELPER.windows_acl_worker(), expected)
+        self.assertEqual(security.SetSecurityInfo.call_count, 1)
+        self.assertEqual(security.GetSecurityInfo.call_count, 3)
+        self.assertEqual(kernel.LocalFree.call_count, 3)
+
+    def test_deadline_reaps_worker_and_reports_only_last_unfinished_stage(self):
+        for records, stage in ((b"", "startup"), (b"startup 1\n", "initialize"),
+                               (b"startup 1\ninitialize 2\n", "readback")):
+            with self.subTest(stage=stage), patch.object(subprocess, "Popen") as launch, \
+                    patch.object(sys, "stderr", io.StringIO()) as log:
+                worker = launch.return_value.__enter__.return_value
+                worker.stdout = io.BytesIO(records)
+                worker.returncode = None
+                worker.wait.side_effect = [subprocess.TimeoutExpired("private-value", 15), 1]
+                with self.assertRaises(ValueError) as caught:
+                    HELPER.windows_fixture_acl("private-value", (2, 3), True, True)
+                worker.kill.assert_called_once()
+                self.assertEqual(worker.wait.call_count, 2)
+                self.assertLessEqual(worker.wait.call_args_list[0].kwargs["timeout"], 15)
+                self.assertIn(f"stage={stage} outcome=timeout", log.getvalue())
+                self.assertNotIn("private-value", log.getvalue() + str(caught.exception))
+
+    def test_wrong_type_reparse_and_missing_identity_fail_before_acl(self):
+        import stat
+        path = MagicMock()
+        info = path.lstat.return_value
+        info.st_mode = stat.S_IFDIR
+        info.st_ino = 42
+        info.st_file_attributes = stat.FILE_ATTRIBUTE_REPARSE_POINT
+        with self.assertRaises(ValueError):
+            HELPER.fixture_entry(path, True)
+        info.st_file_attributes = 0
+        with self.assertRaises(ValueError):
+            HELPER.fixture_entry(path, False)
+        info.st_ino = 0
+        with self.assertRaises(ValueError):
+            HELPER.fixture_entry(path, True)
+
+    def test_failed_initialization_removes_only_the_original_empty_root(self):
+        real_identity = HELPER.fixture_identity
+        for case in ("empty", "replaced", "occupied", "unknown"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory(dir=None if os.name == "nt" else "/tmp") as parent:
+                root = Path(parent) / "run"
+                root.mkdir(mode=0o700)
+
+                def fail(path, **kwargs):
+                    if not kwargs.get("initialize"):
+                        return real_identity(path, **kwargs)
+                    if case == "replaced":
+                        path.rename(path.with_name("saved"))
+                        path.mkdir(mode=0o700)
+                    elif case == "occupied":
+                        (path / "record").touch()
+                    raise ValueError("initialization failed")
+
+                env = {}
+                with patch.object(tempfile, "mkdtemp", return_value=str(root)), \
+                        patch.object(HELPER, "fixture_identity", side_effect=fail), \
+                        patch.object(sys, "stderr", io.StringIO()), self.assertRaises(ValueError):
+                    if case == "unknown":
+                        with patch.object(HELPER, "fixture_entry", side_effect=ValueError):
+                            HELPER.create_fixture_root(env, None)
+                    else:
+                        HELPER.create_fixture_root(env, None)
+                self.assertNotIn(HELPER.FIXTURE_ROOT, env)
+                self.assertEqual(root.exists(), case != "empty")
+                if case == "replaced":
+                    self.assertTrue(root.with_name("saved").is_dir())
+                if case == "occupied":
+                    self.assertTrue((root / "record").is_file())
+
+
 class FixtureHandoff(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(dir=None if os.name == "nt" else "/tmp")
