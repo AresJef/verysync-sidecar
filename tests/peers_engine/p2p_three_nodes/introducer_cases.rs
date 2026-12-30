@@ -5,8 +5,34 @@ use verysync_sidecar::{
     devices::DeviceAdvancedPatch, devices::DevicePatch, folders::FolderIntroductionChange,
     folders::FolderIntroductionReadStage, folders::JoinFolderOptions, network::DeviceTransport,
     operation::ChangeKind, Client, DeviceId, Error, FolderId, ManagedInstance, OperationOptions,
-    TargetPath,
+    PathStyle, TargetPath,
 };
+
+fn scan_leaf(style: PathStyle, leaf: &std::path::Path) -> TestResult<TargetPath> {
+    let name = leaf.to_str().ok_or("non-UTF-8 scan filename")?;
+    let segment = verysync_sidecar::files::PathSegment::parse(name)?;
+    if style == PathStyle::Windows && name.contains(['\\', ':']) {
+        return Err("expected one Windows filename".into());
+    }
+    Ok(TargetPath::remote(style, segment.as_str())?)
+}
+
+#[test]
+fn scan_leaf_preserves_target_style_and_rejects_rooted_or_parent_paths() -> TestResult {
+    for style in [PathStyle::Unix, PathStyle::Windows] {
+        let path = scan_leaf(style, "introduced-peer-direct.bin".as_ref())?;
+        assert_eq!(path.style(), style);
+        assert_eq!(path.to_protocol()?, "introduced-peer-direct.bin");
+        assert!(path.local_path().is_none());
+        for invalid in ["/absolute", "..", "../outside"] {
+            assert!(scan_leaf(style, invalid.as_ref()).is_err());
+        }
+    }
+    for invalid in [r"C:\absolute", r"\rooted", r"..\outside"] {
+        assert!(scan_leaf(PathStyle::Windows, invalid.as_ref()).is_err());
+    }
+    Ok(())
+}
 
 async fn set_introducer(client: &Client, via: &DeviceId, trusted: bool, keep: bool) -> TestResult {
     let patch = DevicePatch::default().advanced_configuration(
@@ -248,9 +274,11 @@ async fn observe_introduction(keep: bool, probe_direct_data: bool) -> TestResult
                 .paused(true),
             )
             .await?;
-        folders.push(joined.configuration.id);
+        folders.push((joined.configuration.id, joined.configuration.path.style()));
     }
-    let [receiver_folder, source_folder, third_folder] = folders.as_slice() else {
+    let [(receiver_folder, _), (source_folder, source_style), (third_folder, third_style)] =
+        folders.as_slice()
+    else {
         unreachable!("three owned folders are always registered");
     };
     for (node, directory, peer, endpoint) in [
@@ -456,12 +484,7 @@ async fn observe_introduction(keep: bool, probe_direct_data: bool) -> TestResult
         third
             .client()
             .sync()
-            .request_scan_subpaths(
-                third_folder,
-                &[TargetPath::local(
-                    verysync_sidecar::LocalAbsolutePath::parse(&direct.0).unwrap(),
-                )],
-            )
+            .request_scan_subpaths(third_folder, &[scan_leaf(*third_style, &direct.0)?])
             .await?;
         let mut expected = samples.clone();
         expected.push(direct.clone());
@@ -504,12 +527,7 @@ async fn observe_introduction(keep: bool, probe_direct_data: bool) -> TestResult
             introducer
                 .client()
                 .sync()
-                .request_scan_subpaths(
-                    source_folder,
-                    &[TargetPath::local(
-                        verysync_sidecar::LocalAbsolutePath::parse(&fresh.0).unwrap(),
-                    )],
-                )
+                .request_scan_subpaths(source_folder, &[scan_leaf(*source_style, &fresh.0)?])
                 .await?;
             samples.push(fresh);
             received(

@@ -30,6 +30,62 @@ use verysync_sidecar::{
     network::NetworkPatch, network::PeerConnectionType, Client, DeviceId, Error, ManagedInstance,
 };
 
+fn pair_resource(relative: &std::path::Path) -> TestResult<verysync_sidecar::RelativeSubpath> {
+    let mut parts = relative
+        .components()
+        .map(|part| {
+            part.as_os_str()
+                .to_str()
+                .ok_or("non-UTF-8 resource component")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    parts.extend(["pair-data", "synthetic.bin"]);
+    Ok(verysync_sidecar::RelativeSubpath::parse(&parts.join("/"))?)
+}
+
+#[test]
+fn actual_pair_resource_uses_logical_separators_and_rejects_invalid_components() -> TestResult {
+    use std::path::Path;
+    use verysync_sidecar::{
+        files::ResourcePath, files::ResourceVolumeId, PathStyle, RelativeSubpath,
+    };
+
+    let volume = ResourceVolumeId::parse("private")?;
+    for (base, expected) in [
+        (Path::new("").to_owned(), "pair-data/synthetic.bin"),
+        (
+            Path::new("owned").join("目录"),
+            "owned/目录/pair-data/synthetic.bin",
+        ),
+    ] {
+        let resource = pair_resource(&base)?;
+        assert_eq!(resource.as_str(), expected);
+        ResourcePath::relative(volume.clone(), PathStyle::Windows, &resource)?;
+    }
+    assert!(pair_resource(Path::new("owned/../outside")).is_err());
+    let backslash = RelativeSubpath::parse(r"pair-data\synthetic.bin")?;
+    assert!(matches!(
+        ResourcePath::relative(volume, PathStyle::Windows, &backslash),
+        Err(Error::InvalidInput { .. })
+    ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        assert_eq!(
+            pair_resource(Path::new(r"a\b"))?.as_str(),
+            r"a\b/pair-data/synthetic.bin"
+        );
+        assert!(pair_resource(Path::new(std::ffi::OsStr::from_bytes(b"\xff"))).is_err());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        let invalid = std::ffi::OsString::from_wide(&[0xd800]);
+        assert!(pair_resource(Path::new(&invalid)).is_err());
+    }
+    Ok(())
+}
+
 async fn pair_node(
     core: &ManagedInstance,
     private_receipt: &std::path::Path,
@@ -74,7 +130,7 @@ async fn pair_node(
         json!({
             "receipt": private_receipt, "management": management,
             "volume": base.volume().as_str(),
-            "resource": relative.join("pair-data").join("synthetic.bin"),
+            "resource": pair_resource(&relative)?.as_str(),
             "path_style": if cfg!(windows) { "windows" } else { "unix" },
         }),
         folder,
@@ -853,7 +909,7 @@ async fn actual_owned_private_relay_session_with_tcp_and_udp_disabled() -> TestR
         .nat_mapping(false)
         .authentication(false)
         .token("")
-        .provided_by("verysync-sidecar private acceptance")
+        .provided_by("verysync-sidecar-private-acceptance")
         .network_timeout_seconds(11)
         .ping_interval_seconds(3)
         .message_timeout_seconds(7);
